@@ -3,7 +3,7 @@
 
 **A UPI Fraud Shield and Stock Market Surveillance Platform**
 
-FinShield is a C++20-based fintech simulation platform that combines secure UPI-style payment processing, real-time fraud detection and stock market manipulation surveillance.
+FinShield is a C++20-based fintech simulation platform that combines UPI-style payment processing, real-time fraud detection and stock market manipulation surveillance using Data Structures and Algorithms.
 
 ## Core Modules
 
@@ -29,6 +29,25 @@ FinShield is a C++20-based fintech simulation platform that combines secure UPI-
 - Identify fraudulent account networks.
 - Simulate stock exchange order matching.
 - Detect stock market manipulation.
+
+## Key Features
+
+- UPI-style payment simulation.
+- Fraud risk scoring and detection.
+- Mule account and fraud ring detection.
+- Scam message analysis.
+- Stock order matching and analytics.
+- Market manipulation surveillance.
+
+## Project Structure
+
+- `include/` - Core headers and data structures.
+- `modules/` - Independent application modules.
+- `api/` - Backend REST API.
+- `web/` - Frontend application.
+- `tests/` - Unit tests.
+- `data/` - Simulation data.
+- `app/` - Application entry point.
 
 ## Project Status
 
