@@ -29,3 +29,33 @@ if(MSVC)
 else()
     target_compile_options(finshield PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+# ==============================
+# Testing Configuration
+# ==============================
+
+include(CTest)
+
+if(BUILD_TESTING)
+
+    add_executable(hash_map_test
+        tests/hash_map_test.cpp
+    )
+
+    target_include_directories(hash_map_test
+        PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(hash_map_test PRIVATE /W4)
+    else()
+        target_compile_options(hash_map_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+        NAME HashMapTests
+        COMMAND hash_map_test
+    )
+
+endif()
