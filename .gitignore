@@ -31,3 +31,5 @@ Makefile
 .DS_Store
 Thumbs.db
 build-ucrt64/
+
+build-ucrt64-release/

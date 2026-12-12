@@ -58,4 +58,24 @@ if(BUILD_TESTING)
         COMMAND hash_map_test
     )
 
+    add_executable(hash_set_test
+    tests/hash_set_test.cpp
+    )
+
+    target_include_directories(hash_set_test
+    PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(hash_set_test PRIVATE /W4)
+    else()
+        target_compile_options(hash_set_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME HashSetTests
+    COMMAND hash_set_test
+    )
+
 endif()
