@@ -78,4 +78,25 @@ if(BUILD_TESTING)
     COMMAND hash_set_test
     )
 
+    # Doubly Linked List Tests
+    add_executable(doubly_linked_list_test
+    tests/doubly_linked_list_test.cpp
+    )
+
+    target_include_directories(doubly_linked_list_test
+    PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(doubly_linked_list_test PRIVATE /W4)
+    else()
+        target_compile_options(doubly_linked_list_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME DoublyLinkedListTests
+    COMMAND doubly_linked_list_test
+    )
+
 endif()
