@@ -440,4 +440,24 @@ if(BUILD_TESTING)
         COMMAND count_min_sketch_test
     )
 
+    # HyperLogLog Tests
+    add_executable(hyperloglog_test
+    tests/hyperloglog_test.cpp
+    )
+
+    target_include_directories(hyperloglog_test
+        PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(hyperloglog_test PRIVATE /W4)
+    else()
+        target_compile_options(hyperloglog_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+        NAME HyperLogLogTests
+        COMMAND hyperloglog_test
+    )
+
 endif()
