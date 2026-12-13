@@ -280,4 +280,24 @@ if(BUILD_TESTING)
     COMMAND disjoint_set_union_test
     )
 
+    # Segment Tree Tests
+    add_executable(segment_tree_test
+    tests/segment_tree_test.cpp
+    )
+
+    target_include_directories(segment_tree_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(segment_tree_test PRIVATE /W4)
+    else()
+        target_compile_options(segment_tree_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME SegmentTreeTests
+    COMMAND segment_tree_test
+    )
+
 endif()
