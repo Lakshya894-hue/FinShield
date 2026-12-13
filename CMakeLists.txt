@@ -160,4 +160,24 @@ if(BUILD_TESTING)
     COMMAND queue_test
     )
 
+    # Priority Queue Tests
+    add_executable(priority_queue_test
+    tests/priority_queue_test.cpp
+    )
+
+    target_include_directories(priority_queue_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(priority_queue_test PRIVATE /W4)
+    else()
+        target_compile_options(priority_queue_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME PriorityQueueTests
+    COMMAND priority_queue_test
+)
+
 endif()
