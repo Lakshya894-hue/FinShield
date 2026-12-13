@@ -220,4 +220,24 @@ if(BUILD_TESTING)
     COMMAND avl_tree_test
     )
 
+    # Trie Tests
+    add_executable(trie_test
+    tests/trie_test.cpp
+    )
+
+    target_include_directories(trie_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(trie_test PRIVATE /W4)
+    else()
+        target_compile_options(trie_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME TrieTests
+    COMMAND trie_test
+    )
+
 endif()
