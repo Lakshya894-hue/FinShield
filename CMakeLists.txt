@@ -178,6 +178,26 @@ if(BUILD_TESTING)
     add_test(
     NAME PriorityQueueTests
     COMMAND priority_queue_test
-)
+    )
+
+    # Binary Search Tree Tests
+    add_executable(binary_search_tree_test
+    tests/binary_search_tree_test.cpp
+    )
+
+    target_include_directories(binary_search_tree_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(binary_search_tree_test PRIVATE /W4)
+    else()
+        target_compile_options(binary_search_tree_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME BinarySearchTreeTests
+    COMMAND binary_search_tree_test
+    )
 
 endif()
