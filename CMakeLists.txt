@@ -480,4 +480,24 @@ if(BUILD_TESTING)
         COMMAND aho_corasick_test
     )
 
+    # Running Median Tests
+    add_executable(running_median_test
+        tests/running_median_test.cpp
+    )
+
+    target_include_directories(running_median_test
+        PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(running_median_test PRIVATE /W4)
+    else()
+        target_compile_options(running_median_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+        NAME RunningMedianTests
+        COMMAND running_median_test
+    )
+
 endif()
