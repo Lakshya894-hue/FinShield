@@ -99,4 +99,25 @@ if(BUILD_TESTING)
     COMMAND doubly_linked_list_test
     )
 
+    # LRU Cache Tests
+    add_executable(lru_cache_test
+    tests/lru_cache_test.cpp
+    )
+
+    target_include_directories(lru_cache_test
+    PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(lru_cache_test PRIVATE /W4)
+    else()
+        target_compile_options(lru_cache_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME LRUCacheTests
+    COMMAND lru_cache_test
+    )
+
 endif()
