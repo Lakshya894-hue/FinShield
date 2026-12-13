@@ -260,4 +260,24 @@ if(BUILD_TESTING)
     COMMAND graph_test
     )
 
+    # Disjoint Set Union Tests
+    add_executable(disjoint_set_union_test
+    tests/disjoint_set_union_test.cpp
+    )
+
+    target_include_directories(disjoint_set_union_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+   )
+
+    if(MSVC)
+        target_compile_options(disjoint_set_union_test PRIVATE /W4)
+    else()
+        target_compile_options(disjoint_set_union_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME DisjointSetUnionTests
+    COMMAND disjoint_set_union_test
+    )
+
 endif()
