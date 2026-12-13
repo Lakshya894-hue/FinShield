@@ -419,5 +419,25 @@ if(BUILD_TESTING)
     NAME BKTreeTests
     COMMAND bk_tree_test
     )
+    
+    # Count-Min Sketch Tests
+    add_executable(count_min_sketch_test
+        tests/count_min_sketch_test.cpp
+    )
+
+    target_include_directories(count_min_sketch_test
+        PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(count_min_sketch_test PRIVATE /W4)
+    else()
+        target_compile_options(count_min_sketch_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+        NAME CountMinSketchTests
+        COMMAND count_min_sketch_test
+    )
 
 endif()
