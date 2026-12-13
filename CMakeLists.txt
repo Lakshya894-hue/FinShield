@@ -400,4 +400,24 @@ if(BUILD_TESTING)
     COMMAND b_plus_tree_test
     )
 
+    # BK-Tree Tests
+    add_executable(bk_tree_test
+    tests/bk_tree_test.cpp
+    )
+
+    target_include_directories(bk_tree_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(bk_tree_test PRIVATE /W4)
+    else()
+        target_compile_options(bk_tree_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME BKTreeTests
+    COMMAND bk_tree_test
+    )
+
 endif()
