@@ -460,4 +460,24 @@ if(BUILD_TESTING)
         COMMAND hyperloglog_test
     )
 
+    # Aho-Corasick Tests
+    add_executable(aho_corasick_test
+        tests/aho_corasick_test.cpp
+    )
+
+    target_include_directories(aho_corasick_test
+        PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(aho_corasick_test PRIVATE /W4)
+    else()
+        target_compile_options(aho_corasick_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+        NAME AhoCorasickTests
+        COMMAND aho_corasick_test
+    )
+
 endif()
