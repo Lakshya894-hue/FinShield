@@ -380,4 +380,24 @@ if(BUILD_TESTING)
     COMMAND monotonic_stack_test
     )
 
+    # B+ Tree Tests
+    add_executable(b_plus_tree_test
+    tests/b_plus_tree_test.cpp
+    )
+
+    target_include_directories(b_plus_tree_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(b_plus_tree_test PRIVATE /W4)
+    else()
+        target_compile_options(b_plus_tree_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME BPlusTreeTests
+    COMMAND b_plus_tree_test
+    )
+
 endif()
