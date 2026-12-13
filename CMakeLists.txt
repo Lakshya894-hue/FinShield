@@ -320,4 +320,24 @@ if(BUILD_TESTING)
     COMMAND fenwick_tree_test
     )
 
+    # Bloom Filter Tests
+    add_executable(bloom_filter_test
+    tests/bloom_filter_test.cpp
+    )
+
+    target_include_directories(bloom_filter_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(bloom_filter_test PRIVATE /W4)
+    else()
+        target_compile_options(bloom_filter_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME BloomFilterTests
+    COMMAND bloom_filter_test
+    )
+
 endif()
