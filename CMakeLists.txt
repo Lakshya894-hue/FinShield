@@ -360,4 +360,24 @@ if(BUILD_TESTING)
     COMMAND sliding_window_test
     )
 
+    # Monotonic Stack Tests
+    add_executable(monotonic_stack_test
+        tests/monotonic_stack_test.cpp
+    )
+
+    target_include_directories(monotonic_stack_test
+        PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(monotonic_stack_test PRIVATE /W4)
+    else()
+        target_compile_options(monotonic_stack_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME MonotonicStackTests
+    COMMAND monotonic_stack_test
+    )
+
 endif()
