@@ -200,4 +200,24 @@ if(BUILD_TESTING)
     COMMAND binary_search_tree_test
     )
 
+    # AVL Tree Tests
+    add_executable(avl_tree_test
+    tests/avl_tree_test.cpp
+    )
+
+    target_include_directories(avl_tree_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(avl_tree_test PRIVATE /W4)
+    else()
+        target_compile_options(avl_tree_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME AVLTreeTests
+    COMMAND avl_tree_test
+    )
+
 endif()
