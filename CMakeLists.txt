@@ -340,4 +340,24 @@ if(BUILD_TESTING)
     COMMAND bloom_filter_test
     )
 
+    # Sliding Window Tests
+    add_executable(sliding_window_test
+    tests/sliding_window_test.cpp
+    )
+
+    target_include_directories(sliding_window_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(sliding_window_test PRIVATE /W4)
+    else()
+        target_compile_options(sliding_window_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME SlidingWindowTests
+    COMMAND sliding_window_test
+    )
+
 endif()
