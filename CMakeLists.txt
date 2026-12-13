@@ -120,4 +120,44 @@ if(BUILD_TESTING)
     COMMAND lru_cache_test
     )
 
+    # Stack Tests
+    add_executable(stack_test
+    tests/stack_test.cpp
+    )
+
+    target_include_directories(stack_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(stack_test PRIVATE /W4)
+    else()
+        target_compile_options(stack_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME StackTests
+    COMMAND stack_test
+    )
+
+    # Queue Tests
+    add_executable(queue_test
+    tests/queue_test.cpp
+    )
+
+    target_include_directories(queue_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(queue_test PRIVATE /W4)
+    else()
+        target_compile_options(queue_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME QueueTests
+    COMMAND queue_test
+    )
+
 endif()
