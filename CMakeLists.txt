@@ -300,4 +300,24 @@ if(BUILD_TESTING)
     COMMAND segment_tree_test
     )
 
+    # Fenwick Tree Tests
+    add_executable(fenwick_tree_test
+    tests/fenwick_tree_test.cpp
+    )
+
+    target_include_directories(fenwick_tree_test
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+    )
+
+    if(MSVC)
+        target_compile_options(fenwick_tree_test PRIVATE /W4)
+    else()
+        target_compile_options(fenwick_tree_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(
+    NAME FenwickTreeTests
+    COMMAND fenwick_tree_test
+    )
+
 endif()
