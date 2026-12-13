@@ -80,6 +80,16 @@ int main() {
         CHECK(*resizeMap.get(i) == i * 10);
     }
 
+    // Test clearing and reusing the map
+    resizeMap.clear();
+
+    CHECK(resizeMap.empty());
+    CHECK(resizeMap.size() == 0);
+    CHECK(resizeMap.get(10) == nullptr);
+
+    CHECK(resizeMap.insert(10, 100));
+    CHECK(*resizeMap.get(10) == 100);
+
     std::cout << "All HashMap tests passed successfully!\n";
 
     return 0;

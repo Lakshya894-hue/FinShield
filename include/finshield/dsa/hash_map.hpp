@@ -63,7 +63,7 @@ private:
     }
 
     // Release all allocated nodes
-    void clear() {
+    void clearNodes() {
 
         for (Node*& head : buckets) {
 
@@ -88,7 +88,7 @@ public:
 
     // Destructor
     ~HashMap() {
-        clear();
+        clearNodes();
     }
 
     // Prevent accidental shallow copying
@@ -230,6 +230,11 @@ public:
     // Number of buckets
     std::size_t capacity() const {
         return buckets.size();
+    }
+
+    // Remove all key-value pairs.
+    void clear() noexcept {
+        clearNodes();
     }
 };
 
