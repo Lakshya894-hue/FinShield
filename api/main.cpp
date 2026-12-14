@@ -3,6 +3,7 @@
 #include <sstream>
 
 #include "finshield/analytics/transaction_analytics.hpp"
+#include "crow/middlewares/cors.h"
 
 #include <charconv>
 #include <cstdint>
@@ -143,7 +144,19 @@ bool parseTransactionStatus(
 
 int main() {
 
-    crow::SimpleApp app;
+    crow::App<crow::CORSHandler> app;
+
+    // Allow the local development frontend to access the API.
+    auto& cors = app.get_middleware<crow::CORSHandler>();
+
+    cors.global()
+    .origin("http://127.0.0.1:5500")
+    .methods(
+        crow::HTTPMethod::Get,
+        crow::HTTPMethod::Post
+    )
+    .headers("Content-Type")
+    .max_age(600);
 
     // =====================================================
     // 1. Health Check

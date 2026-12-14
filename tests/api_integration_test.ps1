@@ -100,6 +100,17 @@ try {
 
     Write-Host "`nStarting FinShield API..."
 
+    # Ensure the integration test starts with a fresh API process.
+    $existingListener = Get-NetTCPConnection `
+    -LocalAddress 127.0.0.1 `
+    -LocalPort 8080 `
+    -State Listen `
+    -ErrorAction SilentlyContinue
+
+    if ($existingListener) {
+    throw "Port 8080 is already occupied. Stop the existing FinShield API before running integration tests."
+    }
+
     $server = Start-Process `
         -FilePath $ServerPath `
         -PassThru `
@@ -109,6 +120,12 @@ try {
     $ready = $false
 
     for ($i = 0; $i -lt 40; $i++) {
+
+        $server.Refresh()
+
+        if ($server.HasExited) {
+            throw "The newly started API server exited unexpectedly."
+        }
 
         $server.Refresh()
 

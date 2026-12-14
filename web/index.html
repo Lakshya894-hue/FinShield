@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>FinShield | Transaction Intelligence</title>
+
+    <link rel="stylesheet" href="css/style.css">
+    <script src="js/app.js" defer></script>
+</head>
+
+<body>
+
+<div class="app-shell">
+
+    <!-- Sidebar -->
+    <aside class="sidebar">
+
+        <a href="#" class="brand">
+            <span class="brand-mark">F</span>
+
+            <span class="brand-copy">
+                <strong>FinShield</strong>
+                <small>FINTECH INTELLIGENCE</small>
+            </span>
+        </a>
+
+        <div class="sidebar-label">WORKSPACE</div>
+
+        <nav class="navigation">
+            <a href="#overview" class="nav-item active">
+                <span class="nav-icon">▦</span>
+                Overview
+            </a>
+
+            <a href="#transactions" class="nav-item">
+                <span class="nav-icon">⇄</span>
+                Transactions
+            </a>
+
+            <a href="#recipient-lookup" class="nav-item">
+                <span class="nav-icon">◎</span>
+                Recipient Analytics
+            </a>
+        </nav>
+
+        <div class="sidebar-label">SYSTEM</div>
+
+        <div class="system-card">
+            <div class="system-indicator">
+                <span class="pulse-dot"></span>
+                API monitoring
+            </div>
+
+            <p id="sidebarApiStatus">Checking connection...</p>
+
+            <small>127.0.0.1:8080</small>
+        </div>
+
+        <div class="sidebar-footer">
+            <span class="footer-logo">FS</span>
+
+            <div>
+                <strong>FinShield v1.0</strong>
+                <small>Development environment</small>
+            </div>
+        </div>
+
+    </aside>
+
+
+    <!-- Main Content -->
+    <main class="main-content">
+
+        <!-- Header -->
+        <header class="topbar">
+
+            <div>
+                <div class="breadcrumb">
+                    FINSHIELD / ANALYTICS
+                </div>
+
+                <h1>Transaction Overview</h1>
+
+                <p class="header-subtitle">
+                    Monitor transaction activity and recipient intelligence.
+                </p>
+            </div>
+
+            <div class="topbar-actions">
+
+                <span class="environment-tag">
+                    <span class="pulse-dot"></span>
+                    SIMULATION
+                </span>
+
+                <span id="apiStatus" class="api-status checking">
+                    <span class="status-dot"></span>
+                    Connecting
+                </span>
+
+                <button id="refreshButton" class="refresh-button">
+                    <span>↻</span>
+                    Refresh
+                </button>
+
+            </div>
+
+        </header>
+
+
+        <!-- Welcome Banner -->
+        <section class="welcome-banner">
+
+            <div class="welcome-content">
+
+                <span class="banner-eyebrow">
+                    REAL-TIME TRANSACTION INTELLIGENCE
+                </span>
+
+                <h2>
+                    Smarter insights.<br>
+                    Safer transactions.
+                </h2>
+
+                <p>
+                    Monitor payment activity, explore recipient behaviour
+                    and analyse transaction patterns through FinShield.
+                </p>
+
+            </div>
+
+            <div class="banner-visual">
+                <div class="orbit orbit-one"></div>
+                <div class="orbit orbit-two"></div>
+                <div class="orbit orbit-three"></div>
+
+                <div class="visual-core">
+                    <span>F</span>
+                </div>
+
+                <span class="visual-node node-one">↗</span>
+                <span class="visual-node node-two">₹</span>
+                <span class="visual-node node-three">✓</span>
+            </div>
+
+        </section>
+
+
+        <!-- Metrics -->
+        <section id="overview" class="metrics-grid">
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    <span class="metric-label">Successful transactions</span>
+                    <span class="metric-icon icon-blue">⇄</span>
+                </div>
+
+                <h3 id="totalTransactions">—</h3>
+
+                <p>Accepted by analytics engine</p>
+            </article>
+
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    <span class="metric-label">Recent transactions</span>
+                    <span class="metric-icon icon-purple">◷</span>
+                </div>
+
+                <h3 id="recentTransactions">—</h3>
+
+                <p>Current sliding window</p>
+            </article>
+
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    <span class="metric-label">Recent volume</span>
+                    <span class="metric-icon icon-green">₹</span>
+                </div>
+
+                <h3 id="recentVolume">—</h3>
+
+                <p>Sum of recent transaction amounts</p>
+            </article>
+
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    <span class="metric-label">Lifetime median</span>
+                    <span class="metric-icon icon-orange">⌁</span>
+                </div>
+
+                <h3 id="lifetimeMedian">—</h3>
+
+                <p>Median accepted transaction amount</p>
+            </article>
+
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    <span class="metric-label">Unique recipients</span>
+                    <span class="metric-icon icon-cyan">◎</span>
+                </div>
+
+                <h3 id="uniqueRecipients">—</h3>
+
+                <p>HyperLogLog estimate</p>
+            </article>
+
+        </section>
+
+
+        <!-- Dashboard Main Grid -->
+        <section class="dashboard-grid">
+
+            <!-- Left Column -->
+            <div class="primary-column">
+
+                <!-- Activity Chart -->
+                <article class="panel activity-panel">
+
+                    <div class="panel-heading">
+
+                        <div>
+                            <span class="section-eyebrow">TRANSACTION MONITORING</span>
+                            <h3>Transaction Activity</h3>
+                            <p>Amounts submitted from this browser tab</p>
+                        </div>
+
+                        <span class="session-tag">
+                            CURRENT SESSION
+                        </span>
+
+                    </div>
+
+                    <div id="activityChart" class="activity-chart">
+
+                        <div class="empty-chart">
+                            Transactions will appear here after submission.
+                        </div>
+
+                    </div>
+
+                    <div class="chart-footer">
+                    <span>
+                    <span class="legend-dot"></span>
+                        Accepted transactions
+                    </span>
+
+                    <span id="recentAverageLine">
+                        Recent average: —
+                    </span>
+
+                    <span id="sessionTransactionCount">
+                        0 submissions
+                    </span>
+                    </div>
+
+                </article>
+
+
+                <!-- Recent Transactions -->
+                <article id="transactions" class="panel transactions-panel">
+
+                    <div class="panel-heading">
+
+                        <div>
+                            <span class="section-eyebrow">ACTIVITY LOG</span>
+                            <h3>Recent Submissions</h3>
+                            <p>Requests submitted during this browser session</p>
+                        </div>
+
+                        <span class="session-tag">LOCAL SESSION</span>
+
+                    </div>
+
+                    <div class="table-wrapper">
+
+                        <table>
+
+                            <thead>
+                                <tr>
+                                    <th>Transaction ID</th>
+                                    <th>Recipient</th>
+                                    <th>Amount</th>
+                                    <th>Result</th>
+                                </tr>
+                            </thead>
+
+                            <tbody id="transactionRows">
+
+                                <tr>
+                                    <td colspan="4" class="empty-table">
+                                        No submissions yet.
+                                    </td>
+                                </tr>
+
+                            </tbody>
+
+                        </table>
+
+                    </div>
+
+                </article>
+
+            </div>
+
+
+            <!-- Right Column -->
+            <div class="secondary-column">
+
+                <!-- Add Transaction -->
+                <article class="panel form-panel">
+
+                    <div class="panel-heading">
+
+                        <div>
+                            <span class="section-eyebrow">TRANSACTION SIMULATOR</span>
+                            <h3>Submit Transaction</h3>
+
+                            <p>
+                                Send a simulated transaction event to FinShield.
+                            </p>
+                        </div>
+
+                    </div>
+
+
+                    <form id="transactionForm">
+
+                        <div class="form-group">
+
+                            <label for="transactionId">
+                                Transaction ID
+                            </label>
+
+                            <input
+                                type="text"
+                                id="transactionId"
+                                placeholder="Enter transaction ID"
+                                inputmode="numeric"
+                                required
+                            >
+
+                        </div>
+
+
+                        <div class="form-row">
+
+                            <div class="form-group">
+                                <label for="senderId">Sender ID</label>
+
+                                <input
+                                    type="text"
+                                    id="senderId"
+                                    value="501"
+                                    inputmode="numeric"
+                                    required
+                                >
+                            </div>
+
+                            <div class="form-group">
+                                <label for="receiverId">Receiver ID</label>
+
+                                <input
+                                    type="text"
+                                    id="receiverId"
+                                    value="9001"
+                                    inputmode="numeric"
+                                    required
+                                >
+                            </div>
+
+                        </div>
+
+
+                        <div class="form-group">
+
+                            <label for="amount">
+                                Transaction Amount
+                            </label>
+
+                            <div class="amount-input">
+
+                                <span>₹</span>
+
+                                <input
+                                    type="text"
+                                    id="amount"
+                                    placeholder="0.00"
+                                    inputmode="decimal"
+                                    required
+                                >
+
+                            </div>
+
+                            <small>Amount entered in INR, sent to API in paise.</small>
+
+                        </div>
+
+
+                        <div class="form-group">
+
+                            <label for="transactionStatus">
+                                Transaction Status
+                            </label>
+
+                            <select id="transactionStatus">
+
+                                <option value="success">Success</option>
+                                <option value="pending">Pending</option>
+                                <option value="failed">Failed</option>
+                                <option value="reversed">Reversed</option>
+
+                            </select>
+
+                        </div>
+
+
+                        <button
+                            type="submit"
+                            id="submitTransaction"
+                            class="primary-button"
+                        >
+                            Submit Transaction
+                            <span>→</span>
+                        </button>
+
+
+                        <div
+                            id="transactionFeedback"
+                            class="form-feedback"
+                            role="status"
+                            aria-live="polite"
+                        ></div>
+
+                    </form>
+
+                </article>
+
+
+                <!-- Recipient Analytics -->
+                <article
+                    id="recipient-lookup"
+                    class="panel recipient-panel"
+                >
+
+                    <div class="panel-heading">
+
+                        <div>
+                            <span class="section-eyebrow">RECIPIENT INTELLIGENCE</span>
+                            <h3>Recipient Lookup</h3>
+                            <p>Explore recipient activity estimates.</p>
+                        </div>
+
+                    </div>
+
+
+                    <form id="recipientForm">
+
+                        <div class="form-group">
+
+                            <label for="lookupRecipientId">
+                                Recipient Account ID
+                            </label>
+
+                            <input
+                                type="text"
+                                id="lookupRecipientId"
+                                placeholder="Enter recipient ID"
+                                inputmode="numeric"
+                                required
+                            >
+
+                        </div>
+
+                        <button type="submit" class="secondary-button">
+                            Analyse Recipient
+                            <span>→</span>
+                        </button>
+
+                    </form>
+
+
+                    <div
+                        id="recipientResult"
+                        class="recipient-result"
+                        aria-live="polite"
+                    >
+
+                        <div class="recipient-placeholder">
+                            Recipient analytics will appear here.
+                        </div>
+
+                    </div>
+
+                </article>
+
+            </div>
+
+        </section>
+
+
+        <!-- Footer -->
+        <footer class="main-footer">
+
+            <span>FINSHIELD © 2026</span>
+
+            <span>
+                Powered by C++20 · Crow · Custom Data Structures
+            </span>
+
+            <span class="footer-live">
+                <span class="pulse-dot"></span>
+                Local simulation
+            </span>
+
+        </footer>
+
+    </main>
+
+</div>
+
+</body>
+</html>
