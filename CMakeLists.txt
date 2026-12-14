@@ -12,6 +12,33 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# ==============================
+# Crow and Standalone Asio
+# ==============================
+
+# Disable optional Crow components.
+set(CROW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(CROW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(CROW_BUILD_FUZZER OFF CACHE BOOL "" FORCE)
+set(CROW_INSTALL OFF CACHE BOOL "" FORCE)
+
+set(CROW_USE_BOOST OFF CACHE BOOL "" FORCE)
+set(CROW_ENABLE_SSL OFF CACHE BOOL "" FORCE)
+set(CROW_ENABLE_COMPRESSION OFF CACHE BOOL "" FORCE)
+
+# Use the pinned local standalone Asio dependency.
+set(
+    ASIO_INCLUDE_DIR
+    "${PROJECT_SOURCE_DIR}/external/asio/asio/include"
+    CACHE PATH "Standalone Asio include directory"
+    FORCE
+)
+
+find_package(Threads REQUIRED)
+
+# Add Crow as a local CMake subproject.
+add_subdirectory(external/Crow EXCLUDE_FROM_ALL)
+
 # Main executable
 add_executable(finshield
     app/main.cpp
@@ -55,6 +82,43 @@ endif()
 target_link_libraries(finshield
     PRIVATE finshield_analytics
 )
+
+# ==============================
+# FinShield REST API
+# ==============================
+
+add_executable(finshield_api
+    api/main.cpp
+)
+
+target_include_directories(finshield_api
+    PRIVATE ${PROJECT_SOURCE_DIR}/include
+)
+
+target_link_libraries(finshield_api
+    PRIVATE
+        finshield_analytics
+        Crow::Crow
+        Threads::Threads
+)
+
+# Windows networking libraries required by Asio.
+if(WIN32)
+    target_link_libraries(finshield_api
+        PRIVATE
+            ws2_32
+            mswsock
+    )
+endif()
+
+
+if(MSVC)
+    target_compile_options(finshield_api PRIVATE /W4)
+else()
+    target_compile_options(finshield_api
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
 
 # ==============================
 # Testing Configuration
@@ -550,5 +614,40 @@ if(BUILD_TESTING)
     NAME TransactionAnalyticsTests
     COMMAND transaction_analytics_test
     )
+
+    # ==============================
+    # REST API Integration Tests
+    # ==============================
+
+    if(WIN32)
+
+        find_program(
+        FINSHIELD_POWERSHELL_EXECUTABLE
+        NAMES pwsh powershell
+        )
+
+        if(NOT FINSHIELD_POWERSHELL_EXECUTABLE)
+        message(FATAL_ERROR
+            "PowerShell is required for API integration tests."
+        )
+        endif()
+
+        add_test(
+        NAME FinShieldApiIntegrationTests
+        COMMAND
+            "${FINSHIELD_POWERSHELL_EXECUTABLE}"
+            -NoProfile
+            -NonInteractive
+            -ExecutionPolicy Bypass
+            -File "${PROJECT_SOURCE_DIR}/tests/api_integration_test.ps1"
+            -ServerPath "$<TARGET_FILE:finshield_api>"
+        )
+
+        set_tests_properties(
+        FinShieldApiIntegrationTests
+        PROPERTIES TIMEOUT 60
+        )
+
+    endif()
 
 endif()
