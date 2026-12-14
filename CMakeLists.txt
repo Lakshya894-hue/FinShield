@@ -31,6 +31,32 @@ else()
 endif()
 
 # ==============================
+# Transaction Analytics Library
+# ==============================
+
+add_library(finshield_analytics STATIC
+    modules/analytics/transaction_analytics.cpp
+)
+
+target_include_directories(finshield_analytics
+    PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+)
+
+if(MSVC)
+    target_compile_options(finshield_analytics PRIVATE /W4)
+else()
+    target_compile_options(finshield_analytics
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+# Connect analytics library to the application.
+target_link_libraries(finshield
+    PRIVATE finshield_analytics
+)
+
+# ==============================
 # Testing Configuration
 # ==============================
 
@@ -498,6 +524,31 @@ if(BUILD_TESTING)
     add_test(
         NAME RunningMedianTests
         COMMAND running_median_test
+    )
+
+    # ==============================
+    # Transaction Analytics Tests
+    # ==============================
+
+    add_executable(transaction_analytics_test
+    tests/transaction_analytics_test.cpp
+    )
+
+    target_link_libraries(transaction_analytics_test
+    PRIVATE finshield_analytics
+    )
+
+    if(MSVC)
+        target_compile_options(transaction_analytics_test PRIVATE /W4)
+    else()
+        target_compile_options(transaction_analytics_test
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+    endif()
+
+    add_test(
+    NAME TransactionAnalyticsTests
+    COMMAND transaction_analytics_test
     )
 
 endif()

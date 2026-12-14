@@ -178,6 +178,16 @@ public:
         return result;
     }
 
+    // Return the oldest value in the active window.
+    std::optional<T> oldest() const {
+
+    if (window.empty()) {
+        return std::nullopt;
+    }
+
+        return window.frontNode()->data.value;
+    }
+
     // Number of currently stored values.
     std::size_t size() const noexcept {
         return window.size();
