@@ -33,3 +33,8 @@ Thumbs.db
 build-ucrt64/
 
 build-ucrt64-release/
+
+# Local environment secrets
+.env
+.env.*
+!.env.example

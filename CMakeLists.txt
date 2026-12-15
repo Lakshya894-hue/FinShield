@@ -36,6 +36,43 @@ set(
 
 find_package(Threads REQUIRED)
 
+# ==============================
+# MariaDB Connector/C
+# ==============================
+
+set(
+    FINSHIELD_MARIADB_ROOT
+    ""
+    CACHE PATH "MariaDB Connector/C installation root"
+)
+
+if(NOT FINSHIELD_MARIADB_ROOT)
+    message(FATAL_ERROR
+        "Set FINSHIELD_MARIADB_ROOT to your UCRT64 installation."
+    )
+endif()
+
+find_path(
+    FINSHIELD_MARIADB_INCLUDE_DIR
+    NAMES mysql.h
+    PATHS "${FINSHIELD_MARIADB_ROOT}/include/mariadb"
+    NO_DEFAULT_PATH
+)
+
+find_library(
+    FINSHIELD_MARIADB_LIBRARY
+    NAMES mariadb libmariadb mariadbclient
+    PATHS "${FINSHIELD_MARIADB_ROOT}/lib"
+    NO_DEFAULT_PATH
+)
+
+if(NOT FINSHIELD_MARIADB_INCLUDE_DIR OR
+   NOT FINSHIELD_MARIADB_LIBRARY)
+    message(FATAL_ERROR
+        "MariaDB Connector/C headers or library were not found."
+    )
+endif()
+
 # Add Crow as a local CMake subproject.
 add_subdirectory(external/Crow EXCLUDE_FROM_ALL)
 
@@ -83,6 +120,60 @@ target_link_libraries(finshield
     PRIVATE finshield_analytics
 )
 
+
+# ==============================
+# Database Library
+# ==============================
+
+add_library(finshield_database STATIC
+    modules/database/database.cpp
+)
+
+target_include_directories(finshield_database
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+        ${FINSHIELD_MARIADB_INCLUDE_DIR}
+)
+
+target_link_libraries(finshield_database
+    PUBLIC
+        "${FINSHIELD_MARIADB_LIBRARY}"
+)
+
+if(MSVC)
+    target_compile_options(finshield_database PRIVATE /W4)
+else()
+    target_compile_options(finshield_database
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+
+
+# ==============================
+# Database Connection Check
+# ==============================
+
+add_executable(finshield_db_check
+    tests/database_connection_check.cpp
+)
+
+target_link_libraries(finshield_db_check
+    PRIVATE finshield_database
+)
+
+# ==============================
+# Database Persistence Test
+# ==============================
+
+add_executable(finshield_db_persistence_test
+    tests/database_persistence_test.cpp
+)
+
+target_link_libraries(finshield_db_persistence_test
+    PRIVATE finshield_database
+)
+
 # ==============================
 # FinShield REST API
 # ==============================
@@ -98,6 +189,7 @@ target_include_directories(finshield_api
 target_link_libraries(finshield_api
     PRIVATE
         finshield_analytics
+        finshield_database
         Crow::Crow
         Threads::Threads
 )
@@ -645,7 +737,7 @@ if(BUILD_TESTING)
 
         set_tests_properties(
         FinShieldApiIntegrationTests
-        PROPERTIES TIMEOUT 60
+        PROPERTIES TIMEOUT 180
         )
 
     endif()

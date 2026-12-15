@@ -1,3 +1,11 @@
+#include "finshield/analytics/transaction_analytics.hpp"
+#include "crow/middlewares/cors.h"
+
+#include "finshield/database/database.hpp"
+
+#include <chrono>
+#include <memory>
+
 #include <crow.h>
 #include <iomanip>
 #include <sstream>
@@ -5,6 +13,7 @@
 #include "finshield/analytics/transaction_analytics.hpp"
 #include "crow/middlewares/cors.h"
 
+#include <stdexcept>
 #include <charconv>
 #include <cstdint>
 #include <limits>
@@ -24,6 +33,9 @@ using finshield::TxnStatus;
 
 using finshield::analytics::IngestResult;
 using finshield::analytics::TransactionAnalytics;
+
+using finshield::database::Database;
+using finshield::database::PersistResult;
 
 // Shared analytics engine.
 TransactionAnalytics analytics;
@@ -144,9 +156,75 @@ bool parseTransactionStatus(
 
 int main() {
 
-    crow::App<crow::CORSHandler> app;
+    // Initialize the database connection before accepting requests.
+    std::unique_ptr<Database> database;
 
-    // Allow the local development frontend to access the API.
+    try {
+        const auto config =
+            finshield::database::DatabaseConfig::fromEnvironment();
+
+        database = std::make_unique<Database>(config);
+
+        std::cout << "MySQL connected successfully.\n";
+        std::cout << "Database: " << config.database << "\n\n";
+    }
+    catch (const std::exception& exception) {
+        std::cerr << "Database initialization failed: "
+                  << exception.what() << '\n';
+        return 1;
+    }
+
+
+
+    // ==========================================
+    // Recover analytics from MySQL at startup
+    // ==========================================
+
+    try {
+
+        std::cout << "Recovering historical analytics...\n";
+
+        const auto recoveredTransactions =
+            database->loadSuccessfulTransactions();
+
+        std::size_t recoveredCount = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(analyticsMutex);
+
+            for (const auto& transaction : recoveredTransactions) {
+
+                const IngestResult result =
+                    analytics.ingest(transaction);
+
+                if (result != IngestResult::Recorded) {
+                    throw std::runtime_error(
+                        "Unexpected result while restoring analytics."
+                    );
+                }
+
+                ++recoveredCount;
+            }
+        }
+
+        std::cout << "Analytics recovery successful.\n";
+        std::cout << "Recovered successful transactions: "
+                  << recoveredCount << "\n\n";
+
+    }
+    catch (const std::exception& exception) {
+
+        std::cerr << "Analytics recovery failed: "
+                  << exception.what() << '\n';
+
+        return 1;
+    }
+
+    // MariaDB connection handles one operation at a time.
+    // Protect this shared connection from concurrent API requests.
+    std::mutex databaseMutex;
+
+    crow::App<crow::CORSHandler> app;
     auto& cors = app.get_middleware<crow::CORSHandler>();
 
     cors.global()
@@ -256,21 +334,60 @@ int main() {
             );
         }
 
+
+        // Read optional idempotency key.
+        std::string idempotencyKey;
+
+        if (body.has("idempotencyKey")) {
+
+        if (body["idempotencyKey"].t() != crow::json::type::String) {
+        return errorResponse(
+            400,
+            "idempotencyKey must be a string."
+        );
+    }
+
+            idempotencyKey =
+                static_cast<std::string>(body["idempotencyKey"]);
+
+            if (idempotencyKey.size() > 128) {
+                 return errorResponse(
+            422,
+            "idempotencyKey cannot exceed 128 characters."
+                );
+            }
+        }
+
         Transaction transaction;
 
         transaction.id = static_cast<TxnId>(transactionId);
+        transaction.idempotencyKey = std::move(idempotencyKey);
+
         transaction.senderId = static_cast<AccountId>(senderId);
         transaction.receiverId = static_cast<AccountId>(receiverId);
+
         transaction.amount = static_cast<Paise>(amount);
         transaction.status = status;
 
+        // Store the current time with millisecond precision.
+        transaction.timestamp =
+            std::chrono::time_point_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now()
+            );
+
         try {
 
-            IngestResult result;
+            // ==========================================
+            // STEP 1: Save transaction in MySQL
+            // ==========================================
+
+            PersistResult persistenceResult;
 
             {
-                std::lock_guard<std::mutex> lock(analyticsMutex);
-                result = analytics.ingest(transaction);
+                std::lock_guard<std::mutex> lock(databaseMutex);
+
+                persistenceResult =
+                    database->saveTransaction(transaction);
             }
 
             crow::json::wvalue response;
@@ -278,11 +395,45 @@ int main() {
             response["transactionId"] =
                 std::to_string(transactionId);
 
+            // ==========================================
+            // STEP 2: Handle database duplicate
+            // ==========================================
+
+            if (persistenceResult == PersistResult::Duplicate) {
+
+                response["result"] = "duplicate";
+
+                response["message"] =
+            "Transaction ID or idempotency key already exists.";
+
+                return crow::response(
+                    200,
+                    std::move(response)
+                );
+            }
+
+            // ==========================================
+            // STEP 3: Process transaction analytics
+            // ==========================================
+
+            IngestResult result;
+
+            {
+                std::lock_guard<std::mutex> lock(analyticsMutex);
+
+                result = analytics.ingest(transaction);
+            }
+
+            // ==========================================
+            // STEP 4: Return API response
+            // ==========================================
+
             if (result == IngestResult::Recorded) {
 
                 response["result"] = "recorded";
+
                 response["message"] =
-                    "Transaction added to analytics.";
+                    "Transaction saved to MySQL and added to analytics.";
 
                 return crow::response(
                     201,
@@ -293,6 +444,7 @@ int main() {
             if (result == IngestResult::Duplicate) {
 
                 response["result"] = "duplicate";
+
                 response["message"] =
                     "Transaction was already processed.";
 
@@ -303,14 +455,14 @@ int main() {
             }
 
             response["result"] = "ignored";
+
             response["message"] =
-                "Non-successful transaction was not included in analytics.";
+                "Transaction saved to MySQL but excluded from analytics.";
 
             return crow::response(
                 202,
                 std::move(response)
             );
-
         }
         catch (const std::invalid_argument& exception) {
 
@@ -325,6 +477,7 @@ int main() {
         catch (const std::exception& exception) {
 
             return errorResponse(500, exception.what());
+
         }
     });
 
