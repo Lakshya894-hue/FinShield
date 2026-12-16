@@ -5,6 +5,10 @@
 // =============================================
 
 const API_BASE = "http://127.0.0.1:8080";
+const AUTH_TOKEN_KEY = "finshield.sessionToken";
+
+let currentUser = null;
+let dashboardPollingId = null;
 
 const MAX_UINT64 = 18446744073709551615n;
 const MAX_SIGNED_INT64 = 9223372036854775807n;
@@ -30,14 +34,21 @@ function setText(id, value) {
 // =============================================
 
 async function apiRequest(path, options = {}) {
+    const headers = {
+        ...(options.body ? {
+            "Content-Type": "application/json"
+        } : {}),
+        ...options.headers
+    };
+
+    const token = sessionStorage.getItem(AUTH_TOKEN_KEY);
+    if (token && !headers.Authorization) {
+        headers.Authorization = `Bearer ${token}`;
+    }
+
     const response = await fetch(`${API_BASE}${path}`, {
         ...options,
-        headers: {
-            ...(options.body ? {
-                "Content-Type": "application/json"
-            } : {}),
-            ...options.headers
-        }
+        headers
     });
 
     const responseText = await response.text();
@@ -63,6 +74,215 @@ async function apiRequest(path, options = {}) {
         status: response.status,
         data
     };
+}
+
+
+// =============================================
+// Authentication UI and API
+// =============================================
+
+function authFeedback(message = "", type = "") {
+    const feedback = element("authFeedback");
+    feedback.textContent = message;
+    feedback.className = type ? `auth-feedback ${type}` : "auth-feedback";
+}
+
+function setAuthView(view) {
+    const isLogin = view === "login";
+
+    element("loginForm").classList.toggle("is-hidden", !isLogin);
+    element("registerForm").classList.toggle("is-hidden", isLogin);
+
+    element("loginTab").classList.toggle("active", isLogin);
+    element("registerTab").classList.toggle("active", !isLogin);
+
+    element("loginTab").setAttribute("aria-selected", String(isLogin));
+    element("registerTab").setAttribute("aria-selected", String(!isLogin));
+
+    setText(
+        "authFormTitle",
+        isLogin ? "Sign in to your workspace" : "Create your FinShield account"
+    );
+
+    setText(
+        "authFormSubtitle",
+        isLogin
+            ? "Use your registered email and password to continue."
+            : "Create a customer account to access the analytics workspace."
+    );
+
+    authFeedback("");
+}
+
+function showAuthScreen(message = "", type = "info") {
+    currentUser = null;
+
+    if (dashboardPollingId !== null) {
+        clearInterval(dashboardPollingId);
+        dashboardPollingId = null;
+    }
+
+    element("appShell").classList.add("is-hidden");
+    element("authScreen").classList.remove("is-hidden");
+
+    if (message) {
+        authFeedback(message, type);
+    }
+}
+
+function showDashboard(user) {
+    if (!user || !user.userId || !user.role) {
+        throw new Error("The API returned an incomplete user identity.");
+    }
+
+    currentUser = user;
+
+    const username = user.username || "FinShield user";
+    const role = String(user.role).toLowerCase();
+
+    setText("userDisplayName", username);
+    setText("userRoleBadge", role.toUpperCase());
+    setText("userAvatar", username.trim().charAt(0).toUpperCase() || "U");
+
+    element("userRoleBadge").classList.toggle("admin", role === "admin");
+
+    element("authScreen").classList.add("is-hidden");
+    element("appShell").classList.remove("is-hidden");
+
+    refreshDashboard();
+
+    if (dashboardPollingId === null) {
+        dashboardPollingId = setInterval(refreshDashboard, 5000);
+    }
+}
+
+async function handleLogin(event) {
+    event.preventDefault();
+
+    const button = element("loginSubmit");
+    const email = element("loginEmail").value.trim();
+    const password = element("loginPassword").value;
+
+    button.disabled = true;
+    authFeedback("Authenticating with FinShield...", "info");
+
+    try {
+        const result = await apiRequest("/api/auth/login", {
+            method: "POST",
+            body: JSON.stringify({ email, password })
+        });
+
+        const token = result.data.sessionToken;
+        if (typeof token !== "string" || token.length !== 64) {
+            throw new Error("The API did not return a valid session token.");
+        }
+
+        // Keep the short-lived demo session in sessionStorage, not localStorage.
+        sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+
+        // Confirm the token with the server before opening the dashboard.
+        const identity = await apiRequest("/api/auth/me");
+        showDashboard(identity.data.user);
+
+        element("loginForm").reset();
+    }
+    catch (error) {
+        sessionStorage.removeItem(AUTH_TOKEN_KEY);
+        authFeedback(error.message || "Sign in failed. Please try again.", "error");
+    }
+    finally {
+        button.disabled = false;
+    }
+}
+
+async function handleRegistration(event) {
+    event.preventDefault();
+
+    const button = element("registerSubmit");
+    const username = element("registerUsername").value.trim();
+    const email = element("registerEmail").value.trim();
+    const password = element("registerPassword").value;
+    const passwordConfirm = element("registerPasswordConfirm").value;
+
+    if (password !== passwordConfirm) {
+        authFeedback("The passwords do not match.", "error");
+        return;
+    }
+
+    if (password.length < 12) {
+        authFeedback("Use a password containing at least 12 characters.", "error");
+        return;
+    }
+
+    button.disabled = true;
+    authFeedback("Creating your customer account...", "info");
+
+    try {
+        const result = await apiRequest("/api/auth/register", {
+            method: "POST",
+            body: JSON.stringify({ username, email, password })
+        });
+
+        element("loginEmail").value = email;
+        element("registerForm").reset();
+        setAuthView("login");
+        authFeedback(
+            result.data.message || "Account created. Sign in to continue.",
+            "success"
+        );
+    }
+    catch (error) {
+        authFeedback(error.message || "Registration failed. Please try again.", "error");
+    }
+    finally {
+        button.disabled = false;
+    }
+}
+
+async function handleLogout() {
+    const button = element("logoutButton");
+    button.disabled = true;
+
+    let message = "You have signed out.";
+    let type = "success";
+
+    try {
+        await apiRequest("/api/auth/logout", { method: "POST" });
+    }
+    catch (error) {
+        // Always clear the browser copy. The server may still have an active
+        // token if it was unreachable, so report that revocation was unconfirmed.
+        message = `Signed out locally. Server logout could not be confirmed: ${error.message}`;
+        type = "info";
+    }
+    finally {
+        sessionStorage.removeItem(AUTH_TOKEN_KEY);
+        showAuthScreen(message, type);
+        element("loginForm").reset();
+        button.disabled = false;
+        setAuthView("login");
+    }
+}
+
+async function restoreSession() {
+    const token = sessionStorage.getItem(AUTH_TOKEN_KEY);
+
+    if (!token) {
+        showAuthScreen();
+        return;
+    }
+
+    try {
+        const result = await apiRequest("/api/auth/me");
+        showDashboard(result.data.user);
+    }
+    catch (error) {
+        sessionStorage.removeItem(AUTH_TOKEN_KEY);
+        showAuthScreen(
+            "Your session has expired or is no longer valid. Please sign in again.",
+            "info"
+        );
+    }
 }
 
 // =============================================
@@ -196,7 +416,7 @@ function updateApiStatus(online, message = "") {
 // =============================================
 
 async function refreshDashboard() {
-    if (dashboardRefreshInProgress) {
+    if (!currentUser || dashboardRefreshInProgress) {
         return;
     }
 
@@ -629,6 +849,13 @@ async function lookupRecipient(event) {
 // Event Listeners
 // =============================================
 
+element("loginTab").addEventListener("click", () => setAuthView("login"));
+element("registerTab").addEventListener("click", () => setAuthView("register"));
+
+element("loginForm").addEventListener("submit", handleLogin);
+element("registerForm").addEventListener("submit", handleRegistration);
+element("logoutButton").addEventListener("click", handleLogout);
+
 element("transactionForm").addEventListener(
     "submit",
     submitTransaction
@@ -648,12 +875,9 @@ element("refreshButton").addEventListener(
 // Application Startup
 // =============================================
 
-// Set the first transaction ID automatically.
-element("transactionId").value =
-    generateTransactionId();
+// Prepare a transaction ID; the dashboard remains hidden until
+// the API validates an existing session or the user signs in.
+element("transactionId").value = generateTransactionId();
 
-// Load the dashboard from the REST API.
-refreshDashboard();
-
-// Refresh server-side metrics every five seconds.
-setInterval(refreshDashboard, 5000);
+setAuthView("login");
+restoreSession();
