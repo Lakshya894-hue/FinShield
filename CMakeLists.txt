@@ -73,6 +73,38 @@ if(NOT FINSHIELD_MARIADB_INCLUDE_DIR OR
     )
 endif()
 
+
+# ==============================
+# Libsodium
+# ==============================
+
+set(
+    FINSHIELD_SODIUM_ROOT
+    "${FINSHIELD_MARIADB_ROOT}"
+    CACHE PATH "Libsodium installation root"
+)
+
+find_path(
+    FINSHIELD_SODIUM_INCLUDE_DIR
+    NAMES sodium.h
+    PATHS "${FINSHIELD_SODIUM_ROOT}/include"
+    NO_DEFAULT_PATH
+)
+
+find_library(
+    FINSHIELD_SODIUM_LIBRARY
+    NAMES sodium libsodium
+    PATHS "${FINSHIELD_SODIUM_ROOT}/lib"
+    NO_DEFAULT_PATH
+)
+
+if(NOT FINSHIELD_SODIUM_INCLUDE_DIR OR
+   NOT FINSHIELD_SODIUM_LIBRARY)
+    message(FATAL_ERROR
+        "Libsodium headers or library were not found."
+    )
+endif()
+
 # Add Crow as a local CMake subproject.
 add_subdirectory(external/Crow EXCLUDE_FROM_ALL)
 
@@ -151,6 +183,38 @@ endif()
 
 
 # ==============================
+# Authentication Library
+# ==============================
+
+add_library(finshield_auth STATIC
+    modules/auth/password_hasher.cpp
+    modules/auth/user_repository.cpp
+    modules/auth/session_manager.cpp
+    modules/auth/auth_service.cpp
+)
+
+target_include_directories(finshield_auth
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+        ${FINSHIELD_SODIUM_INCLUDE_DIR}
+        ${FINSHIELD_MARIADB_INCLUDE_DIR}
+)
+
+target_link_libraries(finshield_auth
+    PUBLIC
+        finshield_database
+        "${FINSHIELD_SODIUM_LIBRARY}"
+)
+
+if(MSVC)
+    target_compile_options(finshield_auth PRIVATE /W4)
+else()
+    target_compile_options(finshield_auth
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+# ==============================
 # Database Connection Check
 # ==============================
 
@@ -190,6 +254,7 @@ target_link_libraries(finshield_api
     PRIVATE
         finshield_analytics
         finshield_database
+        finshield_auth
         Crow::Crow
         Threads::Threads
 )
@@ -219,6 +284,71 @@ endif()
 include(CTest)
 
 if(BUILD_TESTING)
+    
+
+
+    # ==============================
+    # Auth Service Tests
+    # ==============================
+
+    add_executable(auth_service_test
+    tests/auth_service_test.cpp
+    )
+
+    target_link_libraries(auth_service_test
+    PRIVATE finshield_auth
+    )
+
+    add_test(
+    NAME AuthServiceTests
+    COMMAND auth_service_test
+    )
+
+    set_tests_properties(
+    AuthServiceTests
+    PROPERTIES ENVIRONMENT
+        "FINSHIELD_DB_NAME=finshield_auth_test_db"
+    )
+    
+    # ==============================
+    # Session Manager Tests
+    # ==============================
+
+    add_executable(session_manager_test
+    tests/session_manager_test.cpp
+    )
+
+    target_link_libraries(session_manager_test
+    PRIVATE finshield_auth
+    )
+
+    add_test(
+    NAME SessionManagerTests
+    COMMAND session_manager_test
+    )
+
+    set_tests_properties(
+    SessionManagerTests
+    PROPERTIES ENVIRONMENT
+        "FINSHIELD_DB_NAME=finshield_auth_test_db"
+    )
+    
+    # ==============================
+    # Password Hasher Tests
+    # ==============================
+
+    add_executable(password_hasher_test
+    tests/password_hasher_test.cpp
+    )
+
+    target_link_libraries(password_hasher_test
+    PRIVATE finshield_auth
+    )
+
+    add_test(
+    NAME PasswordHasherTests
+    COMMAND password_hasher_test
+    )
 
     add_executable(hash_map_test
         tests/hash_map_test.cpp
@@ -258,6 +388,30 @@ if(BUILD_TESTING)
     add_test(
     NAME HashSetTests
     COMMAND hash_set_test
+    )
+
+
+    # ==============================
+    # User Repository Tests
+    # ==============================
+
+    add_executable(user_repository_test
+    tests/user_repository_test.cpp
+    )
+
+    target_link_libraries(user_repository_test
+    PRIVATE finshield_auth
+    )
+
+    add_test(
+    NAME UserRepositoryTests
+    COMMAND user_repository_test
+    )
+
+    set_tests_properties(
+    UserRepositoryTests
+    PROPERTIES ENVIRONMENT
+        "FINSHIELD_DB_NAME=finshield_auth_test_db"
     )
 
     # Doubly Linked List Tests

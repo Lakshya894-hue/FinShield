@@ -1,26 +1,27 @@
 #include "finshield/analytics/transaction_analytics.hpp"
-#include "crow/middlewares/cors.h"
-
+#include "finshield/auth/auth_service.hpp"
 #include "finshield/database/database.hpp"
-
-#include <chrono>
-#include <memory>
+#include "crow/middlewares/cors.h"
 
 #include <crow.h>
-#include <iomanip>
-#include <sstream>
 
-#include "finshield/analytics/transaction_analytics.hpp"
-#include "crow/middlewares/cors.h"
-
-#include <stdexcept>
+#include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <cctype>
 #include <cstdint>
+#include <deque>
+#include <iomanip>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -152,24 +153,211 @@ bool parseTransactionStatus(
     return true;
 }
 
+// Read a string field without accepting implicit JSON conversions.
+bool readStringField(
+    const crow::json::rvalue& object,
+    const char* fieldName,
+    std::string& result,
+    std::size_t maximumBytes
+) {
+    if (!object.has(fieldName) ||
+        object[fieldName].t() != crow::json::type::String) {
+        return false;
+    }
+
+    result = static_cast<std::string>(object[fieldName]);
+    return !result.empty() && result.size() <= maximumBytes;
+}
+
+// A bounded per-email limiter. It tracks at most 4096 keys and permits
+// five registration/login attempts per email in a rolling 15-minute window.
+// This is an in-process development safeguard, not a substitute for
+// IP-aware rate limiting at a production reverse proxy/API gateway.
+class AuthAttemptLimiter {
+public:
+    bool allow(const std::string& operation, const std::string& email) {
+        using Clock = std::chrono::steady_clock;
+        const auto now = Clock::now();
+        const std::string key = makeKey(operation, email);
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto entry = attempts_.find(key);
+
+        if (entry == attempts_.end() &&
+            attempts_.size() >= maximumTrackedKeys_) {
+            pruneAll(now);
+            entry = attempts_.find(key);
+        }
+
+        if (entry == attempts_.end()) {
+            if (attempts_.size() >= maximumTrackedKeys_) {
+                return false;
+            }
+            entry = attempts_.try_emplace(key).first;
+        }
+
+        pruneEntry(entry->second, now);
+        if (entry->second.size() >= maximumAttempts_) {
+            return false;
+        }
+
+        entry->second.push_back(now);
+        return true;
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+
+    static constexpr std::size_t maximumTrackedKeys_ = 4096;
+    static constexpr std::size_t maximumAttempts_ = 5;
+    static constexpr auto attemptWindow_ = std::chrono::minutes(15);
+
+    static std::string makeKey(
+        const std::string& operation,
+        const std::string& email
+    ) {
+        std::string key = operation + ":";
+        key.reserve(key.size() + email.size());
+        for (unsigned char character : email) {
+            key.push_back(static_cast<char>(std::tolower(character)));
+        }
+        return key;
+    }
+
+    static void pruneEntry(
+        std::deque<TimePoint>& timestamps,
+        TimePoint now
+    ) {
+        while (!timestamps.empty() &&
+               now - timestamps.front() >= attemptWindow_) {
+            timestamps.pop_front();
+        }
+    }
+
+    void pruneAll(TimePoint now) {
+        for (auto entry = attempts_.begin(); entry != attempts_.end();) {
+            pruneEntry(entry->second, now);
+            if (entry->second.empty()) {
+                entry = attempts_.erase(entry);
+            } else {
+                ++entry;
+            }
+        }
+    }
+
+    std::mutex mutex_;
+    std::unordered_map<std::string, std::deque<TimePoint>> attempts_;
+};
+
+// Bound expensive Argon2id work so concurrent requests cannot cause
+// unbounded memory/CPU pressure. Two operations may run simultaneously.
+class AuthWorkLimiter {
+public:
+    bool tryAcquire() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (active_ >= maximumConcurrent_) {
+            return false;
+        }
+        ++active_;
+        return true;
+    }
+
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (active_ > 0) {
+            --active_;
+        }
+    }
+
+private:
+    static constexpr std::size_t maximumConcurrent_ = 2;
+    std::mutex mutex_;
+    std::size_t active_ = 0;
+};
+
+class AuthWorkGuard {
+public:
+    explicit AuthWorkGuard(AuthWorkLimiter& limiter)
+        : limiter_(&limiter), acquired_(limiter.tryAcquire()) {}
+
+    ~AuthWorkGuard() {
+        if (acquired_) {
+            limiter_->release();
+        }
+    }
+
+    AuthWorkGuard(const AuthWorkGuard&) = delete;
+    AuthWorkGuard& operator=(const AuthWorkGuard&) = delete;
+
+    bool acquired() const noexcept { return acquired_; }
+
+private:
+    AuthWorkLimiter* limiter_;
+    bool acquired_;
+};
+
+std::optional<std::string> readBearerToken(const crow::request& request) {
+    const std::string authorization =
+        request.get_header_value("Authorization");
+    constexpr std::string_view prefix = "Bearer ";
+
+    if (authorization.size() != prefix.size() + 64 ||
+        authorization.compare(0, prefix.size(), prefix) != 0) {
+        return std::nullopt;
+    }
+
+    return authorization.substr(prefix.size());
+}
+
+crow::json::wvalue identityJson(
+    const finshield::auth::SessionIdentity& identity
+) {
+    crow::json::wvalue user;
+    user["userId"] = std::to_string(identity.userId);
+    user["username"] = identity.username;
+    user["email"] = identity.email;
+    user["role"] = identity.role == finshield::auth::UserRole::Admin
+        ? "admin"
+        : "customer";
+
+    if (identity.accountId.has_value()) {
+        user["accountId"] = std::to_string(*identity.accountId);
+    }
+
+    return user;
+}
+
+crow::response rateLimitedResponse() {
+    crow::response response = errorResponse(
+        429,
+        "Too many attempts. Please wait before trying again."
+    );
+    response.add_header("Retry-After", "900");
+    return response;
+}
+
 } // namespace
 
 int main() {
 
-    // Initialize the database connection before accepting requests.
+    // Initialize database and authentication services before accepting requests.
     std::unique_ptr<Database> database;
+    std::unique_ptr<finshield::auth::AuthService> authService;
 
     try {
         const auto config =
             finshield::database::DatabaseConfig::fromEnvironment();
 
         database = std::make_unique<Database>(config);
+        authService = std::make_unique<finshield::auth::AuthService>(config);
 
         std::cout << "MySQL connected successfully.\n";
-        std::cout << "Database: " << config.database << "\n\n";
+        std::cout << "Database: " << config.database << "\n";
+        std::cout << "Authentication service initialized.\n\n";
     }
     catch (const std::exception& exception) {
-        std::cerr << "Database initialization failed: "
+        std::cerr << "Database/authentication initialization failed: "
                   << exception.what() << '\n';
         return 1;
     }
@@ -224,6 +412,9 @@ int main() {
     // Protect this shared connection from concurrent API requests.
     std::mutex databaseMutex;
 
+    AuthAttemptLimiter authAttemptLimiter;
+    AuthWorkLimiter authWorkLimiter;
+
     crow::App<crow::CORSHandler> app;
     auto& cors = app.get_middleware<crow::CORSHandler>();
 
@@ -231,9 +422,10 @@ int main() {
     .origin("http://127.0.0.1:5500")
     .methods(
         crow::HTTPMethod::Get,
-        crow::HTTPMethod::Post
+        crow::HTTPMethod::Post,
+        crow::HTTPMethod::Options
     )
-    .headers("Content-Type")
+    .headers("Content-Type", "Authorization")
     .max_age(600);
 
     // =====================================================
@@ -249,6 +441,187 @@ int main() {
         response["service"] = "FinShield API";
 
         return response;
+    });
+
+
+    // =====================================================
+    // Authentication: Register Customer
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/auth/register")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        std::string username;
+        std::string email;
+        std::string password;
+
+        if (!readStringField(body, "username", username, 50) ||
+            !readStringField(body, "email", email, 254) ||
+            !readStringField(body, "password", password, 1024)) {
+            return errorResponse(
+                400,
+                "username, email and password must be non-empty strings "
+                "within their allowed size limits."
+            );
+        }
+
+        if (!authAttemptLimiter.allow("register", email)) {
+            return rateLimitedResponse();
+        }
+
+        AuthWorkGuard workGuard(authWorkLimiter);
+        if (!workGuard.acquired()) {
+            return errorResponse(
+                503,
+                "Authentication capacity is temporarily busy. Please retry."
+            );
+        }
+
+        try {
+            // Do not accept accountId or role from public registration.
+            const auto result = authService->registerCustomer(
+                username,
+                email,
+                password,
+                std::nullopt
+            );
+
+            if (result == finshield::auth::CreateUserResult::Duplicate) {
+                return errorResponse(
+                    409,
+                    "Username or email is already registered."
+                );
+            }
+
+            crow::json::wvalue response;
+            response["message"] = "Customer account registered successfully.";
+            return crow::response(201, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Registration could not be completed.");
+        }
+    });
+
+    // =====================================================
+    // Authentication: Login
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/auth/login")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        std::string email;
+        std::string password;
+        if (!readStringField(body, "email", email, 254) ||
+            !readStringField(body, "password", password, 1024)) {
+            return errorResponse(
+                400,
+                "email and password must be non-empty strings "
+                "within their allowed size limits."
+            );
+        }
+
+        if (!authAttemptLimiter.allow("login", email)) {
+            return rateLimitedResponse();
+        }
+
+        AuthWorkGuard workGuard(authWorkLimiter);
+        if (!workGuard.acquired()) {
+            return errorResponse(
+                503,
+                "Authentication capacity is temporarily busy. Please retry."
+            );
+        }
+
+        try {
+            const auto result = authService->login(email, password);
+            if (result.status != finshield::auth::LoginStatus::Authenticated ||
+                !result.identity.has_value()) {
+                return errorResponse(401, "Invalid email or password.");
+            }
+
+            crow::json::wvalue response;
+            response["sessionToken"] = result.sessionToken;
+            response["tokenType"] = "Bearer";
+            response["expiresInSeconds"] = 86400;
+            response["user"] = identityJson(*result.identity);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Login could not be completed.");
+        }
+    });
+
+    // =====================================================
+    // Authentication: Current User
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/auth/me")
+    ([&](const crow::request& request) -> crow::response {
+        const auto token = readBearerToken(request);
+        if (!token.has_value()) {
+            return errorResponse(401, "A valid Bearer session token is required.");
+        }
+
+        try {
+            const auto identity = authService->authenticate(*token);
+            if (!identity.has_value()) {
+                return errorResponse(401, "Session is invalid or has expired.");
+            }
+
+            crow::json::wvalue response;
+            response["user"] = identityJson(*identity);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Session validation could not be completed.");
+        }
+    });
+
+    // =====================================================
+    // Authentication: Logout
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/auth/logout")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        const auto token = readBearerToken(request);
+        if (!token.has_value()) {
+            return errorResponse(401, "A valid Bearer session token is required.");
+        }
+
+        try {
+            if (!authService->logout(*token)) {
+                return errorResponse(401, "Session is invalid or has expired.");
+            }
+
+            crow::json::wvalue response;
+            response["message"] = "Logged out successfully.";
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Logout could not be completed.");
+        }
     });
 
     // =====================================================
@@ -601,6 +974,10 @@ int main() {
     std::cout
         << "Available endpoints:\n"
         << "GET  /api/health\n"
+        << "POST /api/auth/register\n"
+        << "POST /api/auth/login\n"
+        << "GET  /api/auth/me\n"
+        << "POST /api/auth/logout\n"
         << "POST /api/analytics/transactions\n"
         << "GET  /api/analytics/summary\n"
         << "GET  /api/analytics/recipients/{id}\n\n";

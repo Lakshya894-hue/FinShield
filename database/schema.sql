@@ -47,3 +47,76 @@ CREATE TABLE IF NOT EXISTS transactions (
 
     CONSTRAINT chk_transaction_amount CHECK (amount_paise > 0)
 ) ENGINE=InnoDB;
+
+-- =========================================
+-- USER AUTHENTICATION
+-- =========================================
+
+CREATE TABLE IF NOT EXISTS users (
+    user_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    username VARCHAR(50) NOT NULL,
+    email VARCHAR(254) NOT NULL,
+
+    password_hash VARCHAR(255)
+        CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+
+    role ENUM('customer', 'admin')
+        NOT NULL DEFAULT 'customer',
+
+    account_id BIGINT UNSIGNED NULL,
+
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+
+    created_at TIMESTAMP(3)
+        NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+
+    updated_at TIMESTAMP(3)
+        NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+        ON UPDATE CURRENT_TIMESTAMP(3),
+
+    PRIMARY KEY (user_id),
+
+    UNIQUE KEY uq_users_username (username),
+    UNIQUE KEY uq_users_email (email),
+    UNIQUE KEY uq_users_account (account_id),
+
+    CONSTRAINT fk_users_account
+        FOREIGN KEY (account_id)
+        REFERENCES accounts(account_id)
+        ON DELETE SET NULL
+
+) ENGINE=InnoDB;
+
+-- =========================================
+-- USER SESSIONS
+-- =========================================
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    user_id BIGINT UNSIGNED NOT NULL,
+
+    token_hash BINARY(32) NOT NULL,
+
+    created_at TIMESTAMP(3)
+        NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+
+    expires_at DATETIME(3) NOT NULL,
+
+    revoked_at DATETIME(3) NULL,
+
+    PRIMARY KEY (session_id),
+
+    UNIQUE KEY uq_sessions_token_hash (token_hash),
+
+    KEY idx_sessions_user_expiry (user_id, expires_at),
+
+    KEY idx_sessions_expiry (expires_at),
+
+    CONSTRAINT fk_sessions_user
+        FOREIGN KEY (user_id)
+        REFERENCES users(user_id)
+        ON DELETE CASCADE
+
+) ENGINE=InnoDB;
