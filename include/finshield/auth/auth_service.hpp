@@ -52,6 +52,12 @@ public:
     // Revoke a session.
     bool logout(const std::string& token);
 
+    // Administrative account linking. Authorization is enforced by the API layer.
+    LinkAccountResult linkAccount(
+        std::uint64_t userId,
+        AccountId accountId
+    );
+
 private:
     static void validateRegistration(
         const std::string& username,

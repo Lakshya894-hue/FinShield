@@ -247,4 +247,13 @@ bool AuthService::logout(const std::string& token) {
     return sessions_.revokeSession(token);
 }
 
+LinkAccountResult AuthService::linkAccount(
+    std::uint64_t userId,
+    AccountId accountId
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    return users_.linkAccount(userId, accountId);
+}
+
 } // namespace finshield::auth

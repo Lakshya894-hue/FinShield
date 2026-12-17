@@ -1,15 +1,18 @@
 param(
     [Parameter(Mandatory = $true)]
-    [string]$ServerPath
+    [string]$ServerPath,
+
+    [Parameter(Mandatory = $true)]
+    [string]$AdminBootstrapPath
 )
 
 $ErrorActionPreference = "Stop"
 
 $baseUrl = "http://127.0.0.1:8080"
-$server = $null
-$client = $null
+$script:server = $null
+$script:authToken = $null
 
-# Always use the isolated database for API integration tests.
+# Always use isolated API integration data. This process does not touch finshield_db.
 $env:FINSHIELD_DB_NAME = "finshield_api_test_db"
 
 if ([string]::IsNullOrWhiteSpace($env:FINSHIELD_DB_PASSWORD)) {
@@ -20,23 +23,23 @@ if (-not (Test-Path -LiteralPath $ServerPath)) {
     throw "API executable not found: $ServerPath"
 }
 
-$resolvedServerPath = (Resolve-Path -LiteralPath $ServerPath).Path
-$serverWorkingDirectory = Split-Path -Parent $resolvedServerPath
-$logPrefix = Join-Path $env:TEMP (
-    "finshield-api-integration-" + [guid]::NewGuid().ToString("N")
-)
+if (-not (Test-Path -LiteralPath $AdminBootstrapPath)) {
+    throw "Admin bootstrap executable not found: $AdminBootstrapPath"
+}
 
 Add-Type -AssemblyName System.Net.Http
-
-# Short per-request timeout prevents the readiness loop from exceeding
-# the CTest timeout when the API fails to start.
 $client = [System.Net.Http.HttpClient]::new()
-$client.Timeout = [TimeSpan]::FromSeconds(2)
+$client.Timeout = [TimeSpan]::FromSeconds(10)
 
 function Invoke-ApiRequest {
     param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet("GET", "POST")]
         [string]$Method,
+
+        [Parameter(Mandatory = $true)]
         [string]$Path,
+
         [object]$Body = $null
     )
 
@@ -55,7 +58,6 @@ function Invoke-ApiRequest {
     try {
         if ($null -ne $Body) {
             $json = ConvertTo-Json -InputObject $Body -Compress
-
             $request.Content = [System.Net.Http.StringContent]::new(
                 $json,
                 [System.Text.Encoding]::UTF8,
@@ -63,15 +65,18 @@ function Invoke-ApiRequest {
             )
         }
 
-        $response = $client.SendAsync(
-            $request
-        ).GetAwaiter().GetResult()
+        if (-not [string]::IsNullOrWhiteSpace($script:authToken)) {
+            $request.Headers.Authorization =
+                [System.Net.Http.Headers.AuthenticationHeaderValue]::new(
+                    "Bearer",
+                    $script:authToken
+                )
+        }
 
+        $response = $client.SendAsync($request).GetAwaiter().GetResult()
         try {
             $statusCode = [int]$response.StatusCode
-            $content = $response.Content.ReadAsStringAsync().
-                GetAwaiter().GetResult()
-
+            $content = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
             $data = $null
 
             if (-not [string]::IsNullOrWhiteSpace($content)) {
@@ -112,139 +117,7 @@ function Assert-True {
     Write-Host "[PASS] $Description"
 }
 
-function Get-ApiStartupLogs {
-    param([string]$Label)
-
-    $stdoutPath = "$logPrefix-$Label.stdout.log"
-    $stderrPath = "$logPrefix-$Label.stderr.log"
-
-    $parts = @()
-
-    if (Test-Path -LiteralPath $stdoutPath) {
-        $parts += "--- API stdout ($stdoutPath) ---"
-        $parts += Get-Content -LiteralPath $stdoutPath -Raw
-    }
-
-    if (Test-Path -LiteralPath $stderrPath) {
-        $parts += "--- API stderr ($stderrPath) ---"
-        $parts += Get-Content -LiteralPath $stderrPath -Raw
-    }
-
-    return ($parts -join [Environment]::NewLine)
-}
-
 function Start-FinShieldApi {
-    param([string]$Label)
-
-    $stdoutPath = "$logPrefix-$Label.stdout.log"
-    $stderrPath = "$logPrefix-$Label.stderr.log"
-
-    Remove-Item -LiteralPath $stdoutPath, $stderrPath `
-        -Force -ErrorAction SilentlyContinue
-
-    Write-Host "Starting FinShield API ($Label)..."
-
-    try {
-        $process = Start-Process `
-            -FilePath $resolvedServerPath `
-            -WorkingDirectory $serverWorkingDirectory `
-            -PassThru `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath `
-            -RedirectStandardError $stderrPath
-    }
-    catch {
-        throw "Could not launch FinShield API: $($_.Exception.Message)"
-    }
-
-    if ($null -eq $process) {
-        throw "Start-Process did not return an API process."
-    }
-
-    $ready = $false
-    $lastError = $null
-
-    # 30 attempts, 2-second HTTP timeout, plus a short pause.
-    for ($i = 0; $i -lt 30; $i++) {
-        $process.Refresh()
-
-        if ($process.HasExited) {
-            $logs = Get-ApiStartupLogs -Label $Label
-            throw "API process exited during startup (exit code $($process.ExitCode)).`n$logs"
-        }
-
-        try {
-            $health = Invoke-ApiRequest GET "/api/health"
-
-            if ($health.StatusCode -eq 200) {
-                $ready = $true
-                break
-            }
-
-            $lastError = "Health endpoint returned HTTP $($health.StatusCode)."
-        }
-        catch {
-            $lastError = $_.Exception.Message
-        }
-
-        Start-Sleep -Milliseconds 200
-    }
-
-    if (-not $ready) {
-        $process.Refresh()
-        $logs = Get-ApiStartupLogs -Label $Label
-
-        if ($process.HasExited) {
-            throw "API exited before becoming ready (exit code $($process.ExitCode)). Last request error: $lastError`n$logs"
-        }
-
-        throw "API did not become ready within the startup window. Last request error: $lastError`n$logs"
-    }
-
-    Write-Host "[PASS] API process starts ($Label)"
-    return $process
-}
-
-function Stop-FinShieldApi {
-    param([System.Diagnostics.Process]$Process)
-
-    if ($null -eq $Process) {
-        return
-    }
-
-    try {
-        $Process.Refresh()
-
-        if (-not $Process.HasExited) {
-            Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
-            [void]$Process.WaitForExit(10000)
-        }
-    }
-    finally {
-        $Process.Dispose()
-    }
-}
-
-function Wait-ForApiPortRelease {
-    for ($i = 0; $i -lt 40; $i++) {
-        $listener = Get-NetTCPConnection `
-            -LocalAddress 127.0.0.1 `
-            -LocalPort 8080 `
-            -State Listen `
-            -ErrorAction SilentlyContinue
-
-        if (-not $listener) {
-            return $true
-        }
-
-        Start-Sleep -Milliseconds 250
-    }
-
-    return $false
-}
-
-try {
-    # Refuse to interfere with a manually started API process.
     $existingListener = Get-NetTCPConnection `
         -LocalAddress 127.0.0.1 `
         -LocalPort 8080 `
@@ -255,38 +128,138 @@ try {
         throw "Port 8080 is already occupied. Stop the existing FinShield API before running integration tests."
     }
 
-    $server = Start-FinShieldApi -Label "initial"
+    $script:server = Start-Process `
+        -FilePath $ServerPath `
+        -PassThru `
+        -WindowStyle Hidden
+
+    $ready = $false
+    for ($i = 0; $i -lt 60; $i++) {
+        $script:server.Refresh()
+        if ($script:server.HasExited) {
+            throw "The FinShield API process exited during startup."
+        }
+
+        try {
+            $health = Invoke-ApiRequest GET "/api/health"
+            if ($health.StatusCode -eq 200) {
+                $ready = $true
+                break
+            }
+        }
+        catch {
+            # Keep waiting for the listener to become ready.
+        }
+
+        Start-Sleep -Milliseconds 250
+    }
+
+    Assert-True $ready "API server starts"
+}
+
+function Stop-FinShieldApi {
+    if ($null -ne $script:server) {
+        $script:server.Refresh()
+        if (-not $script:server.HasExited) {
+            Stop-Process -Id $script:server.Id -Force
+            $script:server.WaitForExit(10000) | Out-Null
+        }
+
+        $script:server.Dispose()
+        $script:server = $null
+    }
+
+    $released = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        $listener = Get-NetTCPConnection `
+            -LocalAddress 127.0.0.1 `
+            -LocalPort 8080 `
+            -State Listen `
+            -ErrorAction SilentlyContinue
+
+        if (-not $listener) {
+            $released = $true
+            break
+        }
+
+        Start-Sleep -Milliseconds 250
+    }
+
+    return $released
+}
+
+try {
+    Write-Host "`nStarting FinShield API with isolated database..."
+    Start-FinShieldApi
 
     $health = Invoke-ApiRequest GET "/api/health"
-    Assert-Equal $health.StatusCode 200 "Health endpoint HTTP status"
     Assert-Equal $health.Data.status "ok" "Health endpoint"
     Assert-Equal $health.Data.service "FinShield API" "Service name"
 
-    # Capture analytics recovered from the database at startup.
-    $baselineResult = Invoke-ApiRequest GET "/api/analytics/summary"
+    # -------------------------------------------------
+    # Verify protected routes reject unauthenticated calls.
+    # -------------------------------------------------
+    $unauthorized = Invoke-ApiRequest GET "/api/analytics/summary"
+    Assert-Equal $unauthorized.StatusCode 401 "Unauthenticated summary rejected"
 
-    Assert-Equal $baselineResult.StatusCode 200 `
-        "Initial recovered summary HTTP status"
+    $unauthorized = Invoke-ApiRequest GET "/api/analytics/recipients/1"
+    Assert-Equal $unauthorized.StatusCode 401 "Unauthenticated recipient lookup rejected"
+
+    $unauthorized = Invoke-ApiRequest POST "/api/analytics/transactions" @{}
+    Assert-Equal $unauthorized.StatusCode 401 "Unauthenticated transaction rejected"
+
+    # -------------------------------------------------
+    # Register a test user and promote it locally to admin.
+    # Public registration itself can only create customers.
+    # -------------------------------------------------
+    $adminTag = [guid]::NewGuid().ToString("N").Substring(0, 10)
+    $adminEmail = "api-admin.$adminTag@example.com"
+    $adminUsername = "api_admin_$adminTag"
+    $adminPassword = "FinShield-Admin-Test#2026"
+
+    $registration = Invoke-ApiRequest POST "/api/auth/register" @{
+        username = $adminUsername
+        email    = $adminEmail
+        password = $adminPassword
+    }
+    Assert-Equal $registration.StatusCode 201 "Admin test user registration"
+
+    $bootstrapOutput = & $AdminBootstrapPath promote $adminEmail --confirm 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Local admin bootstrap failed: $bootstrapOutput"
+    }
+    Write-Host "[PASS] Local-only administrator bootstrap"
+
+    $adminLogin = Invoke-ApiRequest POST "/api/auth/login" @{
+        email    = $adminEmail
+        password = $adminPassword
+    }
+    Assert-Equal $adminLogin.StatusCode 200 "Administrator login"
+    Assert-Equal $adminLogin.Data.user.role "admin" "Administrator role returned by API"
+
+    $adminToken = [string]$adminLogin.Data.sessionToken
+    Assert-True ($adminToken.Length -eq 64) "Administrator session token format"
+    $script:authToken = $adminToken
+
+    # -------------------------------------------------
+    # Record the baseline after API startup recovery.
+    # -------------------------------------------------
+    $baselineResult = Invoke-ApiRequest GET "/api/analytics/summary"
+    Assert-Equal $baselineResult.StatusCode 200 "Authenticated baseline summary"
 
     $baselineSummary = $baselineResult.Data
-
     $baselineTotal = [long]$baselineSummary.totalSuccessfulTransactions
     $baselineRecentCount = [int]$baselineSummary.recentTransactionCount
     $baselineRecentSum = [long]$baselineSummary.recentAmountSumPaise
 
-    Write-Host "Previously recovered successful transactions: $baselineTotal"
-
-    # Generate unique IDs for every test execution.
-    $runId = [long](
-        [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 10
-    )
-
+    # Generate unique transaction and account IDs for every run.
+    $runId = [long]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 10)
     $senderOne = [string]($runId + 501)
     $senderTwo = [string]($runId + 502)
     $senderThree = [string]($runId + 503)
     $recipientId = [string]($runId + 9001)
 
-    # First successful transaction.
+    # First successful transaction creates senderOne and recipient accounts.
     $first = @{
         transactionId  = [string]($runId + 1)
         senderId       = $senderOne
@@ -295,7 +268,6 @@ try {
         status         = "success"
         idempotencyKey = "api-test-$runId-first"
     }
-
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $first
     Assert-Equal $result.StatusCode 201 "First transaction HTTP status"
     Assert-Equal $result.Data.result "recorded" "First transaction recorded"
@@ -309,7 +281,6 @@ try {
         status         = "success"
         idempotencyKey = "api-test-$runId-second"
     }
-
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $second
     Assert-Equal $result.StatusCode 201 "Second transaction HTTP status"
     Assert-Equal $result.Data.result "recorded" "Second transaction recorded"
@@ -323,12 +294,11 @@ try {
         status         = "success"
         idempotencyKey = $first.idempotencyKey
     }
-
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $duplicate
     Assert-Equal $result.StatusCode 200 "Duplicate HTTP status"
     Assert-Equal $result.Data.result "duplicate" "Duplicate transaction rejected"
 
-    # Different transaction ID, but same idempotency key.
+    # Different transaction ID but same idempotency key.
     $idempotencyDuplicate = @{
         transactionId  = [string]($runId + 6)
         senderId       = $senderOne
@@ -337,12 +307,11 @@ try {
         status         = "success"
         idempotencyKey = $first.idempotencyKey
     }
-
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $idempotencyDuplicate
     Assert-Equal $result.StatusCode 200 "Idempotency duplicate HTTP status"
     Assert-Equal $result.Data.result "duplicate" "Duplicate idempotency key rejected"
 
-    # Failed transaction is persisted, but excluded from analytics.
+    # Failed transaction is persisted but excluded from successful analytics.
     $failed = @{
         transactionId = [string]($runId + 3)
         senderId      = $senderThree
@@ -350,87 +319,160 @@ try {
         amountPaise   = "25000"
         status        = "failed"
     }
-
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $failed
     Assert-Equal $result.StatusCode 202 "Failed transaction HTTP status"
     Assert-Equal $result.Data.result "ignored" "Failed transaction excluded"
 
-    # Summary after the two successful transactions.
-    $summaryResult = Invoke-ApiRequest GET "/api/analytics/summary"
-    Assert-Equal $summaryResult.StatusCode 200 "Summary HTTP status"
-    $summary = $summaryResult.Data
+    # Check aggregate metrics and recipient estimates.
+    $result = Invoke-ApiRequest GET "/api/analytics/summary"
+    Assert-Equal $result.StatusCode 200 "Summary HTTP status"
+    $summary = $result.Data
 
     $expectedTotal = [string]($baselineTotal + 2)
     $expectedRecentCount = [string]([Math]::Min(100, $baselineRecentCount + 2))
 
-    Assert-Equal $summary.totalSuccessfulTransactions `
-        $expectedTotal "Successful transaction count"
-
-    Assert-Equal $summary.recentTransactionCount `
-        $expectedRecentCount "Recent transaction count"
+    Assert-Equal $summary.totalSuccessfulTransactions $expectedTotal "Successful transaction count"
+    Assert-Equal $summary.recentTransactionCount $expectedRecentCount "Recent transaction count"
 
     if ($baselineRecentCount -lt 99) {
         $expectedSum = [string]($baselineRecentSum + 100000)
-
-        Assert-Equal $summary.recentAmountSumPaise `
-            $expectedSum "Recent amount sum"
+        Assert-Equal $summary.recentAmountSumPaise $expectedSum "Recent amount sum"
     }
 
-    # Recipient analytics.
     $result = Invoke-ApiRequest GET "/api/analytics/recipients/$recipientId"
-
     Assert-Equal $result.StatusCode 200 "Recipient HTTP status"
     Assert-Equal $result.Data.recipientId $recipientId "Recipient ID"
     Assert-Equal $result.Data.estimatedTransactionCount "2" "Recipient frequency"
     Assert-True $result.Data.possiblySeen "Recipient Bloom Filter membership"
 
+    # -------------------------------------------------
+    # Customer account ownership checks.
+    # -------------------------------------------------
+    $customerTag = [guid]::NewGuid().ToString("N").Substring(0, 10)
+    $customerEmail = "api-customer.$customerTag@example.com"
+    $customerUsername = "api_customer_$customerTag"
+    $customerPassword = "FinShield-Customer-Test#2026"
+
+    $registration = Invoke-ApiRequest POST "/api/auth/register" @{
+        username = $customerUsername
+        email    = $customerEmail
+        password = $customerPassword
+    }
+    Assert-Equal $registration.StatusCode 201 "Customer registration"
+
+    $customerLogin = Invoke-ApiRequest POST "/api/auth/login" @{
+        email    = $customerEmail
+        password = $customerPassword
+    }
+    Assert-Equal $customerLogin.StatusCode 200 "Customer login"
+    Assert-Equal $customerLogin.Data.user.role "customer" "Public registration creates customer role"
+
+    $customerToken = [string]$customerLogin.Data.sessionToken
+    $customerUserId = [string]$customerLogin.Data.user.userId
+
+    $script:authToken = $customerToken
+
+    $blockedTransaction = @{
+        transactionId = [string]($runId + 7)
+        senderId      = $senderOne
+        receiverId    = $recipientId
+        amountPaise   = "10000"
+        status        = "failed"
+    }
+    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $blockedTransaction
+    Assert-Equal $result.StatusCode 403 "Unlinked customer cannot submit transactions"
+
+    $result = Invoke-ApiRequest GET "/api/analytics/recipients/$recipientId"
+    Assert-Equal $result.StatusCode 403 "Customer cannot inspect another account's recipient analytics"
+
+    $result = Invoke-ApiRequest POST "/api/admin/users/$customerUserId/link-account" @{
+        accountId = $senderOne
+    }
+    Assert-Equal $result.StatusCode 403 "Customer cannot link payment accounts"
+
+    # An administrator links the existing senderOne account to this customer.
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/users/$customerUserId/link-account" @{
+        accountId = $senderOne
+    }
+    Assert-Equal $result.StatusCode 200 "Administrator links payment account"
+
+    # Session validation reloads the current account link from MySQL.
+    $script:authToken = $customerToken
+    $customerMe = Invoke-ApiRequest GET "/api/auth/me"
+    Assert-Equal $customerMe.StatusCode 200 "Linked customer session remains valid"
+    Assert-Equal $customerMe.Data.user.accountId $senderOne "Linked account appears in session identity"
+
+    # A customer can submit only from their linked sender account.
+    $ownedTransaction = @{
+        transactionId = [string]($runId + 8)
+        senderId      = $senderOne
+        receiverId    = [string]($runId + 9002)
+        amountPaise   = "10000"
+        status        = "failed"
+    }
+    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $ownedTransaction
+    Assert-Equal $result.StatusCode 202 "Customer may submit from linked account"
+
+    $spoofedTransaction = @{
+        transactionId = [string]($runId + 9)
+        senderId      = $senderTwo
+        receiverId    = [string]($runId + 9002)
+        amountPaise   = "10000"
+        status        = "failed"
+    }
+    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $spoofedTransaction
+    Assert-Equal $result.StatusCode 403 "Customer cannot spoof another sender account"
+
+    $result = Invoke-ApiRequest GET "/api/analytics/recipients/$senderOne"
+    Assert-Equal $result.StatusCode 200 "Customer may inspect their own linked account metrics"
+
+    $result = Invoke-ApiRequest GET "/api/analytics/recipients/$recipientId"
+    Assert-Equal $result.StatusCode 403 "Customer recipient analytics remain account-scoped"
+
+    $result = Invoke-ApiRequest GET "/api/analytics/summary"
+    Assert-Equal $result.StatusCode 200 "Authenticated customer may read aggregate dashboard summary"
+
+    # Return to admin identity for the remaining admin-wide checks.
+    $script:authToken = $adminToken
+
     # Invalid zero amount.
     $zero = @{
-        transactionId = [string]($runId + 4)
-        senderId      = "501"
-        receiverId    = "9004"
+        transactionId = [string]($runId + 10)
+        senderId      = $senderOne
+        receiverId    = [string]($runId + 9010)
         amountPaise   = "0"
         status        = "success"
     }
-
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $zero
     Assert-Equal $result.StatusCode 422 "Zero amount rejected"
 
     # Invalid status.
     $invalid = @{
-        transactionId = [string]($runId + 5)
-        senderId      = "501"
-        receiverId    = "9005"
+        transactionId = [string]($runId + 11)
+        senderId      = $senderOne
+        receiverId    = [string]($runId + 9011)
         amountPaise   = "10000"
         status        = "unknown"
     }
-
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $invalid
     Assert-Equal $result.StatusCode 400 "Invalid status rejected"
 
-    # Final consistency check before restart.
-    $beforeRestartResult = Invoke-ApiRequest GET "/api/analytics/summary"
+    $result = Invoke-ApiRequest GET "/api/analytics/summary"
+    Assert-Equal $result.Data.totalSuccessfulTransactions $expectedTotal `
+        "Invalid and failed requests did not change successful transaction count"
 
-    Assert-Equal $beforeRestartResult.StatusCode 200 "Final summary HTTP status"
-    $beforeRestart = $beforeRestartResult.Data
+    $beforeRestart = $result.Data
 
-    Assert-Equal $beforeRestart.totalSuccessfulTransactions `
-        $expectedTotal "Invalid requests did not change transaction count"
+    # -------------------------------------------------
+    # Restart API and verify database-backed recovery.
+    # -------------------------------------------------
+    Write-Host "`nStopping FinShield API for recovery verification..."
+    $released = Stop-FinShieldApi
+    Assert-True $released "Previous API process stopped"
 
-    # ==========================================
-    # API RESTART AND ANALYTICS RECOVERY TEST
-    # ==========================================
-
-    Write-Host "`nStopping FinShield API for recovery test..."
-
-    Stop-FinShieldApi -Process $server
-    $server = $null
-
-    $portReleased = Wait-ForApiPortRelease
-    Assert-True $portReleased "Previous API process stopped and port released"
-
-    # Start the API again against the same test database.
-    $server = Start-FinShieldApi -Label "restart"
+    Write-Host "`nRestarting FinShield API..."
+    Start-FinShieldApi
 
     $afterRestartResult = Invoke-ApiRequest GET "/api/analytics/summary"
     Assert-Equal $afterRestartResult.StatusCode 200 "Recovered summary HTTP status"
@@ -447,33 +489,36 @@ try {
     )
 
     foreach ($field in $fieldsToCompare) {
-        Assert-Equal $afterRestart.$field `
-            $beforeRestart.$field `
-            "Analytics recovery: $field"
+        Assert-Equal $afterRestart.$field $beforeRestart.$field "Analytics recovery: $field"
     }
 
-    # Verify recipient frequency and Bloom Filter membership after restart.
-    $recipientAfterRestart = Invoke-ApiRequest GET `
-        "/api/analytics/recipients/$recipientId"
+    $recipientAfterRestart = Invoke-ApiRequest GET "/api/analytics/recipients/$recipientId"
+    Assert-Equal $recipientAfterRestart.StatusCode 200 "Recipient recovery HTTP status"
+    Assert-Equal $recipientAfterRestart.Data.estimatedTransactionCount "2" "Recipient frequency after restart"
+    Assert-True $recipientAfterRestart.Data.possiblySeen "Recipient Bloom Filter recovery"
 
-    Assert-Equal $recipientAfterRestart.StatusCode 200 `
-        "Recipient recovery HTTP status"
+    $adminMe = Invoke-ApiRequest GET "/api/auth/me"
+    Assert-Equal $adminMe.StatusCode 200 "Admin session survives API restart"
+    Assert-Equal $adminMe.Data.user.role "admin" "Admin role survives API restart"
 
-    Assert-Equal $recipientAfterRestart.Data.estimatedTransactionCount `
-        "2" "Recipient frequency after restart"
+    # Revoke both test sessions and verify the admin token cannot be reused.
+    $logout = Invoke-ApiRequest POST "/api/auth/logout"
+    Assert-Equal $logout.StatusCode 200 "Admin logout"
 
-    Assert-True $recipientAfterRestart.Data.possiblySeen `
-        "Recipient Bloom Filter recovery"
+    $revoked = Invoke-ApiRequest GET "/api/auth/me"
+    Assert-Equal $revoked.StatusCode 401 "Revoked admin session rejected"
 
-    Write-Host "`n[PASS] Analytics survived API restart."
+    $script:authToken = $customerToken
+    $customerLogout = Invoke-ApiRequest POST "/api/auth/logout"
+    Assert-Equal $customerLogout.StatusCode 200 "Customer logout"
+    $script:authToken = $null
+
     Write-Host "`n========================================"
-    Write-Host "All FinShield API integration tests passed!"
+    Write-Host "All FinShield API authorization and persistence tests passed!"
     Write-Host "========================================"
 }
 finally {
-    Stop-FinShieldApi -Process $server
-
-    if ($null -ne $client) {
-        $client.Dispose()
-    }
+    $script:authToken = $null
+    Stop-FinShieldApi | Out-Null
+    $client.Dispose()
 }

@@ -214,6 +214,24 @@ else()
     )
 endif()
 
+# Local-only utility for bootstrapping an administrator.
+# It uses database credentials directly and is never exposed over HTTP.
+add_executable(finshield_admin_bootstrap
+    tools/admin_bootstrap.cpp
+)
+
+target_link_libraries(finshield_admin_bootstrap
+    PRIVATE finshield_auth
+)
+
+if(MSVC)
+    target_compile_options(finshield_admin_bootstrap PRIVATE /W4)
+else()
+    target_compile_options(finshield_admin_bootstrap
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
 # ==============================
 # Database Connection Check
 # ==============================
@@ -887,6 +905,7 @@ if(BUILD_TESTING)
             -ExecutionPolicy Bypass
             -File "${PROJECT_SOURCE_DIR}/tests/api_integration_test.ps1"
             -ServerPath "$<TARGET_FILE:finshield_api>"
+            -AdminBootstrapPath "$<TARGET_FILE:finshield_admin_bootstrap>"
         )
 
         set_tests_properties(

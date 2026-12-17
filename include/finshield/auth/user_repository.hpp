@@ -35,6 +35,13 @@ enum class CreateUserResult {
     Duplicate
 };
 
+enum class LinkAccountResult {
+    Linked,
+    UserNotFound,
+    AccountNotFound,
+    AccountAlreadyLinked
+};
+
 class UserRepository {
 public:
     explicit UserRepository(
@@ -61,6 +68,15 @@ public:
     std::optional<UserRecord> findByEmail(
         const std::string& email
     ) const;
+
+    // Local administrative bootstrap only; never exposed as a public API route.
+    bool promoteCustomerToAdmin(const std::string& email);
+
+    // Link an existing payment account to an existing authentication user.
+    LinkAccountResult linkAccount(
+        std::uint64_t userId,
+        AccountId accountId
+    );
 
 private:
     MYSQL* connection_ = nullptr;

@@ -146,6 +146,43 @@ function showDashboard(user) {
 
     element("userRoleBadge").classList.toggle("admin", role === "admin");
 
+    // Customer requests are bound to the account linked by an administrator.
+    // The backend still enforces ownership; readonly fields are only a UX aid.
+    const senderInput = element("senderId");
+    const recipientInput = element("lookupRecipientId");
+    const submitButton = element("submitTransaction");
+
+    if (role === "customer") {
+        senderInput.readOnly = true;
+        recipientInput.readOnly = true;
+
+        if (user.accountId) {
+            senderInput.value = String(user.accountId);
+            recipientInput.value = String(user.accountId);
+            submitButton.disabled = false;
+            showFeedback(
+                "Transactions will be submitted from your linked payment account.",
+                "info"
+            );
+        }
+        else {
+            senderInput.value = "";
+            recipientInput.value = "";
+            submitButton.disabled = true;
+            showFeedback(
+                "Your customer profile is not linked to a payment account. Contact an administrator before submitting transactions.",
+                "info"
+            );
+        }
+    }
+    else {
+        senderInput.readOnly = false;
+        recipientInput.readOnly = false;
+        submitButton.disabled = false;
+        element("transactionFeedback").textContent = "";
+        element("transactionFeedback").className = "form-feedback";
+    }
+
     element("authScreen").classList.add("is-hidden");
     element("appShell").classList.remove("is-hidden");
 
@@ -649,6 +686,14 @@ function renderActivityChart() {
 async function submitTransaction(event) {
     event.preventDefault();
 
+    if (currentUser?.role === "customer" && !currentUser.accountId) {
+        showFeedback(
+            "Your customer profile is not linked to a payment account. Contact an administrator.",
+            "info"
+        );
+        return;
+    }
+
     const submitButton = element("submitTransaction");
 
     submitButton.disabled = true;
@@ -755,6 +800,12 @@ function generateTransactionId() {
 
 async function lookupRecipient(event) {
     event.preventDefault();
+
+    if (currentUser?.role === "customer" && !currentUser.accountId) {
+        element("recipientResult").textContent =
+            "Your customer profile is not linked to a payment account. Contact an administrator.";
+        return;
+    }
 
     const button = element("recipientForm")
         .querySelector("button[type='submit']");

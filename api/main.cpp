@@ -310,6 +310,18 @@ std::optional<std::string> readBearerToken(const crow::request& request) {
     return authorization.substr(prefix.size());
 }
 
+std::optional<finshield::auth::SessionIdentity> authenticateRequest(
+    const crow::request& request,
+    const finshield::auth::AuthService& authService
+) {
+    const auto token = readBearerToken(request);
+    if (!token.has_value()) {
+        return std::nullopt;
+    }
+
+    return authService.authenticate(*token);
+}
+
 crow::json::wvalue identityJson(
     const finshield::auth::SessionIdentity& identity
 ) {
@@ -625,12 +637,96 @@ int main() {
     });
 
     // =====================================================
+    // Administrative: Link Existing Payment Account to User
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/users/<string>/link-account")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request,
+         const std::string& userIdText) -> crow::response {
+        std::optional<finshield::auth::SessionIdentity> identity;
+        try {
+            identity = authenticateRequest(request, *authService);
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Session validation could not be completed.");
+        }
+
+        if (!identity.has_value()) {
+            return errorResponse(401, "A valid Bearer session token is required.");
+        }
+
+        if (identity->role != finshield::auth::UserRole::Admin) {
+            return errorResponse(403, "Administrator privileges are required.");
+        }
+
+        std::uint64_t userId = 0;
+        if (!parseUnsignedText(userIdText, userId) || userId == 0) {
+            return errorResponse(400, "User ID must be a positive integer.");
+        }
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        std::uint64_t accountId = 0;
+        if (!readUnsignedField(body, "accountId", accountId) || accountId == 0) {
+            return errorResponse(400, "accountId must be a positive integer.");
+        }
+
+        try {
+            const auto result = authService->linkAccount(
+                userId,
+                static_cast<AccountId>(accountId)
+            );
+
+            if (result == finshield::auth::LinkAccountResult::UserNotFound) {
+                return errorResponse(404, "User was not found.");
+            }
+            if (result == finshield::auth::LinkAccountResult::AccountNotFound) {
+                return errorResponse(404, "Payment account was not found.");
+            }
+            if (result == finshield::auth::LinkAccountResult::AccountAlreadyLinked) {
+                return errorResponse(409, "Payment account is already linked to another user.");
+            }
+
+            crow::json::wvalue response;
+            response["message"] = "Payment account linked successfully.";
+            response["userId"] = std::to_string(userId);
+            response["accountId"] = std::to_string(accountId);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(400, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Payment account could not be linked.");
+        }
+    });
+
+    // =====================================================
     // 2. Submit Transaction
     // =====================================================
 
     CROW_ROUTE(app, "/api/analytics/transactions")
         .methods(crow::HTTPMethod::Post)
     ([&](const crow::request& request) -> crow::response {
+        std::optional<finshield::auth::SessionIdentity> identity;
+        try {
+            identity = authenticateRequest(request, *authService);
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Session validation could not be completed.");
+        }
+
+        if (!identity.has_value()) {
+            return errorResponse(401, "Authentication is required for this endpoint.");
+        }
 
         auto body = crow::json::load(request.body);
 
@@ -673,6 +769,24 @@ int main() {
                 400,
                 "Transaction and account IDs must be positive."
             );
+        }
+
+        // Customers may submit transactions only from their linked payment account.
+        // Administrators may submit simulated transactions for any account.
+        if (identity->role == finshield::auth::UserRole::Customer) {
+            if (!identity->accountId.has_value()) {
+                return errorResponse(
+                    403,
+                    "Your customer profile is not linked to a payment account. Contact an administrator."
+                );
+            }
+
+            if (senderId != static_cast<std::uint64_t>(*identity->accountId)) {
+                return errorResponse(
+                    403,
+                    "You may submit transactions only from your linked payment account."
+                );
+            }
         }
 
         if (amount == 0 ||
@@ -859,8 +973,21 @@ int main() {
     // =====================================================
 
     CROW_ROUTE(app, "/api/analytics/summary")
-    ([&] {
+    ([&](const crow::request& request) -> crow::response {
+        std::optional<finshield::auth::SessionIdentity> identity;
+        try {
+            identity = authenticateRequest(request, *authService);
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Session validation could not be completed.");
+        }
 
+        if (!identity.has_value()) {
+            return errorResponse(401, "Authentication is required for this endpoint.");
+        }
+
+        // This is an aggregate-only snapshot (no user-level transaction records),
+        // so it remains available to all authenticated roles for the dashboard.
         finshield::analytics::TransactionAnalyticsSnapshot summary;
 
         {
@@ -909,7 +1036,7 @@ int main() {
 
         response["moneyUnit"] = "paise";
 
-        return response;
+        return crow::response(200, std::move(response));
     });
 
     // =====================================================
@@ -917,7 +1044,19 @@ int main() {
     // =====================================================
 
     CROW_ROUTE(app, "/api/analytics/recipients/<string>")
-    ([&](const std::string& recipientText) -> crow::response {
+    ([&](const crow::request& request,
+         const std::string& recipientText) -> crow::response {
+        std::optional<finshield::auth::SessionIdentity> identity;
+        try {
+            identity = authenticateRequest(request, *authService);
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Session validation could not be completed.");
+        }
+
+        if (!identity.has_value()) {
+            return errorResponse(401, "Authentication is required for this endpoint.");
+        }
 
         std::uint64_t recipientId = 0;
 
@@ -928,6 +1067,17 @@ int main() {
                 400,
                 "Recipient ID must be a positive integer."
             );
+        }
+
+        // Customers may inspect only their own linked account's recipient metrics.
+        if (identity->role == finshield::auth::UserRole::Customer) {
+            if (!identity->accountId.has_value() ||
+                recipientId != static_cast<std::uint64_t>(*identity->accountId)) {
+                return errorResponse(
+                    403,
+                    "Customers may access recipient analytics only for their linked account."
+                );
+            }
         }
 
         std::uint64_t estimatedFrequency = 0;
@@ -956,7 +1106,7 @@ int main() {
         response["note"] =
             "Frequency and membership are probabilistic estimates.";
 
-        return response;
+        return crow::response(200, std::move(response));
     });
 
     // =====================================================
@@ -978,9 +1128,10 @@ int main() {
         << "POST /api/auth/login\n"
         << "GET  /api/auth/me\n"
         << "POST /api/auth/logout\n"
-        << "POST /api/analytics/transactions\n"
-        << "GET  /api/analytics/summary\n"
-        << "GET  /api/analytics/recipients/{id}\n\n";
+        << "POST /api/admin/users/{id}/link-account (admin)\n"
+        << "POST /api/analytics/transactions (authenticated)\n"
+        << "GET  /api/analytics/summary (authenticated)\n"
+        << "GET  /api/analytics/recipients/{id} (authenticated)\n\n";
 
     std::cout << "Starting server...\n";
 

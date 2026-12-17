@@ -446,4 +446,204 @@ std::optional<UserRecord> UserRepository::findByEmail(
     return user;
 }
 
+// ============================================
+// Promote Customer to Admin (local bootstrap)
+// ============================================
+
+bool UserRepository::promoteCustomerToAdmin(
+    const std::string& email
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error(
+            "User repository is not connected."
+        );
+    }
+
+    if (email.empty() || email.size() > 254) {
+        throw std::invalid_argument("Invalid email address.");
+    }
+
+    // Confirm the account exists before issuing the role update.
+    if (!findByEmail(email).has_value()) {
+        return false;
+    }
+
+    StatementGuard statement(connection_);
+    const char* sql =
+        "UPDATE users SET role = 'admin' WHERE email = ?";
+
+    if (mysql_stmt_prepare(
+            statement.get(), sql,
+            static_cast<unsigned long>(std::strlen(sql))
+        ) != 0) {
+        checkStatement(statement.get(), "Preparing admin promotion failed");
+    }
+
+    unsigned long emailLength = 0;
+    MYSQL_BIND parameter{};
+    bindText(parameter, email, emailLength);
+
+    if (mysql_stmt_bind_param(statement.get(), &parameter) != 0) {
+        checkStatement(statement.get(), "Binding admin promotion email failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Promoting user to admin failed");
+    }
+
+    return true;
+}
+
+// ============================================
+// Link Existing Payment Account to User
+// ============================================
+
+LinkAccountResult UserRepository::linkAccount(
+    std::uint64_t userId,
+    AccountId accountId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error(
+            "User repository is not connected."
+        );
+    }
+
+    if (userId == 0 || accountId == 0) {
+        throw std::invalid_argument(
+            "User ID and account ID must be positive."
+        );
+    }
+
+    bool userExists = false;
+    bool accountExists = false;
+    bool accountLinkedElsewhere = false;
+
+    {
+        StatementGuard statement(connection_);
+        const char* sql =
+            "SELECT "
+            "EXISTS(SELECT 1 FROM users WHERE user_id = ?), "
+            "EXISTS(SELECT 1 FROM accounts WHERE account_id = ?), "
+            "EXISTS(SELECT 1 FROM users WHERE account_id = ? AND user_id <> ?)";
+
+        if (mysql_stmt_prepare(
+                statement.get(), sql,
+                static_cast<unsigned long>(std::strlen(sql))
+            ) != 0) {
+            checkStatement(statement.get(), "Preparing account-link validation failed");
+        }
+
+        unsigned long long databaseUserId = userId;
+        unsigned long long databaseAccountId = accountId;
+        unsigned long long otherAccountId = accountId;
+        unsigned long long otherUserId = userId;
+        MYSQL_BIND parameters[4]{};
+
+        parameters[0].buffer_type = MYSQL_TYPE_LONGLONG;
+        parameters[0].buffer = &databaseUserId;
+        parameters[0].is_unsigned = 1;
+
+        parameters[1].buffer_type = MYSQL_TYPE_LONGLONG;
+        parameters[1].buffer = &databaseAccountId;
+        parameters[1].is_unsigned = 1;
+
+        parameters[2].buffer_type = MYSQL_TYPE_LONGLONG;
+        parameters[2].buffer = &otherAccountId;
+        parameters[2].is_unsigned = 1;
+
+        parameters[3].buffer_type = MYSQL_TYPE_LONGLONG;
+        parameters[3].buffer = &otherUserId;
+        parameters[3].is_unsigned = 1;
+
+        if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+            checkStatement(statement.get(), "Binding account-link validation failed");
+        }
+
+        if (mysql_stmt_execute(statement.get()) != 0) {
+            checkStatement(statement.get(), "Executing account-link validation failed");
+        }
+
+        unsigned char userFound = 0;
+        unsigned char accountFound = 0;
+        unsigned char linkedElsewhere = 0;
+        MYSQL_BIND results[3]{};
+
+        results[0].buffer_type = MYSQL_TYPE_TINY;
+        results[0].buffer = &userFound;
+        results[0].is_unsigned = 1;
+
+        results[1].buffer_type = MYSQL_TYPE_TINY;
+        results[1].buffer = &accountFound;
+        results[1].is_unsigned = 1;
+
+        results[2].buffer_type = MYSQL_TYPE_TINY;
+        results[2].buffer = &linkedElsewhere;
+        results[2].is_unsigned = 1;
+
+        if (mysql_stmt_bind_result(statement.get(), results) != 0) {
+            checkStatement(statement.get(), "Binding account-link validation results failed");
+        }
+
+        if (mysql_stmt_store_result(statement.get()) != 0) {
+            checkStatement(statement.get(), "Storing account-link validation failed");
+        }
+
+        const int fetchResult = mysql_stmt_fetch(statement.get());
+        if (fetchResult != 0) {
+            checkStatement(statement.get(), "Fetching account-link validation failed");
+            throw std::runtime_error("Account-link validation returned no result.");
+        }
+
+        userExists = userFound != 0;
+        accountExists = accountFound != 0;
+        accountLinkedElsewhere = linkedElsewhere != 0;
+    }
+
+    if (!userExists) {
+        return LinkAccountResult::UserNotFound;
+    }
+
+    if (!accountExists) {
+        return LinkAccountResult::AccountNotFound;
+    }
+
+    // A payment account belongs to at most one authentication user.
+    if (accountLinkedElsewhere != 0) {
+        return LinkAccountResult::AccountAlreadyLinked;
+    }
+
+    StatementGuard statement(connection_);
+    const char* sql =
+        "UPDATE users SET account_id = ? WHERE user_id = ?";
+
+    if (mysql_stmt_prepare(
+            statement.get(), sql,
+            static_cast<unsigned long>(std::strlen(sql))
+        ) != 0) {
+        checkStatement(statement.get(), "Preparing user account link failed");
+    }
+
+    unsigned long long databaseAccountId = accountId;
+    unsigned long long databaseUserId = userId;
+    MYSQL_BIND parameters[2]{};
+
+    parameters[0].buffer_type = MYSQL_TYPE_LONGLONG;
+    parameters[0].buffer = &databaseAccountId;
+    parameters[0].is_unsigned = 1;
+
+    parameters[1].buffer_type = MYSQL_TYPE_LONGLONG;
+    parameters[1].buffer = &databaseUserId;
+    parameters[1].is_unsigned = 1;
+
+    if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+        checkStatement(statement.get(), "Binding user account link failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Linking payment account failed");
+    }
+
+    return LinkAccountResult::Linked;
+}
+
 } // namespace finshield::auth
