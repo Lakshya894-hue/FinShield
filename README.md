@@ -52,3 +52,17 @@ FinShield is a C++20-based fintech simulation platform that combines UPI-style p
 ## Project Status
 
 Under active development.
+
+## Fraud Detection Flow
+
+The authenticated transaction API applies five rule-based checks before a transaction is stored:
+
+- High-value transaction detection.
+- Sender transaction-velocity detection.
+- Repeated-payment detection.
+- Unusual-spending detection using the sender's successful-payment median.
+- Suspicious-recipient detection using distinct senders.
+
+The server calculates the risk score and recommended action. Clients must not submit a transaction `status`. Low-risk payments are recorded; medium-risk payments are recorded with monitoring; high- and critical-risk payments are saved as pending for manual review. The transaction, assessment and triggered rule records are persisted in one database transaction. Recent transaction history is restored at API startup so fraud checks continue across restarts.
+
+The rules and thresholds are configurable simulation defaults for this educational project. They are not a production-trained fraud model or a connection to a real payment network.

@@ -1,11 +1,14 @@
-
+#include <cstddef>
 #ifndef FINSHIELD_DATABASE_DATABASE_HPP
 #define FINSHIELD_DATABASE_DATABASE_HPP
 
-#include <vector>
 #include <mysql.h>
+
 #include "finshield/core/types.hpp"
+#include "finshield/fraud/fraud_detection.hpp"
+
 #include <string>
+#include <vector>
 
 namespace finshield::database {
 
@@ -18,7 +21,6 @@ struct DatabaseConfig {
 
     static DatabaseConfig fromEnvironment();
 };
-
 
 enum class PersistResult {
     Inserted,
@@ -41,11 +43,33 @@ public:
 
     std::string serverVersion() const;
 
-    PersistResult saveTransaction(const Transaction& transaction);
+    // Existing transaction persistence interface.
+    PersistResult saveTransaction(
+        const Transaction& transaction
+    );
+
+    // Atomically save a transaction, its fraud assessment,
+    // and all triggered fraud rules.
+    PersistResult saveTransaction(
+        const Transaction& transaction,
+        const finshield::fraud::FraudAssessment& assessment
+    );
 
     std::vector<Transaction> loadSuccessfulTransactions() const;
 
+    std::vector<Transaction> loadRecentTransactions(
+        std::size_t limit = 10'000
+    ) const;
+
 private:
+
+    // Shared implementation. A null assessment preserves
+    // the original transaction-only persistence behaviour.
+    PersistResult saveTransactionInternal(
+        const Transaction& transaction,
+        const finshield::fraud::FraudAssessment* assessment
+    );
+
     MYSQL* connection_ = nullptr;
 };
 

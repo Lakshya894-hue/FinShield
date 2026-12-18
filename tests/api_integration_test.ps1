@@ -265,11 +265,11 @@ try {
         senderId       = $senderOne
         receiverId     = $recipientId
         amountPaise    = "45000"
-        status         = "success"
         idempotencyKey = "api-test-$runId-first"
     }
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $first
     Assert-Equal $result.StatusCode 201 "First transaction HTTP status"
+    Write-Host "First transaction API response: $(ConvertTo-Json $result.Data -Compress)"
     Assert-Equal $result.Data.result "recorded" "First transaction recorded"
 
     # Second successful transaction to the same recipient.
@@ -278,7 +278,6 @@ try {
         senderId       = $senderTwo
         receiverId     = $recipientId
         amountPaise    = "55000"
-        status         = "success"
         idempotencyKey = "api-test-$runId-second"
     }
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $second
@@ -291,7 +290,6 @@ try {
         senderId       = $senderOne
         receiverId     = $recipientId
         amountPaise    = "99999"
-        status         = "success"
         idempotencyKey = $first.idempotencyKey
     }
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $duplicate
@@ -304,38 +302,57 @@ try {
         senderId       = $senderOne
         receiverId     = $recipientId
         amountPaise    = "30000"
-        status         = "success"
         idempotencyKey = $first.idempotencyKey
     }
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $idempotencyDuplicate
     Assert-Equal $result.StatusCode 200 "Idempotency duplicate HTTP status"
     Assert-Equal $result.Data.result "duplicate" "Duplicate idempotency key rejected"
 
-    # Failed transaction is persisted but excluded from successful analytics.
-    $failed = @{
+    # High-value payments receive a Medium risk score and are recorded with monitoring.
+    $highValue = @{
         transactionId = [string]($runId + 3)
         senderId      = $senderThree
         receiverId    = [string]($runId + 9003)
-        amountPaise   = "25000"
-        status        = "failed"
+        amountPaise   = "5000000"
     }
-    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $failed
-    Assert-Equal $result.StatusCode 202 "Failed transaction HTTP status"
-    Assert-Equal $result.Data.result "ignored" "Failed transaction excluded"
+    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $highValue
+    Assert-Equal $result.StatusCode 201 "Medium-risk transaction HTTP status"
+    Assert-Equal $result.Data.result "recorded" "Medium-risk transaction recorded"
+    Assert-Equal $result.Data.riskScore 25 "High-value rule risk score"
+    Assert-Equal $result.Data.riskLevel "Medium" "High-value rule risk level"
+    Assert-Equal $result.Data.recommendedAction "Monitor" "High-value action"
+    Assert-Equal $result.Data.triggeredRules.Count 1 "High-value rule returned"
+
+    # Repeating the same high-value payment adds the repeated-payment rule.
+    # Combined risk is 55 (High), so the transaction is held for manual review.
+    $highValueRepeat = @{
+        transactionId = [string]($runId + 4)
+        senderId      = $senderThree
+        receiverId    = [string]($runId + 9003)
+        amountPaise   = "5000000"
+    }
+    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $highValueRepeat
+    Assert-Equal $result.StatusCode 202 "High-risk transaction HTTP status"
+    Assert-Equal $result.Data.result "review" "High-risk transaction held for review"
+    Assert-Equal $result.Data.transactionStatus "pending" "Review transaction remains pending"
+    Assert-Equal $result.Data.riskScore 55 "Combined fraud risk score"
+    Assert-Equal $result.Data.riskLevel "High" "Combined fraud risk level"
+    Assert-Equal $result.Data.recommendedAction "Manual Review" "High-risk review action"
+    Assert-Equal $result.Data.triggeredRules.Count 2 "Two fraud rules returned"
 
     # Check aggregate metrics and recipient estimates.
     $result = Invoke-ApiRequest GET "/api/analytics/summary"
     Assert-Equal $result.StatusCode 200 "Summary HTTP status"
     $summary = $result.Data
 
-    $expectedTotal = [string]($baselineTotal + 2)
-    $expectedRecentCount = [string]([Math]::Min(100, $baselineRecentCount + 2))
+    $expectedTotal = [string]($baselineTotal + 3)
+    $expectedRecentCount = [string]([Math]::Min(100, $baselineRecentCount + 3))
 
     Assert-Equal $summary.totalSuccessfulTransactions $expectedTotal "Successful transaction count"
     Assert-Equal $summary.recentTransactionCount $expectedRecentCount "Recent transaction count"
 
-    if ($baselineRecentCount -lt 99) {
-        $expectedSum = [string]($baselineRecentSum + 100000)
+    if ($baselineRecentCount -lt 98) {
+        $expectedSum = [string]($baselineRecentSum + 5100000)
         Assert-Equal $summary.recentAmountSumPaise $expectedSum "Recent amount sum"
     }
 
@@ -370,6 +387,35 @@ try {
     $customerToken = [string]$customerLogin.Data.sessionToken
     $customerUserId = [string]$customerLogin.Data.user.userId
 
+    # Successful logins never count towards the login rate limit.
+    $script:authToken = $null
+    $allRepeatLoginsSucceeded = $true
+    for ($i = 0; $i -lt 6; $i++) {
+        $repeatLogin = Invoke-ApiRequest POST "/api/auth/login" @{
+            email    = $customerEmail
+            password = $customerPassword
+        }
+        if ($repeatLogin.StatusCode -ne 200) {
+            $allRepeatLoginsSucceeded = $false
+        }
+    }
+    Assert-True $allRepeatLoginsSucceeded "Repeated successful logins are not rate limited"
+
+    # Failed logins are still limited: five failures, then 429.
+    $unknownEmail = "nobody-$runId@example.com"
+    for ($i = 0; $i -lt 5; $i++) {
+        $failedLogin = Invoke-ApiRequest POST "/api/auth/login" @{
+            email    = $unknownEmail
+            password = "WrongPassword123!"
+        }
+        Assert-Equal $failedLogin.StatusCode 401 "Failed login $($i + 1) returns 401"
+    }
+    $failedLogin = Invoke-ApiRequest POST "/api/auth/login" @{
+        email    = $unknownEmail
+        password = "WrongPassword123!"
+    }
+    Assert-Equal $failedLogin.StatusCode 429 "Sixth failed login is rate limited"
+
     $script:authToken = $customerToken
 
     $blockedTransaction = @{
@@ -377,7 +423,6 @@ try {
         senderId      = $senderOne
         receiverId    = $recipientId
         amountPaise   = "10000"
-        status        = "failed"
     }
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $blockedTransaction
     Assert-Equal $result.StatusCode 403 "Unlinked customer cannot submit transactions"
@@ -409,17 +454,17 @@ try {
         senderId      = $senderOne
         receiverId    = [string]($runId + 9002)
         amountPaise   = "10000"
-        status        = "failed"
     }
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $ownedTransaction
-    Assert-Equal $result.StatusCode 202 "Customer may submit from linked account"
+    Assert-Equal $result.StatusCode 201 "Customer may submit from linked account"
+    Assert-Equal $result.Data.result "recorded" "Customer transaction passes fraud assessment"
+    $expectedTotal = [string]([long]$expectedTotal + 1)
 
     $spoofedTransaction = @{
         transactionId = [string]($runId + 9)
         senderId      = $senderTwo
         receiverId    = [string]($runId + 9002)
         amountPaise   = "10000"
-        status        = "failed"
     }
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $spoofedTransaction
     Assert-Equal $result.StatusCode 403 "Customer cannot spoof another sender account"
@@ -442,25 +487,34 @@ try {
         senderId      = $senderOne
         receiverId    = [string]($runId + 9010)
         amountPaise   = "0"
-        status        = "success"
     }
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $zero
     Assert-Equal $result.StatusCode 422 "Zero amount rejected"
 
-    # Invalid status.
-    $invalid = @{
+    # The API rejects any client-supplied status, even a valid-looking one.
+    $clientStatus = @{
         transactionId = [string]($runId + 11)
         senderId      = $senderOne
         receiverId    = [string]($runId + 9011)
         amountPaise   = "10000"
-        status        = "unknown"
+        status        = "success"
     }
-    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $invalid
-    Assert-Equal $result.StatusCode 400 "Invalid status rejected"
+    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $clientStatus
+    Assert-Equal $result.StatusCode 400 "Client-supplied transaction status rejected"
+
+    # A payment from an account to itself is rejected.
+    $selfPayment = @{
+        transactionId = [string]($runId + 12)
+        senderId      = $senderOne
+        receiverId    = $senderOne
+        amountPaise   = "10000"
+    }
+    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $selfPayment
+    Assert-Equal $result.StatusCode 422 "Self-payment rejected"
 
     $result = Invoke-ApiRequest GET "/api/analytics/summary"
     Assert-Equal $result.Data.totalSuccessfulTransactions $expectedTotal `
-        "Invalid and failed requests did not change successful transaction count"
+        "Invalid and client-controlled status requests did not change successful transaction count"
 
     $beforeRestart = $result.Data
 
@@ -497,6 +551,18 @@ try {
     Assert-Equal $recipientAfterRestart.Data.estimatedTransactionCount "2" "Recipient frequency after restart"
     Assert-True $recipientAfterRestart.Data.possiblySeen "Recipient Bloom Filter recovery"
 
+    # Fraud history recovery includes pending/held transactions as well as successful ones.
+    $afterRestartRepeat = @{
+        transactionId = [string]($runId + 12)
+        senderId      = $senderThree
+        receiverId    = [string]($runId + 9003)
+        amountPaise   = "5000000"
+    }
+    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $afterRestartRepeat
+    Assert-Equal $result.StatusCode 202 "Fraud history is restored after restart"
+    Assert-Equal $result.Data.result "review" "Recovered repeated payment is held for review"
+    Assert-Equal $result.Data.riskScore 55 "Recovered fraud context produces expected risk score"
+
     $adminMe = Invoke-ApiRequest GET "/api/auth/me"
     Assert-Equal $adminMe.StatusCode 200 "Admin session survives API restart"
     Assert-Equal $adminMe.Data.user.role "admin" "Admin role survives API restart"
@@ -514,7 +580,7 @@ try {
     $script:authToken = $null
 
     Write-Host "`n========================================"
-    Write-Host "All FinShield API authorization and persistence tests passed!"
+    Write-Host "All FinShield API authorization, fraud detection and persistence tests passed!"
     Write-Host "========================================"
 }
 finally {

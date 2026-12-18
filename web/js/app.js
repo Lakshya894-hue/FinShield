@@ -715,14 +715,13 @@ async function submitTransaction(event) {
             element("amount").value
         );
 
-        const status = element("transactionStatus").value;
-
+        // The server owns the transaction status. The client submits only
+        // transaction details and never claims that a payment succeeded.
         const transaction = {
             transactionId,
             senderId,
             receiverId,
-            amountPaise,
-            status
+            amountPaise
         };
 
         const response = await apiRequest(
@@ -739,24 +738,42 @@ async function submitTransaction(event) {
             transactionId,
             receiverId,
             amountPaise,
-            result
+            result,
+            transactionStatus: response.data.transactionStatus || "duplicate"
         });
 
         if (result === "recorded") {
+            const riskMessage =
+                `Risk: ${response.data.riskLevel} (${response.data.riskScore}/100). ` +
+                `Action: ${response.data.recommendedAction}.`;
+            const ruleMessage = response.data.triggeredRules?.length
+                ? ` Triggered: ${response.data.triggeredRules.map(rule =>
+                    `${rule.rule} (+${rule.riskPoints})`
+                ).join(", ")}.`
+                : " No fraud rules were triggered.";
+
             showFeedback(
-                "Transaction successfully recorded in FinShield analytics.",
-                "success"
+                `${response.data.message} ${riskMessage}${ruleMessage}`,
+                response.data.riskLevel === "Low" ? "success" : "info"
+            );
+        }
+        else if (result === "review") {
+            const triggered = response.data.triggeredRules?.length
+                ? response.data.triggeredRules.map(rule =>
+                    `${rule.rule} (+${rule.riskPoints})`
+                ).join(", ")
+                : "No individual rules reported.";
+
+            showFeedback(
+                `${response.data.message} Risk: ${response.data.riskLevel} ` +
+                `(${response.data.riskScore}/100). Action: ` +
+                `${response.data.recommendedAction}. Triggered: ${triggered}.`,
+                "warning"
             );
         }
         else if (result === "duplicate") {
             showFeedback(
-                "Duplicate transaction detected. No analytics were updated.",
-                "info"
-            );
-        }
-        else {
-            showFeedback(
-                "Transaction ignored because its status is not successful.",
+                "Duplicate transaction detected. No new transaction or analytics were added.",
                 "info"
             );
         }

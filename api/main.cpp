@@ -1,6 +1,7 @@
 #include "finshield/analytics/transaction_analytics.hpp"
 #include "finshield/auth/auth_service.hpp"
 #include "finshield/database/database.hpp"
+#include "finshield/fraud/fraud_detection.hpp"
 #include "crow/middlewares/cors.h"
 
 #include <crow.h>
@@ -38,11 +39,16 @@ using finshield::analytics::TransactionAnalytics;
 using finshield::database::Database;
 using finshield::database::PersistResult;
 
-// Shared analytics engine.
+// Shared analytics and fraud engines.
 TransactionAnalytics analytics;
+finshield::fraud::FraudDetectionEngine fraudEngine;
 
-// Protect shared data because Crow handles requests concurrently.
+// Protect shared analytics data because Crow handles requests concurrently.
 std::mutex analyticsMutex;
+
+// Serialize the complete fraud assess -> persist -> record pipeline.
+// This prevents two concurrent requests from assessing against stale history.
+std::mutex fraudPipelineMutex;
 
 // Create a JSON error response.
 crow::response errorResponse(
@@ -129,30 +135,6 @@ bool readUnsignedField(
     return false;
 }
 
-// Convert incoming status text into the project enum.
-bool parseTransactionStatus(
-    const std::string& text,
-    TxnStatus& status
-) {
-    if (text == "pending") {
-        status = TxnStatus::Pending;
-    }
-    else if (text == "success") {
-        status = TxnStatus::Success;
-    }
-    else if (text == "failed") {
-        status = TxnStatus::Failed;
-    }
-    else if (text == "reversed") {
-        status = TxnStatus::Reversed;
-    }
-    else {
-        return false;
-    }
-
-    return true;
-}
-
 // Read a string field without accepting implicit JSON conversions.
 bool readStringField(
     const crow::json::rvalue& object,
@@ -203,6 +185,41 @@ public:
 
         entry->second.push_back(now);
         return true;
+    }
+
+    // Report whether a key has reached its limit, without recording anything.
+    // When the table is full of other active keys, new keys are treated as
+    // blocked, matching allow().
+    bool isBlocked(const std::string& operation, const std::string& email) {
+        const auto now = Clock::now();
+        const std::string key = makeKey(operation, email);
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto entry = attempts_.find(key);
+
+        if (entry == attempts_.end()) {
+            if (attempts_.size() >= maximumTrackedKeys_) {
+                pruneAll(now);
+                return attempts_.size() >= maximumTrackedKeys_;
+            }
+            return false;
+        }
+
+        pruneEntry(entry->second, now);
+        return entry->second.size() >= maximumAttempts_;
+    }
+
+    // Record one failed attempt.
+    void recordFailure(const std::string& operation, const std::string& email) {
+        (void)allow(operation, email);
+    }
+
+    // Forget earlier failures after a successful attempt.
+    void clear(const std::string& operation, const std::string& email) {
+        const std::string key = makeKey(operation, email);
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        attempts_.erase(key);
     }
 
 private:
@@ -375,6 +392,35 @@ int main() {
     }
 
 
+    // ==========================================
+    // Recover fraud detection history from MySQL
+    // ==========================================
+
+    try {
+        std::cout << "Recovering fraud detection history...\n";
+
+        const auto recoveredFraudTransactions =
+            database->loadRecentTransactions();
+
+        std::size_t recoveredFraudCount = 0;
+        for (const auto& transaction : recoveredFraudTransactions) {
+            if (!fraudEngine.record(transaction)) {
+                throw std::runtime_error(
+                    "Duplicate transaction encountered during fraud recovery."
+                );
+            }
+            ++recoveredFraudCount;
+        }
+
+        std::cout << "Fraud history recovery successful.\n";
+        std::cout << "Recovered transactions: "
+                  << recoveredFraudCount << "\n\n";
+    }
+    catch (const std::exception& exception) {
+        std::cerr << "Fraud history recovery failed: "
+                  << exception.what() << '\n';
+        return 1;
+    }
 
     // ==========================================
     // Recover analytics from MySQL at startup
@@ -553,7 +599,9 @@ int main() {
             );
         }
 
-        if (!authAttemptLimiter.allow("login", email)) {
+        // Only failed logins count towards the limit, so a user who signs in
+        // correctly several times (for example during a demo) is never locked out.
+        if (authAttemptLimiter.isBlocked("login", email)) {
             return rateLimitedResponse();
         }
 
@@ -569,8 +617,11 @@ int main() {
             const auto result = authService->login(email, password);
             if (result.status != finshield::auth::LoginStatus::Authenticated ||
                 !result.identity.has_value()) {
+                authAttemptLimiter.recordFailure("login", email);
                 return errorResponse(401, "Invalid email or password.");
             }
+
+            authAttemptLimiter.clear("login", email);
 
             crow::json::wvalue response;
             response["sessionToken"] = result.sessionToken;
@@ -728,19 +779,21 @@ int main() {
             return errorResponse(401, "Authentication is required for this endpoint.");
         }
 
-        auto body = crow::json::load(request.body);
-
-        if (!body) {
-            return errorResponse(
-                400,
-                "Invalid JSON request body."
-            );
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
         }
 
-        if (body.t() != crow::json::type::Object) {
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        // A client must never decide whether a payment succeeds or fails.
+        // Final transaction status is assigned by the server after risk assessment.
+        if (body.has("status")) {
             return errorResponse(
                 400,
-                "Request body must be a JSON object."
+                "Transaction status is determined by the FinShield server and must not be supplied."
             );
         }
 
@@ -753,26 +806,28 @@ int main() {
             !readUnsignedField(body, "senderId", senderId) ||
             !readUnsignedField(body, "receiverId", receiverId) ||
             !readUnsignedField(body, "amountPaise", amount)) {
-
             return errorResponse(
                 400,
-                "Missing or invalid transactionId, senderId, "
-                "receiverId or amountPaise."
+                "Missing or invalid transactionId, senderId, receiverId or amountPaise."
             );
         }
 
-        if (transactionId == 0 ||
-            senderId == 0 ||
-            receiverId == 0) {
-
+        if (transactionId == 0 || senderId == 0 || receiverId == 0) {
             return errorResponse(
                 400,
                 "Transaction and account IDs must be positive."
             );
         }
 
-        // Customers may submit transactions only from their linked payment account.
-        // Administrators may submit simulated transactions for any account.
+        // A payment must move money between two different accounts.
+        if (senderId == receiverId) {
+            return errorResponse(
+                422,
+                "Sender and receiver accounts must be different."
+            );
+        }
+
+        // Customers may submit only from their administrator-linked payment account.
         if (identity->role == finshield::auth::UserRole::Customer) {
             if (!identity->accountId.has_value()) {
                 return errorResponse(
@@ -793,178 +848,146 @@ int main() {
             amount > static_cast<std::uint64_t>(
                 std::numeric_limits<Paise>::max()
             )) {
-
             return errorResponse(
                 422,
                 "amountPaise must be positive and within the Paise range."
             );
         }
 
-        if (!body.has("status") ||
-            body["status"].t() != crow::json::type::String) {
-
-            return errorResponse(
-                400,
-                "A transaction status string is required."
-            );
-        }
-
-        const std::string statusText =
-            static_cast<std::string>(body["status"]);
-
-        TxnStatus status;
-
-        if (!parseTransactionStatus(statusText, status)) {
-            return errorResponse(
-                400,
-                "Status must be pending, success, failed or reversed."
-            );
-        }
-
-
-        // Read optional idempotency key.
         std::string idempotencyKey;
-
         if (body.has("idempotencyKey")) {
+            if (body["idempotencyKey"].t() != crow::json::type::String) {
+                return errorResponse(400, "idempotencyKey must be a string.");
+            }
 
-        if (body["idempotencyKey"].t() != crow::json::type::String) {
-        return errorResponse(
-            400,
-            "idempotencyKey must be a string."
-        );
-    }
-
-            idempotencyKey =
-                static_cast<std::string>(body["idempotencyKey"]);
-
+            idempotencyKey = static_cast<std::string>(body["idempotencyKey"]);
             if (idempotencyKey.size() > 128) {
-                 return errorResponse(
-            422,
-            "idempotencyKey cannot exceed 128 characters."
-                );
+                return errorResponse(422, "idempotencyKey cannot exceed 128 characters.");
             }
         }
 
         Transaction transaction;
-
         transaction.id = static_cast<TxnId>(transactionId);
         transaction.idempotencyKey = std::move(idempotencyKey);
-
         transaction.senderId = static_cast<AccountId>(senderId);
         transaction.receiverId = static_cast<AccountId>(receiverId);
-
         transaction.amount = static_cast<Paise>(amount);
-        transaction.status = status;
-
-        // Store the current time with millisecond precision.
+        transaction.status = TxnStatus::Pending;
         transaction.timestamp =
             std::chrono::time_point_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now()
             );
 
         try {
+            // Keep the complete decision/persistence/history update atomic
+            // with respect to other API transaction submissions.
+            std::lock_guard<std::mutex> pipelineLock(fraudPipelineMutex);
 
-            // ==========================================
-            // STEP 1: Save transaction in MySQL
-            // ==========================================
+            finshield::fraud::FraudAssessment assessment;
+            try {
+                assessment = fraudEngine.assess(transaction);
+            }
+            catch (const std::invalid_argument& exception) {
+                // A transaction ID already in the in-memory history is already
+                // persisted in MySQL. Preserve the existing idempotent response.
+                if (std::string_view(exception.what()) ==
+                    "Transaction has already been recorded.") {
+                    crow::json::wvalue duplicateResponse;
+                    duplicateResponse["transactionId"] = std::to_string(transactionId);
+                    duplicateResponse["result"] = "duplicate";
+                    duplicateResponse["message"] =
+                        "Transaction ID has already been processed.";
+                    return crow::response(200, std::move(duplicateResponse));
+                }
+                throw;
+            }
+
+            // Low-risk payments are allowed; medium-risk payments are accepted
+            // with monitoring. High and critical risk payments are held pending review.
+            const bool requiresReview =
+                assessment.recommendedAction ==
+                    finshield::fraud::RecommendedAction::ManualReview ||
+                assessment.recommendedAction ==
+                    finshield::fraud::RecommendedAction::HoldForReview;
+
+            transaction.status = requiresReview
+                ? TxnStatus::Pending
+                : TxnStatus::Success;
 
             PersistResult persistenceResult;
-
             {
-                std::lock_guard<std::mutex> lock(databaseMutex);
-
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
                 persistenceResult =
-                    database->saveTransaction(transaction);
+                    database->saveTransaction(transaction, assessment);
             }
 
             crow::json::wvalue response;
-
-            response["transactionId"] =
-                std::to_string(transactionId);
-
-            // ==========================================
-            // STEP 2: Handle database duplicate
-            // ==========================================
+            response["transactionId"] = std::to_string(transactionId);
 
             if (persistenceResult == PersistResult::Duplicate) {
-
                 response["result"] = "duplicate";
-
                 response["message"] =
-            "Transaction ID or idempotency key already exists.";
+                    "Transaction ID or idempotency key already exists.";
+                return crow::response(200, std::move(response));
+            }
 
-                return crow::response(
-                    200,
-                    std::move(response)
+            if (!fraudEngine.record(transaction)) {
+                throw std::runtime_error(
+                    "Fraud history rejected a newly persisted transaction."
                 );
             }
 
-            // ==========================================
-            // STEP 3: Process transaction analytics
-            // ==========================================
-
-            IngestResult result;
-
-            {
-                std::lock_guard<std::mutex> lock(analyticsMutex);
-
-                result = analytics.ingest(transaction);
+            if (transaction.status == TxnStatus::Success) {
+                std::lock_guard<std::mutex> analyticsLock(analyticsMutex);
+                const IngestResult analyticsResult = analytics.ingest(transaction);
+                if (analyticsResult != IngestResult::Recorded) {
+                    throw std::runtime_error(
+                        "Persisted transaction could not be added to analytics."
+                    );
+                }
             }
 
-            // ==========================================
-            // STEP 4: Return API response
-            // ==========================================
+            response["riskScore"] = assessment.riskScore;
+            response["riskLevel"] =
+                finshield::fraud::toString(assessment.riskLevel);
+            response["recommendedAction"] =
+                finshield::fraud::toString(assessment.recommendedAction);
+            response["transactionStatus"] =
+                transaction.status == TxnStatus::Success ? "success" : "pending";
 
-            if (result == IngestResult::Recorded) {
+            crow::json::wvalue::list triggeredRules;
+            for (const auto& hit : assessment.triggeredRules) {
+                crow::json::wvalue rule;
+                rule["rule"] = finshield::fraud::toString(hit.rule);
+                rule["riskPoints"] = hit.riskPoints;
+                rule["description"] = hit.description;
+                triggeredRules.emplace_back(std::move(rule));
+            }
+            response["triggeredRules"] = std::move(triggeredRules);
 
-                response["result"] = "recorded";
-
+            if (requiresReview) {
+                response["result"] = "review";
                 response["message"] =
-                    "Transaction saved to MySQL and added to analytics.";
-
-                return crow::response(
-                    201,
-                    std::move(response)
-                );
+                    "Transaction has been saved and held for manual review.";
+                return crow::response(202, std::move(response));
             }
 
-            if (result == IngestResult::Duplicate) {
-
-                response["result"] = "duplicate";
-
-                response["message"] =
-                    "Transaction was already processed.";
-
-                return crow::response(
-                    200,
-                    std::move(response)
-                );
-            }
-
-            response["result"] = "ignored";
-
+            response["result"] = "recorded";
             response["message"] =
-                "Transaction saved to MySQL but excluded from analytics.";
-
-            return crow::response(
-                202,
-                std::move(response)
-            );
+                assessment.recommendedAction ==
+                    finshield::fraud::RecommendedAction::Monitor
+                ? "Transaction recorded and flagged for additional monitoring."
+                : "Transaction passed fraud assessment and was recorded.";
+            return crow::response(201, std::move(response));
         }
         catch (const std::invalid_argument& exception) {
-
             return errorResponse(422, exception.what());
-
         }
         catch (const std::overflow_error& exception) {
-
             return errorResponse(409, exception.what());
-
         }
-        catch (const std::exception& exception) {
-
-            return errorResponse(500, exception.what());
-
+        catch (const std::exception&) {
+            return errorResponse(500, "Transaction processing could not be completed.");
         }
     });
 

@@ -153,6 +153,30 @@ target_link_libraries(finshield
 )
 
 
+
+# ==============================
+# Fraud Detection Library
+# ==============================
+
+add_library(finshield_fraud STATIC
+    modules/fraud/fraud_detection.cpp
+)
+
+target_include_directories(finshield_fraud
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+)
+
+if(MSVC)
+    target_compile_options(finshield_fraud PRIVATE /W4)
+else()
+    target_compile_options(finshield_fraud
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+
+
 # ==============================
 # Database Library
 # ==============================
@@ -271,6 +295,7 @@ target_include_directories(finshield_api
 target_link_libraries(finshield_api
     PRIVATE
         finshield_analytics
+        finshield_fraud
         finshield_database
         finshield_auth
         Crow::Crow
@@ -879,6 +904,32 @@ if(BUILD_TESTING)
     COMMAND transaction_analytics_test
     )
 
+
+    # ==============================
+# Fraud Detection Tests
+# ==============================
+
+add_executable(fraud_detection_test
+    tests/fraud_detection_test.cpp
+)
+
+target_link_libraries(fraud_detection_test
+    PRIVATE finshield_fraud
+)
+
+if(MSVC)
+    target_compile_options(fraud_detection_test PRIVATE /W4)
+else()
+    target_compile_options(fraud_detection_test
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+add_test(
+    NAME FraudDetectionTests
+    COMMAND fraud_detection_test
+)
+
     # ==============================
     # REST API Integration Tests
     # ==============================
@@ -914,5 +965,12 @@ if(BUILD_TESTING)
         )
 
     endif()
+
+
+# Link Fraud Detection Engine with API
+target_link_libraries(finshield_api
+    PRIVATE
+    finshield_fraud
+)
 
 endif()

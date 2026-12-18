@@ -640,6 +640,12 @@ LinkAccountResult UserRepository::linkAccount(
     }
 
     if (mysql_stmt_execute(statement.get()) != 0) {
+        // Another process linked the same account between the check above
+        // and this update; the unique key on users.account_id caught it.
+        if (mysql_stmt_errno(statement.get()) == 1062) {
+            return LinkAccountResult::AccountAlreadyLinked;
+        }
+
         checkStatement(statement.get(), "Linking payment account failed");
     }
 

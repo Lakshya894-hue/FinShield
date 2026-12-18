@@ -1,6 +1,7 @@
 
 #include "finshield/database/database.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -173,6 +174,96 @@ std::string statusToString(TxnStatus status) {
         "Invalid transaction status."
     );
 }
+
+
+TxnStatus statusFromString(const std::string& status) {
+
+    if (status == "pending") {
+        return TxnStatus::Pending;
+    }
+
+    if (status == "success") {
+        return TxnStatus::Success;
+    }
+
+    if (status == "failed") {
+        return TxnStatus::Failed;
+    }
+
+    if (status == "reversed") {
+        return TxnStatus::Reversed;
+    }
+
+    throw std::runtime_error(
+        "Unknown transaction status found during recovery."
+    );
+}
+
+
+
+
+std::string riskLevelToString(
+    finshield::fraud::RiskLevel level
+) {
+    using finshield::fraud::RiskLevel;
+
+    switch (level) {
+        case RiskLevel::Low:      return "low";
+        case RiskLevel::Medium:   return "medium";
+        case RiskLevel::High:     return "high";
+        case RiskLevel::Critical: return "critical";
+    }
+
+    throw std::invalid_argument("Invalid fraud risk level.");
+}
+
+std::string actionToString(
+    finshield::fraud::RecommendedAction action
+) {
+    using finshield::fraud::RecommendedAction;
+
+    switch (action) {
+        case RecommendedAction::Allow:
+            return "allow";
+
+        case RecommendedAction::Monitor:
+            return "monitor";
+
+        case RecommendedAction::ManualReview:
+            return "manual_review";
+
+        case RecommendedAction::HoldForReview:
+            return "hold_for_review";
+    }
+
+    throw std::invalid_argument("Invalid fraud action.");
+}
+
+std::string ruleCodeToString(
+    finshield::fraud::FraudRule rule
+) {
+    using finshield::fraud::FraudRule;
+
+    switch (rule) {
+        case FraudRule::HighValueTransaction:
+            return "high_value_transaction";
+
+        case FraudRule::TransactionVelocity:
+            return "transaction_velocity";
+
+        case FraudRule::RepeatedPayment:
+            return "repeated_payment";
+
+        case FraudRule::UnusualSpending:
+            return "unusual_spending";
+
+        case FraudRule::SuspiciousRecipient:
+            return "suspicious_recipient";
+    }
+
+    throw std::invalid_argument("Invalid fraud rule.");
+}
+
 
 // =====================================================
 // 6. Convert C++ Timestamp to MySQL DATETIME(3)
@@ -438,9 +529,26 @@ std::string Database::serverVersion() const {
 // 12. Save Transaction to MySQL
 // =====================================================
 
+
 PersistResult Database::saveTransaction(
     const Transaction& transaction
 ) {
+    return saveTransactionInternal(transaction, nullptr);
+}
+
+PersistResult Database::saveTransaction(
+    const Transaction& transaction,
+    const finshield::fraud::FraudAssessment& assessment
+) {
+    return saveTransactionInternal(transaction, &assessment);
+}
+
+PersistResult Database::saveTransactionInternal(
+    const Transaction& transaction,
+    const finshield::fraud::FraudAssessment* assessment
+) 
+{
+
     if (connection_ == nullptr) {
         throw std::runtime_error(
             "Database is not connected."
@@ -596,6 +704,196 @@ PersistResult Database::saveTransaction(
             mysql_rollback(connection_);
             return PersistResult::Duplicate;
         }
+
+
+        // ==========================================
+        // Save fraud assessment and triggered rules
+        // ==========================================
+
+        if (assessment != nullptr) {
+
+            if (assessment->riskScore < 0 ||
+                assessment->riskScore > 100) {
+                throw std::invalid_argument(
+                    "Fraud risk score must be between 0 and 100."
+                );
+            }
+
+            const std::string riskLevel =
+                riskLevelToString(assessment->riskLevel);
+
+            const std::string action =
+                actionToString(assessment->recommendedAction);
+
+            unsigned long long assessmentTransactionId =
+                transaction.id;
+
+            unsigned char riskScore =
+                static_cast<unsigned char>(assessment->riskScore);
+
+            unsigned long riskLevelLength =
+                static_cast<unsigned long>(riskLevel.size());
+
+            unsigned long actionLength =
+                static_cast<unsigned long>(action.size());
+
+            MYSQL_TIME assessedAt =
+                toMysqlDateTime(transaction.timestamp);
+
+            // Insert the main fraud assessment.
+            {
+                StatementGuard statement(connection_);
+
+                const char* sql =
+                    "INSERT INTO fraud_assessments "
+                    "(transaction_id, risk_score, risk_level, "
+                    "recommended_action, assessed_at) "
+                    "VALUES (?, ?, ?, ?, ?)";
+
+                if (mysql_stmt_prepare(
+                        statement.get(),
+                        sql,
+                        static_cast<unsigned long>(std::strlen(sql))
+                    ) != 0) {
+
+                    checkStatement(
+                        statement.get(),
+                        "Preparing fraud assessment failed"
+                    );
+                }
+
+                MYSQL_BIND parameters[5]{};
+
+                parameters[0].buffer_type = MYSQL_TYPE_LONGLONG;
+                parameters[0].buffer = &assessmentTransactionId;
+                parameters[0].is_unsigned = 1;
+
+                parameters[1].buffer_type = MYSQL_TYPE_TINY;
+                parameters[1].buffer = &riskScore;
+                parameters[1].buffer_length = sizeof(riskScore);
+                parameters[1].is_unsigned = 1;
+
+                parameters[2].buffer_type = MYSQL_TYPE_STRING;
+                parameters[2].buffer =
+                    const_cast<char*>(riskLevel.data());
+                parameters[2].buffer_length = riskLevelLength;
+                parameters[2].length = &riskLevelLength;
+
+                parameters[3].buffer_type = MYSQL_TYPE_STRING;
+                parameters[3].buffer =
+                    const_cast<char*>(action.data());
+                parameters[3].buffer_length = actionLength;
+                parameters[3].length = &actionLength;
+
+                parameters[4].buffer_type = MYSQL_TYPE_DATETIME;
+                parameters[4].buffer = &assessedAt;
+                parameters[4].buffer_length = sizeof(MYSQL_TIME);
+
+                if (mysql_stmt_bind_param(
+                        statement.get(), parameters
+                    ) != 0) {
+
+                    checkStatement(
+                        statement.get(),
+                        "Binding fraud assessment failed"
+                    );
+                }
+
+                if (mysql_stmt_execute(statement.get()) != 0) {
+                    checkStatement(
+                        statement.get(),
+                        "Saving fraud assessment failed"
+                    );
+                }
+            }
+
+            // Insert every individual triggered rule.
+            for (const auto& hit : assessment->triggeredRules) {
+
+                if (hit.riskPoints < 0 ||
+                    hit.riskPoints > 100 ||
+                    hit.description.size() > 500) {
+
+                    throw std::invalid_argument(
+                        "Invalid fraud rule assessment."
+                    );
+                }
+
+                const std::string ruleCode =
+                    ruleCodeToString(hit.rule);
+
+                unsigned long ruleCodeLength =
+                    static_cast<unsigned long>(ruleCode.size());
+
+                unsigned long descriptionLength =
+                    static_cast<unsigned long>(
+                        hit.description.size()
+                    );
+
+                unsigned char rulePoints =
+                    static_cast<unsigned char>(hit.riskPoints);
+
+                StatementGuard statement(connection_);
+
+                const char* sql =
+                    "INSERT INTO fraud_rule_hits "
+                    "(transaction_id, rule_code, risk_points, description) "
+                    "VALUES (?, ?, ?, ?)";
+
+                if (mysql_stmt_prepare(
+                        statement.get(),
+                        sql,
+                        static_cast<unsigned long>(std::strlen(sql))
+                    ) != 0) {
+
+                    checkStatement(
+                        statement.get(),
+                        "Preparing fraud rule statement failed"
+                    );
+                }
+
+                MYSQL_BIND parameters[4]{};
+
+                parameters[0].buffer_type = MYSQL_TYPE_LONGLONG;
+                parameters[0].buffer = &assessmentTransactionId;
+                parameters[0].is_unsigned = 1;
+
+                parameters[1].buffer_type = MYSQL_TYPE_STRING;
+                parameters[1].buffer =
+                    const_cast<char*>(ruleCode.data());
+                parameters[1].buffer_length = ruleCodeLength;
+                parameters[1].length = &ruleCodeLength;
+
+                parameters[2].buffer_type = MYSQL_TYPE_TINY;
+                parameters[2].buffer = &rulePoints;
+                parameters[2].buffer_length = sizeof(rulePoints);
+                parameters[2].is_unsigned = 1;
+
+                parameters[3].buffer_type = MYSQL_TYPE_STRING;
+                parameters[3].buffer =
+                    const_cast<char*>(hit.description.data());
+                parameters[3].buffer_length = descriptionLength;
+                parameters[3].length = &descriptionLength;
+
+                if (mysql_stmt_bind_param(
+                        statement.get(), parameters
+                    ) != 0) {
+
+                    checkStatement(
+                        statement.get(),
+                        "Binding fraud rule parameters failed"
+                    );
+                }
+
+                if (mysql_stmt_execute(statement.get()) != 0) {
+                    checkStatement(
+                        statement.get(),
+                        "Saving fraud rule failed"
+                    );
+                }
+            }
+        }
+
 
         if (mysql_commit(connection_) != 0) {
             throw std::runtime_error(
@@ -771,4 +1069,213 @@ std::vector<Transaction> Database::loadSuccessfulTransactions() const {
 
     return transactions;
 }
+
+
+std::vector<Transaction> Database::loadRecentTransactions(
+    std::size_t limit
+) const {
+
+    if (connection_ == nullptr) {
+        throw std::runtime_error(
+            "Database is not connected."
+        );
+    }
+
+    if (limit == 0) {
+        throw std::invalid_argument(
+            "Recovery limit must be positive."
+        );
+    }
+
+    StatementGuard statement(connection_);
+
+    const char* sql =
+        "SELECT transaction_id, sender_id, receiver_id, "
+        "amount_paise, status, occurred_at "
+        "FROM transactions "
+        "ORDER BY occurred_at DESC, transaction_id DESC "
+        "LIMIT ?";
+
+    if (mysql_stmt_prepare(
+            statement.get(),
+            sql,
+            static_cast<unsigned long>(std::strlen(sql))
+        ) != 0) {
+
+        checkStatement(
+            statement.get(),
+            "Preparing fraud history recovery failed"
+        );
+    }
+
+    unsigned long long rowLimit =
+        static_cast<unsigned long long>(limit);
+
+    MYSQL_BIND parameter{};
+
+    parameter.buffer_type = MYSQL_TYPE_LONGLONG;
+    parameter.buffer = &rowLimit;
+    parameter.is_unsigned = 1;
+
+    if (mysql_stmt_bind_param(
+            statement.get(), &parameter
+        ) != 0) {
+
+        checkStatement(
+            statement.get(),
+            "Binding fraud recovery limit failed"
+        );
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(
+            statement.get(),
+            "Executing fraud history recovery failed"
+        );
+    }
+
+    // Result buffers.
+    unsigned long long transactionId = 0;
+    unsigned long long senderId = 0;
+    unsigned long long receiverId = 0;
+
+    long long amount = 0;
+
+    char statusBuffer[16]{};
+    unsigned long statusLength = 0;
+
+    MYSQL_TIME occurredAt{};
+
+    my_bool isNull[6]{};
+
+    MYSQL_BIND results[6]{};
+
+    // Transaction ID.
+    results[0].buffer_type = MYSQL_TYPE_LONGLONG;
+    results[0].buffer = &transactionId;
+    results[0].is_unsigned = 1;
+    results[0].is_null = &isNull[0];
+
+    // Sender ID.
+    results[1].buffer_type = MYSQL_TYPE_LONGLONG;
+    results[1].buffer = &senderId;
+    results[1].is_unsigned = 1;
+    results[1].is_null = &isNull[1];
+
+    // Receiver ID.
+    results[2].buffer_type = MYSQL_TYPE_LONGLONG;
+    results[2].buffer = &receiverId;
+    results[2].is_unsigned = 1;
+    results[2].is_null = &isNull[2];
+
+    // Amount.
+    results[3].buffer_type = MYSQL_TYPE_LONGLONG;
+    results[3].buffer = &amount;
+    results[3].is_null = &isNull[3];
+
+    // Transaction status.
+    results[4].buffer_type = MYSQL_TYPE_STRING;
+    results[4].buffer = statusBuffer;
+    results[4].buffer_length = sizeof(statusBuffer);
+    results[4].length = &statusLength;
+    results[4].is_null = &isNull[4];
+
+    // Timestamp.
+    results[5].buffer_type = MYSQL_TYPE_DATETIME;
+    results[5].buffer = &occurredAt;
+    results[5].buffer_length = sizeof(MYSQL_TIME);
+    results[5].is_null = &isNull[5];
+
+    if (mysql_stmt_bind_result(
+            statement.get(), results
+        ) != 0) {
+
+        checkStatement(
+            statement.get(),
+            "Binding fraud history results failed"
+        );
+    }
+
+    if (mysql_stmt_store_result(statement.get()) != 0) {
+        checkStatement(
+            statement.get(),
+            "Storing fraud history results failed"
+        );
+    }
+
+    std::vector<Transaction> transactions;
+
+    while (true) {
+
+        const int fetchResult =
+            mysql_stmt_fetch(statement.get());
+
+        if (fetchResult == MYSQL_NO_DATA) {
+            break;
+        }
+
+        if (fetchResult != 0) {
+            throw std::runtime_error(
+                "Failed to fetch a fraud history record."
+            );
+        }
+
+        for (int i = 0; i < 6; ++i) {
+            if (isNull[i]) {
+                throw std::runtime_error(
+                    "Unexpected NULL in fraud recovery record."
+                );
+            }
+        }
+
+        if (transactionId == 0 ||
+            senderId == 0 ||
+            receiverId == 0 ||
+            amount <= 0 ||
+            statusLength >= sizeof(statusBuffer)) {
+
+            throw std::runtime_error(
+                "Invalid transaction found during fraud recovery."
+            );
+        }
+
+        const std::string status(
+            statusBuffer,
+            statusLength
+        );
+
+        Transaction transaction;
+
+        transaction.id =
+            static_cast<TxnId>(transactionId);
+
+        transaction.senderId =
+            static_cast<AccountId>(senderId);
+
+        transaction.receiverId =
+            static_cast<AccountId>(receiverId);
+
+        transaction.amount =
+            static_cast<Paise>(amount);
+
+        transaction.status =
+            statusFromString(status);
+
+        transaction.timestamp =
+            fromMysqlDateTime(occurredAt);
+
+        transactions.push_back(transaction);
+    }
+
+    // SQL loads newest first. The fraud engine needs
+    // chronological order so its bounded history is correct.
+    std::reverse(
+        transactions.begin(),
+        transactions.end()
+    );
+
+    return transactions;
+}
+
+
 } // END finshield::database

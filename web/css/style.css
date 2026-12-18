@@ -768,6 +768,25 @@ tbody tr:last-child td {
     background: #8998b01a;
 }
 
+.status-review {
+    color: var(--orange);
+    background: #e8a34a24;
+}
+
+.form-hint {
+    margin: 0 0 16px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.55;
+}
+
+.form-feedback.warning {
+    display: block;
+    color: var(--orange);
+    border-color: #e8a34a40;
+    background: #e8a34a12;
+}
+
 .status-error {
     color: var(--red);
     background: #ff707c1c;
