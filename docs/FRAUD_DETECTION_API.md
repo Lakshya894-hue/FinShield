@@ -29,11 +29,50 @@ All assessments include `riskScore`, `riskLevel`, `recommendedAction`, `transact
 
 Only successful transactions enter the analytics engine. Pending transactions held for review are still included in fraud activity history, which means they can contribute to future velocity, repetition and suspicious-recipient checks. Only successful transactions contribute to the historical spending median.
 
+A payment where `senderId` equals `receiverId` is rejected with HTTP 422.
+
+### Fraud rules (Milestone 30)
+
+| Rule | Points | Triggers when | Data structure |
+|---|---:|---|---|
+| High Value Transaction | 25 | amount ≥ ₹50,000 | comparison |
+| Transaction Velocity | 25 | sender already made 5 payments in the last 60 s | `SlidingWindow` of the sender's last 5 timestamps; oldest/newest from its monotonic deques in O(1) |
+| Repeated Payment | 30 | same sender, receiver and amount within 2 min | bounded recent-transaction deque |
+| Unusual Spending | 20 | amount > 5 × median of the sender's last 500 successful payments (needs ≥ 5) | `SlidingWindow` of amounts + `RunningMedian` (two heaps), median refreshed on each record so `assess` reads it in O(1) |
+| Suspicious Recipient | 25 | 5 distinct senders pay the same receiver within 10 min | hash set over the recent window |
+| Blacklisted Account | 70 | sender or receiver is blacklisted | `BloomFilter` rules out clean accounts, `HashSet` confirms a "maybe", so there are no false positives |
+| Receiver Fan-Out | 25 | sender pays ≥ 20 distinct receivers in one UTC day | `HyperLogLog` per sender per day (1,024 registers) |
+
+Duplicate transaction IDs are tracked with the custom `HashSet`.
+
+The fan-out count is an estimate. In a 20,000-trial check at the default precision: 19 receivers never triggered the rule, exactly 20 triggered it 83% of the time, and 21 triggered it 98% of the time.
+
+Scores add up and are capped at 100. A blacklisted account alone scores 70, which is Critical, so the payment is held.
+
+## Fraud blacklist (administrators only)
+
+`POST /api/admin/blacklist` adds an account:
+
+```json
+{ "accountId": "9001", "reason": "Reported mule account" }
+```
+
+| Response | Meaning |
+|---:|---|
+| 201 | Added; applies to the next payment immediately |
+| 400 | Missing/invalid `accountId` or `reason` (1–255 bytes) |
+| 401 / 403 | Not signed in / not an administrator |
+| 409 | Already blacklisted |
+
+`GET /api/admin/blacklist` returns `count` and `accounts` (each with `accountId`, `reason`, `addedByUserId`, `addedAtEpochMs`).
+
+An account does not need to exist in `accounts` to be blacklisted, so a number reported from outside FinShield can be blocked before it ever transacts. Entries are saved to `blacklisted_accounts` first and then applied in memory; the API reloads them at startup.
+
 ## Persistence and recovery
 
 The API writes the transaction, its fraud assessment and all triggered rule rows atomically via the database transaction. At startup, it loads the most recent 10,000 transactions in chronological order into the fraud engine. This includes pending, failed and reversed transaction records, not only successful payments.
 
-`database/schema.sql` contains the two fraud tables. Existing databases should apply `database/migrations/001_fraud_detection.sql` once before running the updated API. The migration uses `CREATE TABLE IF NOT EXISTS`.
+`database/schema.sql` contains the fraud tables. Existing databases should apply `database/migrations/001_fraud_detection.sql` and then `database/migrations/002_fraud_blacklist.sql` once before running the updated API. Both migrations use `CREATE TABLE IF NOT EXISTS`, so running them again is safe.
 
 ## Build and test on Windows
 
@@ -44,7 +83,7 @@ cmake --build build-ucrt64 --parallel
 ctest --test-dir build-ucrt64 --output-on-failure
 ```
 
-The API integration test uses `finshield_api_test_db`, not the development database. Ensure the fraud migration has been applied to that test database too. Stop any manually running API process first because the integration test starts its own API on port 8080.
+The API integration test uses `finshield_api_test_db`, not the development database. Ensure both fraud migrations have been applied to that test database too. Stop any manually running API process first because the integration test starts its own API on port 8080.
 
 ## Important limitation
 

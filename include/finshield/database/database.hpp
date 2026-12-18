@@ -7,6 +7,8 @@
 #include "finshield/core/types.hpp"
 #include "finshield/fraud/fraud_detection.hpp"
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,14 @@ struct DatabaseConfig {
 enum class PersistResult {
     Inserted,
     Duplicate
+};
+
+// One row of the fraud blacklist.
+struct BlacklistEntry {
+    AccountId accountId{};
+    std::string reason;
+    std::optional<std::uint64_t> addedByUserId;
+    Timestamp addedAt{};
 };
 
 class Database {
@@ -60,6 +70,17 @@ public:
     std::vector<Transaction> loadRecentTransactions(
         std::size_t limit = 10'000
     ) const;
+
+    // Add an account to the fraud blacklist.
+    // Returns Duplicate if it is already blacklisted.
+    PersistResult addBlacklistedAccount(
+        AccountId accountId,
+        const std::string& reason,
+        std::uint64_t addedByUserId
+    );
+
+    // Load the whole blacklist, oldest entry first.
+    std::vector<BlacklistEntry> loadBlacklistedAccounts() const;
 
 private:
 

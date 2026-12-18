@@ -259,6 +259,12 @@ std::string ruleCodeToString(
 
         case FraudRule::SuspiciousRecipient:
             return "suspicious_recipient";
+
+        case FraudRule::BlacklistedAccount:
+            return "blacklisted_account";
+
+        case FraudRule::ReceiverFanOut:
+            return "receiver_fan_out";
     }
 
     throw std::invalid_argument("Invalid fraud rule.");
@@ -1275,6 +1281,225 @@ std::vector<Transaction> Database::loadRecentTransactions(
     );
 
     return transactions;
+}
+
+// =====================================================
+// 15. Fraud Blacklist
+// =====================================================
+
+PersistResult Database::addBlacklistedAccount(
+    AccountId accountId,
+    const std::string& reason,
+    std::uint64_t addedByUserId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error(
+            "Database is not connected."
+        );
+    }
+
+    if (accountId == 0 || addedByUserId == 0) {
+        throw std::invalid_argument(
+            "Account ID and user ID must be positive."
+        );
+    }
+
+    if (reason.empty() || reason.size() > 255) {
+        throw std::invalid_argument(
+            "Blacklist reason must be 1-255 characters."
+        );
+    }
+
+    StatementGuard statement(connection_);
+
+    const char* sql =
+        "INSERT INTO blacklisted_accounts "
+        "(account_id, reason, added_by_user_id, added_at) "
+        "VALUES (?, ?, ?, UTC_TIMESTAMP(3))";
+
+    if (mysql_stmt_prepare(
+            statement.get(),
+            sql,
+            static_cast<unsigned long>(std::strlen(sql))
+        ) != 0) {
+
+        checkStatement(
+            statement.get(),
+            "Preparing blacklist insert failed"
+        );
+    }
+
+    unsigned long long databaseAccountId = accountId;
+    unsigned long long databaseUserId = addedByUserId;
+
+    unsigned long reasonLength =
+        static_cast<unsigned long>(reason.size());
+
+    MYSQL_BIND parameters[3]{};
+
+    parameters[0].buffer_type = MYSQL_TYPE_LONGLONG;
+    parameters[0].buffer = &databaseAccountId;
+    parameters[0].is_unsigned = 1;
+
+    parameters[1].buffer_type = MYSQL_TYPE_STRING;
+    parameters[1].buffer = const_cast<char*>(reason.data());
+    parameters[1].buffer_length = reasonLength;
+    parameters[1].length = &reasonLength;
+
+    parameters[2].buffer_type = MYSQL_TYPE_LONGLONG;
+    parameters[2].buffer = &databaseUserId;
+    parameters[2].is_unsigned = 1;
+
+    if (mysql_stmt_bind_param(
+            statement.get(), parameters
+        ) != 0) {
+
+        checkStatement(
+            statement.get(),
+            "Binding blacklist parameters failed"
+        );
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+
+        if (mysql_stmt_errno(statement.get()) == 1062) {
+            return PersistResult::Duplicate;
+        }
+
+        checkStatement(
+            statement.get(),
+            "Saving blacklist entry failed"
+        );
+    }
+
+    return PersistResult::Inserted;
+}
+
+std::vector<BlacklistEntry> Database::loadBlacklistedAccounts() const {
+
+    if (connection_ == nullptr) {
+        throw std::runtime_error(
+            "Database is not connected."
+        );
+    }
+
+    StatementGuard statement(connection_);
+
+    const char* sql =
+        "SELECT account_id, reason, added_by_user_id, added_at "
+        "FROM blacklisted_accounts "
+        "ORDER BY added_at ASC, account_id ASC";
+
+    if (mysql_stmt_prepare(
+            statement.get(),
+            sql,
+            static_cast<unsigned long>(std::strlen(sql))
+        ) != 0) {
+
+        checkStatement(
+            statement.get(),
+            "Preparing blacklist recovery failed"
+        );
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(
+            statement.get(),
+            "Executing blacklist recovery failed"
+        );
+    }
+
+    unsigned long long accountId = 0;
+    unsigned long long addedBy = 0;
+
+    char reasonBuffer[1024]{};
+    unsigned long reasonLength = 0;
+
+    MYSQL_TIME addedAt{};
+
+    my_bool isNull[4]{};
+
+    MYSQL_BIND results[4]{};
+
+    results[0].buffer_type = MYSQL_TYPE_LONGLONG;
+    results[0].buffer = &accountId;
+    results[0].is_unsigned = 1;
+    results[0].is_null = &isNull[0];
+
+    results[1].buffer_type = MYSQL_TYPE_STRING;
+    results[1].buffer = reasonBuffer;
+    results[1].buffer_length = sizeof(reasonBuffer);
+    results[1].length = &reasonLength;
+    results[1].is_null = &isNull[1];
+
+    results[2].buffer_type = MYSQL_TYPE_LONGLONG;
+    results[2].buffer = &addedBy;
+    results[2].is_unsigned = 1;
+    results[2].is_null = &isNull[2];
+
+    results[3].buffer_type = MYSQL_TYPE_DATETIME;
+    results[3].buffer = &addedAt;
+    results[3].buffer_length = sizeof(MYSQL_TIME);
+    results[3].is_null = &isNull[3];
+
+    if (mysql_stmt_bind_result(
+            statement.get(), results
+        ) != 0) {
+
+        checkStatement(
+            statement.get(),
+            "Binding blacklist results failed"
+        );
+    }
+
+    if (mysql_stmt_store_result(statement.get()) != 0) {
+        checkStatement(
+            statement.get(),
+            "Storing blacklist results failed"
+        );
+    }
+
+    std::vector<BlacklistEntry> entries;
+
+    while (true) {
+
+        const int fetchResult =
+            mysql_stmt_fetch(statement.get());
+
+        if (fetchResult == MYSQL_NO_DATA) {
+            break;
+        }
+
+        if (fetchResult != 0) {
+            throw std::runtime_error(
+                "Failed to fetch a blacklist record."
+            );
+        }
+
+        if (isNull[0] || isNull[1] || isNull[3] ||
+            accountId == 0 ||
+            reasonLength > sizeof(reasonBuffer)) {
+
+            throw std::runtime_error(
+                "Invalid blacklist record found during recovery."
+            );
+        }
+
+        BlacklistEntry entry;
+
+        entry.accountId = static_cast<AccountId>(accountId);
+        entry.reason = std::string(reasonBuffer, reasonLength);
+
+        if (!isNull[2]) {
+            entry.addedByUserId = static_cast<std::uint64_t>(addedBy);
+        }
+
+        entry.addedAt = fromMysqlDateTime(addedAt);
+
+        entries.push_back(std::move(entry));
+    }
+
+    return entries;
 }
 
 

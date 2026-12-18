@@ -2,15 +2,21 @@
 #pragma once
 
 #include "finshield/core/types.hpp"
+#include "finshield/dsa/bloom_filter.hpp"
+#include "finshield/dsa/hash_set.hpp"
+#include "finshield/dsa/hyperloglog.hpp"
+#include "finshield/dsa/sliding_window.hpp"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace finshield::fraud {
@@ -21,7 +27,9 @@ enum class FraudRule {
     TransactionVelocity,
     RepeatedPayment,
     UnusualSpending,
-    SuspiciousRecipient
+    SuspiciousRecipient,
+    BlacklistedAccount,
+    ReceiverFanOut
 };
 
 // Overall risk classification.
@@ -61,6 +69,10 @@ struct FraudDetectionConfig {
     std::size_t suspiciousRecipientSenderLimit = 5;
     std::chrono::minutes suspiciousRecipientWindow{10};
 
+    // A sender paying this many distinct receivers in one UTC day
+    // looks like a mule account spreading money out.
+    std::size_t fanOutReceiverLimit = 20;
+
     // Risk points assigned to individual rules.
     int highValueRiskPoints = 25;
     int velocityRiskPoints = 25;
@@ -68,10 +80,19 @@ struct FraudDetectionConfig {
     int unusualSpendingRiskPoints = 20;
     int suspiciousRecipientRiskPoints = 25;
 
+    // A blacklisted sender or receiver is Critical on its own.
+    int blacklistRiskPoints = 70;
+    int fanOutRiskPoints = 25;
+
     // Memory limits for the in-memory detection history.
     std::size_t maxRecentTransactions = 10'000;
     std::size_t maxAmountSamplesPerSender = 500;
     std::size_t maxRecordedTransactionIds = 50'000;
+
+    // Sizing for the probabilistic structures.
+    std::size_t expectedBlacklistSize = 10'000;
+    double blacklistFalsePositiveRate = 0.01;
+    std::size_t hyperLogLogPrecision = 10;
 };
 
 // Details of one triggered fraud rule.
@@ -98,6 +119,13 @@ struct FraudAssessment {
 };
 
 // Stateful, rule-based transaction fraud detection engine.
+//
+// Data structures used:
+//   SlidingWindow (monotonic deques) - per-sender velocity and amount history
+//   RunningMedian (two heaps)        - median of a sender's recent payments
+//   HyperLogLog                      - distinct receivers per sender per day
+//   BloomFilter + HashSet            - blacklist lookup, confirmed exactly
+//   HashSet                          - duplicate transaction IDs
 class FraudDetectionEngine {
 
 public:
@@ -105,6 +133,9 @@ public:
     explicit FraudDetectionEngine(
         FraudDetectionConfig config = {}
     );
+
+    FraudDetectionEngine(const FraudDetectionEngine&) = delete;
+    FraudDetectionEngine& operator=(const FraudDetectionEngine&) = delete;
 
     // Analyse a transaction against previously recorded activity.
     // This function does not modify the engine's history.
@@ -118,7 +149,40 @@ public:
         const Transaction& transaction
     );
 
+    // Add an account to the blacklist.
+    // Returns false if it was already blacklisted.
+    bool addToBlacklist(AccountId accountId);
+
+    // Exact blacklist membership (Bloom filter first, then confirmed).
+    bool isBlacklisted(AccountId accountId) const;
+
+    std::size_t blacklistSize() const;
+
 private:
+
+    // Per-sender history. Heap-allocated because SlidingWindow
+    // cannot be copied or moved.
+    struct SenderProfile {
+        SenderProfile(
+            std::size_t velocityLimit,
+            std::size_t amountSamples,
+            std::size_t hyperLogLogPrecision
+        );
+
+        // Timestamps (milliseconds since epoch) of the sender's
+        // last velocityLimit transactions, any status.
+        SlidingWindow<std::int64_t> recentTimes;
+
+        // Amounts of the sender's recent successful payments.
+        SlidingWindow<Paise> successfulAmounts;
+
+        // Median of successfulAmounts, refreshed on every record().
+        std::optional<long double> medianAmount;
+
+        // Distinct receivers paid on receiverDay (days since epoch, UTC).
+        std::int64_t receiverDay = std::numeric_limits<std::int64_t>::min();
+        dsa::HyperLogLog<AccountId> receiversToday;
+    };
 
     // Validate configuration values.
     static void validateConfig(
@@ -133,9 +197,9 @@ private:
         RiskLevel riskLevel
     );
 
-    // Calculate the median of a sender's historical successful payments.
-    static long double calculateMedian(
-        const std::deque<Paise>& amounts
+    // Median of the values in a sliding window, using RunningMedian.
+    static std::optional<long double> calculateMedian(
+        const SlidingWindow<Paise>& amounts
     );
 
     // Add a rule hit and update the combined risk score.
@@ -146,21 +210,29 @@ private:
         const std::string& description
     );
 
+    // Caller must hold mutex_.
+    bool isBlacklistedLocked(AccountId accountId) const;
+
     FraudDetectionConfig config_;
 
-    // Recent transactions used for velocity, repetition,
-    // and suspicious recipient analysis.
+    // Recent transactions used for repetition and
+    // suspicious recipient analysis.
     std::deque<Transaction> recentTransactions_;
 
-    // Historical successful transaction amounts, grouped by sender.
-    std::unordered_map<AccountId, std::deque<Paise>>
-        successfulAmountHistory_;
+    // Velocity, spending and fan-out history, grouped by sender.
+    std::unordered_map<AccountId, std::unique_ptr<SenderProfile>>
+        senderProfiles_;
 
     // Prevent recording the same transaction ID more than once.
-    std::unordered_set<TxnId> recordedTransactionIds_;
+    HashSet<TxnId> recordedTransactionIds_;
 
     // Maintains insertion order so the recorded-ID set stays bounded.
     std::deque<TxnId> recordedTransactionOrder_;
+
+    // Blacklist: the Bloom filter answers "definitely not" quickly;
+    // the hash set confirms a possible match so there are no false positives.
+    BloomFilter<AccountId> blacklistFilter_;
+    HashSet<AccountId> blacklist_;
 
     // Protect shared detection history when API requests run concurrently.
     mutable std::mutex mutex_;

@@ -423,6 +423,28 @@ int main() {
     }
 
     // ==========================================
+    // Recover the fraud blacklist from MySQL
+    // ==========================================
+
+    try {
+        std::cout << "Recovering fraud blacklist...\n";
+
+        const auto blacklist = database->loadBlacklistedAccounts();
+
+        for (const auto& entry : blacklist) {
+            fraudEngine.addToBlacklist(entry.accountId);
+        }
+
+        std::cout << "Blacklisted accounts: "
+                  << fraudEngine.blacklistSize() << "\n\n";
+    }
+    catch (const std::exception& exception) {
+        std::cerr << "Blacklist recovery failed: "
+                  << exception.what() << '\n';
+        return 1;
+    }
+
+    // ==========================================
     // Recover analytics from MySQL at startup
     // ==========================================
 
@@ -757,6 +779,116 @@ int main() {
         }
         catch (const std::exception&) {
             return errorResponse(500, "Payment account could not be linked.");
+        }
+    });
+
+    // =====================================================
+    // Administrative: Fraud Blacklist
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/blacklist")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        std::optional<finshield::auth::SessionIdentity> identity;
+        try {
+            identity = authenticateRequest(request, *authService);
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Session validation could not be completed.");
+        }
+
+        if (!identity.has_value()) {
+            return errorResponse(401, "A valid Bearer session token is required.");
+        }
+
+        if (identity->role != finshield::auth::UserRole::Admin) {
+            return errorResponse(403, "Administrator privileges are required.");
+        }
+
+        // GET: list every blacklisted account.
+        if (request.method == crow::HTTPMethod::Get) {
+            try {
+                std::vector<finshield::database::BlacklistEntry> entries;
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    entries = database->loadBlacklistedAccounts();
+                }
+
+                crow::json::wvalue::list accounts;
+                for (const auto& entry : entries) {
+                    crow::json::wvalue item;
+                    item["accountId"] = std::to_string(entry.accountId);
+                    item["reason"] = entry.reason;
+                    if (entry.addedByUserId.has_value()) {
+                        item["addedByUserId"] = std::to_string(*entry.addedByUserId);
+                    }
+                    item["addedAtEpochMs"] = std::to_string(
+                        entry.addedAt.time_since_epoch().count()
+                    );
+                    accounts.emplace_back(std::move(item));
+                }
+
+                crow::json::wvalue response;
+                response["count"] = std::to_string(entries.size());
+                response["accounts"] = std::move(accounts);
+                return crow::response(200, std::move(response));
+            }
+            catch (const std::exception&) {
+                return errorResponse(500, "Blacklist could not be loaded.");
+            }
+        }
+
+        // POST: add one account.
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        std::uint64_t accountId = 0;
+        if (!readUnsignedField(body, "accountId", accountId) || accountId == 0) {
+            return errorResponse(400, "accountId must be a positive integer.");
+        }
+
+        std::string reason;
+        if (!readStringField(body, "reason", reason, 255)) {
+            return errorResponse(
+                400,
+                "reason must be a non-empty string of at most 255 bytes."
+            );
+        }
+
+        try {
+            finshield::database::PersistResult result;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                result = database->addBlacklistedAccount(
+                    static_cast<AccountId>(accountId),
+                    reason,
+                    identity->userId
+                );
+            }
+
+            if (result == finshield::database::PersistResult::Duplicate) {
+                return errorResponse(409, "Account is already blacklisted.");
+            }
+
+            // Saved first, then applied, so a restart never loses an entry.
+            fraudEngine.addToBlacklist(static_cast<AccountId>(accountId));
+
+            crow::json::wvalue response;
+            response["message"] = "Account added to the fraud blacklist.";
+            response["accountId"] = std::to_string(accountId);
+            return crow::response(201, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Account could not be blacklisted.");
         }
     });
 
@@ -1152,6 +1284,8 @@ int main() {
         << "GET  /api/auth/me\n"
         << "POST /api/auth/logout\n"
         << "POST /api/admin/users/{id}/link-account (admin)\n"
+        << "GET  /api/admin/blacklist (admin)\n"
+        << "POST /api/admin/blacklist (admin)\n"
         << "POST /api/analytics/transactions (authenticated)\n"
         << "GET  /api/analytics/summary (authenticated)\n"
         << "GET  /api/analytics/recipients/{id} (authenticated)\n\n";

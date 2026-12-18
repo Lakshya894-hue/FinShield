@@ -1,9 +1,11 @@
 
 #include "finshield/fraud/fraud_detection.hpp"
+#include "finshield/dsa/running_median.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 namespace finshield::fraud {
@@ -44,7 +46,42 @@ bool fallsWithinWindow(
            current - previous <= window;
 }
 
+// Milliseconds since the Unix epoch.
+std::int64_t toMilliseconds(Timestamp timestamp) {
+    return timestamp.time_since_epoch().count();
+}
+
+// Whole UTC days since the Unix epoch.
+std::int64_t toUtcDay(Timestamp timestamp) {
+    return std::chrono::floor<std::chrono::days>(timestamp)
+        .time_since_epoch()
+        .count();
+}
+
+// Validate before constructing members that depend on the configuration.
+const FraudDetectionConfig& checkedConfig(
+    const FraudDetectionConfig& config,
+    void (*validate)(const FraudDetectionConfig&)
+) {
+    validate(config);
+    return config;
+}
+
 } // namespace
+
+
+// =====================================================
+// Sender Profile
+// =====================================================
+
+FraudDetectionEngine::SenderProfile::SenderProfile(
+    std::size_t velocityLimit,
+    std::size_t amountSamples,
+    std::size_t hyperLogLogPrecision
+)
+    : recentTimes(velocityLimit),
+      successfulAmounts(amountSamples),
+      receiversToday(hyperLogLogPrecision) {}
 
 
 // =====================================================
@@ -54,10 +91,11 @@ bool fallsWithinWindow(
 FraudDetectionEngine::FraudDetectionEngine(
     FraudDetectionConfig config
 )
-    : config_(std::move(config)) {
-
-    validateConfig(config_);
-}
+    : config_(checkedConfig(config, &FraudDetectionEngine::validateConfig)),
+      blacklistFilter_(
+          config_.expectedBlacklistSize,
+          config_.blacklistFalsePositiveRate
+      ) {}
 
 
 // =====================================================
@@ -104,12 +142,35 @@ void FraudDetectionEngine::validateConfig(
         );
     }
 
+    if (config.fanOutReceiverLimit == 0) {
+        throw std::invalid_argument(
+            "Receiver fan-out limit must be positive."
+        );
+    }
+
+    if (config.expectedBlacklistSize == 0 ||
+        !(config.blacklistFalsePositiveRate > 0.0 &&
+          config.blacklistFalsePositiveRate < 1.0)) {
+        throw std::invalid_argument(
+            "Blacklist Bloom filter configuration is invalid."
+        );
+    }
+
+    if (config.hyperLogLogPrecision < 4 ||
+        config.hyperLogLogPrecision > 16) {
+        throw std::invalid_argument(
+            "HyperLogLog precision must be between 4 and 16."
+        );
+    }
+
     const int riskPoints[] = {
         config.highValueRiskPoints,
         config.velocityRiskPoints,
         config.repeatedPaymentRiskPoints,
         config.unusualSpendingRiskPoints,
-        config.suspiciousRecipientRiskPoints
+        config.suspiciousRecipientRiskPoints,
+        config.blacklistRiskPoints,
+        config.fanOutRiskPoints
     };
 
     for (const int points : riskPoints) {
@@ -183,37 +244,19 @@ RecommendedAction FraudDetectionEngine::determineAction(
 // Historical Median Calculation
 // =====================================================
 
-long double FraudDetectionEngine::calculateMedian(
-    const std::deque<Paise>& amounts
+std::optional<long double> FraudDetectionEngine::calculateMedian(
+    const SlidingWindow<Paise>& amounts
 ) {
 
-    if (amounts.empty()) {
-        return 0.0L;
+    // Two heaps (max-heap below, min-heap above): O(k log k) for k samples.
+    // Called once per recorded payment, so assess() reads the median in O(1).
+    RunningMedian<Paise> median;
+
+    for (const Paise amount : amounts.values()) {
+        median.add(amount);
     }
 
-    std::vector<Paise> sortedAmounts(
-        amounts.begin(),
-        amounts.end()
-    );
-
-    std::sort(
-        sortedAmounts.begin(),
-        sortedAmounts.end()
-    );
-
-    const std::size_t middle =
-        sortedAmounts.size() / 2;
-
-    if (sortedAmounts.size() % 2 != 0) {
-        return static_cast<long double>(
-            sortedAmounts[middle]
-        );
-    }
-
-    return (
-        static_cast<long double>(sortedAmounts[middle - 1]) +
-        static_cast<long double>(sortedAmounts[middle])
-    ) / 2.0L;
+    return median.median();
 }
 
 
@@ -288,26 +331,40 @@ FraudAssessment FraudDetectionEngine::assess(
     // RULE 2: TRANSACTION VELOCITY
     // =================================================
 
-    std::size_t senderTransactionCount = 0;
+    // The sliding window holds the sender's last N transaction times
+    // (N = velocityTransactionLimit). If the window is full and even its
+    // oldest time is inside the velocity window, the sender already made
+    // N payments in that period, so this one exceeds the limit.
+    // minimum() and maximum() come from monotonic deques in O(1).
+    const auto profile =
+        senderProfiles_.find(transaction.senderId);
 
-    for (const auto& previous : recentTransactions_) {
+    const SenderProfile* sender =
+        profile != senderProfiles_.end()
+            ? profile->second.get()
+            : nullptr;
 
-        if (previous.senderId != transaction.senderId) {
-            continue;
-        }
+    bool velocityExceeded = false;
 
-        if (fallsWithinWindow(
-                previous.timestamp,
-                transaction.timestamp,
-                config_.velocityWindow)) {
+    if (sender != nullptr && sender->recentTimes.full()) {
 
-            ++senderTransactionCount;
-        }
+        const std::int64_t now =
+            toMilliseconds(transaction.timestamp);
+
+        const std::int64_t oldest = *sender->recentTimes.minimum();
+        const std::int64_t newest = *sender->recentTimes.maximum();
+
+        const std::int64_t windowMilliseconds =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                config_.velocityWindow
+            ).count();
+
+        velocityExceeded =
+            newest <= now &&
+            now - oldest <= windowMilliseconds;
     }
 
-    // The current transaction would be the next transaction.
-    if (senderTransactionCount >=
-        config_.velocityTransactionLimit) {
+    if (velocityExceeded) {
 
         addRuleHit(
             assessment,
@@ -357,15 +414,13 @@ FraudAssessment FraudDetectionEngine::assess(
     // RULE 4: UNUSUAL SPENDING
     // =================================================
 
-    const auto history =
-        successfulAmountHistory_.find(transaction.senderId);
-
-    if (history != successfulAmountHistory_.end() &&
-        history->second.size() >=
+    if (sender != nullptr &&
+        sender->medianAmount.has_value() &&
+        sender->successfulAmounts.size() >=
             config_.minimumHistoricalTransactions) {
 
         const long double medianAmount =
-            calculateMedian(history->second);
+            *sender->medianAmount;
 
         const long double threshold =
             medianAmount *
@@ -418,6 +473,62 @@ FraudAssessment FraudDetectionEngine::assess(
             FraudRule::SuspiciousRecipient,
             config_.suspiciousRecipientRiskPoints,
             "Multiple distinct accounts are sending money to the same recipient."
+        );
+    }
+
+
+    // =================================================
+    // RULE 6: BLACKLISTED ACCOUNT
+    // =================================================
+
+    const bool senderBlacklisted =
+        isBlacklistedLocked(transaction.senderId);
+
+    const bool receiverBlacklisted =
+        isBlacklistedLocked(transaction.receiverId);
+
+    if (senderBlacklisted || receiverBlacklisted) {
+
+        addRuleHit(
+            assessment,
+            FraudRule::BlacklistedAccount,
+            config_.blacklistRiskPoints,
+            senderBlacklisted && receiverBlacklisted
+                ? "Both the sender and the receiver are on the fraud blacklist."
+                : senderBlacklisted
+                    ? "The sender account is on the fraud blacklist."
+                    : "The receiver account is on the fraud blacklist."
+        );
+    }
+
+
+    // =================================================
+    // RULE 7: RECEIVER FAN-OUT
+    // =================================================
+
+    // Estimate how many distinct receivers the sender has paid today,
+    // including this receiver. A copy of the HyperLogLog sketch is used
+    // so assess() never changes the engine's state.
+    const std::int64_t today = toUtcDay(transaction.timestamp);
+
+    dsa::HyperLogLog<AccountId> receivers =
+        sender != nullptr && sender->receiverDay == today
+            ? sender->receiversToday
+            : dsa::HyperLogLog<AccountId>(config_.hyperLogLogPrecision);
+
+    receivers.add(transaction.receiverId);
+
+    const double distinctReceivers = std::round(receivers.estimate());
+
+    if (distinctReceivers >=
+        static_cast<double>(config_.fanOutReceiverLimit)) {
+
+        addRuleHit(
+            assessment,
+            FraudRule::ReceiverFanOut,
+            config_.fanOutRiskPoints,
+            "Sender has paid an unusually large number of distinct "
+            "receivers today, a common mule-account pattern."
         );
     }
 
@@ -478,24 +589,94 @@ bool FraudDetectionEngine::record(
         recentTransactions_.pop_front();
     }
 
+    // Update the sender's profile.
+    auto& slot = senderProfiles_[transaction.senderId];
+
+    if (!slot) {
+        slot = std::make_unique<SenderProfile>(
+            config_.velocityTransactionLimit,
+            config_.maxAmountSamplesPerSender,
+            config_.hyperLogLogPrecision
+        );
+    }
+
+    SenderProfile& sender = *slot;
+
+    // Every transaction counts towards velocity.
+    sender.recentTimes.push(toMilliseconds(transaction.timestamp));
+
+    // Distinct receivers are counted per UTC day.
+    const std::int64_t day = toUtcDay(transaction.timestamp);
+
+    if (day > sender.receiverDay) {
+        sender.receiversToday.clear();
+        sender.receiverDay = day;
+    }
+
+    if (day == sender.receiverDay) {
+        sender.receiversToday.add(transaction.receiverId);
+    }
+
     // Only successful transactions contribute to
-    // historical spending behaviour.
+    // historical spending behaviour. The window keeps the most
+    // recent maxAmountSamplesPerSender amounts.
     if (transaction.status == TxnStatus::Success) {
 
-        auto& amounts =
-            successfulAmountHistory_[transaction.senderId];
+        sender.successfulAmounts.push(transaction.amount);
 
-        amounts.push_back(transaction.amount);
-
-        // Bound historical samples for every sender.
-        while (amounts.size() >
-               config_.maxAmountSamplesPerSender) {
-
-            amounts.pop_front();
-        }
+        sender.medianAmount =
+            calculateMedian(sender.successfulAmounts);
     }
 
     return true;
+}
+
+
+// =====================================================
+// Blacklist
+// =====================================================
+
+bool FraudDetectionEngine::addToBlacklist(AccountId accountId) {
+
+    if (accountId == 0) {
+        throw std::invalid_argument(
+            "Account ID must be positive."
+        );
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!blacklist_.insert(accountId)) {
+        return false;
+    }
+
+    blacklistFilter_.insert(accountId);
+    return true;
+}
+
+bool FraudDetectionEngine::isBlacklisted(AccountId accountId) const {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    return isBlacklistedLocked(accountId);
+}
+
+bool FraudDetectionEngine::isBlacklistedLocked(AccountId accountId) const {
+
+    // Most accounts are not blacklisted: the Bloom filter rules them out
+    // without touching the hash set. A "maybe" is confirmed exactly.
+    if (!blacklistFilter_.possiblyContains(accountId)) {
+        return false;
+    }
+
+    return blacklist_.contains(accountId);
+}
+
+std::size_t FraudDetectionEngine::blacklistSize() const {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    return blacklist_.size();
 }
 
 
@@ -521,6 +702,12 @@ const char* toString(FraudRule rule) noexcept {
 
         case FraudRule::SuspiciousRecipient:
             return "Suspicious Recipient";
+
+        case FraudRule::BlacklistedAccount:
+            return "Blacklisted Account";
+
+        case FraudRule::ReceiverFanOut:
+            return "Receiver Fan-Out";
     }
 
     return "Unknown Rule";

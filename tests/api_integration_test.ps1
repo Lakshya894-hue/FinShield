@@ -512,6 +512,63 @@ try {
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $selfPayment
     Assert-Equal $result.StatusCode 422 "Self-payment rejected"
 
+    # ------------------------------------------------------------
+    # Milestone 30: fraud blacklist
+    # ------------------------------------------------------------
+    $blacklistedAccount = [string]($runId + 9200)
+
+    $script:authToken = $null
+    $result = Invoke-ApiRequest POST "/api/admin/blacklist" @{
+        accountId = $blacklistedAccount
+        reason    = "Integration test mule account"
+    }
+    Assert-Equal $result.StatusCode 401 "Unauthenticated blacklist request rejected"
+
+    $script:authToken = $customerToken
+    $result = Invoke-ApiRequest POST "/api/admin/blacklist" @{
+        accountId = $blacklistedAccount
+        reason    = "Integration test mule account"
+    }
+    Assert-Equal $result.StatusCode 403 "Customer cannot blacklist accounts"
+
+    $result = Invoke-ApiRequest GET "/api/admin/blacklist"
+    Assert-Equal $result.StatusCode 403 "Customer cannot view the blacklist"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/blacklist" @{
+        accountId = $blacklistedAccount
+    }
+    Assert-Equal $result.StatusCode 400 "Blacklist request without a reason rejected"
+
+    $result = Invoke-ApiRequest POST "/api/admin/blacklist" @{
+        accountId = $blacklistedAccount
+        reason    = "Integration test mule account"
+    }
+    Assert-Equal $result.StatusCode 201 "Administrator blacklists an account"
+
+    $result = Invoke-ApiRequest POST "/api/admin/blacklist" @{
+        accountId = $blacklistedAccount
+        reason    = "Integration test mule account"
+    }
+    Assert-Equal $result.StatusCode 409 "Duplicate blacklist entry rejected"
+
+    $result = Invoke-ApiRequest GET "/api/admin/blacklist"
+    Assert-Equal $result.StatusCode 200 "Administrator lists the blacklist"
+    $listed = @($result.Data.accounts | Where-Object { $_.accountId -eq $blacklistedAccount })
+    Assert-Equal $listed.Count 1 "Blacklisted account appears in the list"
+
+    $toBlacklisted = @{
+        transactionId = [string]($runId + 20)
+        senderId      = [string]($runId + 9100)
+        receiverId    = $blacklistedAccount
+        amountPaise   = "10000"
+    }
+    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $toBlacklisted
+    Assert-Equal $result.StatusCode 202 "Payment to blacklisted account held"
+    Assert-Equal $result.Data.riskLevel "Critical" "Blacklisted payment is Critical risk"
+    $blacklistRules = @($result.Data.triggeredRules | Where-Object { $_.rule -eq "Blacklisted Account" })
+    Assert-Equal $blacklistRules.Count 1 "Blacklisted Account rule returned"
+
     $result = Invoke-ApiRequest GET "/api/analytics/summary"
     Assert-Equal $result.Data.totalSuccessfulTransactions $expectedTotal `
         "Invalid and client-controlled status requests did not change successful transaction count"
@@ -562,6 +619,16 @@ try {
     Assert-Equal $result.StatusCode 202 "Fraud history is restored after restart"
     Assert-Equal $result.Data.result "review" "Recovered repeated payment is held for review"
     Assert-Equal $result.Data.riskScore 55 "Recovered fraud context produces expected risk score"
+
+    # The blacklist is reloaded from MySQL at startup.
+    $afterRestartBlacklisted = @{
+        transactionId = [string]($runId + 21)
+        senderId      = [string]($runId + 9101)
+        receiverId    = $blacklistedAccount
+        amountPaise   = "10000"
+    }
+    $result = Invoke-ApiRequest POST "/api/analytics/transactions" $afterRestartBlacklisted
+    Assert-Equal $result.StatusCode 202 "Blacklist survives API restart"
 
     $adminMe = Invoke-ApiRequest GET "/api/auth/me"
     Assert-Equal $adminMe.StatusCode 200 "Admin session survives API restart"

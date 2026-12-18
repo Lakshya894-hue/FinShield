@@ -9,6 +9,7 @@
 - `GET /api/analytics/summary`: requires authentication. It returns only aggregate dashboard metrics and is available to both roles.
 - `GET /api/analytics/recipients/{id}`: requires authentication. Customers may query only their own linked account; administrators may query any account.
 - `POST /api/admin/users/{userId}/link-account`: administrator only. It links an existing row in `accounts` to an existing authentication user. A payment account already linked to another user cannot be reused.
+- `GET /api/admin/blacklist` and `POST /api/admin/blacklist`: administrator only. They list the fraud blacklist and add an account to it.
 
 All authorization is enforced by the C++ API. Hiding controls in the browser is not treated as security.
 
