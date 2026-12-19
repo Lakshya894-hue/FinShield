@@ -7,6 +7,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
+#include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 
@@ -532,6 +535,334 @@ std::string Database::serverVersion() const {
 }
 
 // =====================================================
+// Shared Transaction Insert
+// =====================================================
+
+namespace {
+
+// Insert a transaction row plus its fraud assessment and rule hits.
+// The caller owns the database transaction (START/COMMIT/ROLLBACK).
+// Returns false if the transaction ID or idempotency key already exists.
+bool insertTransactionRecord(
+    MYSQL* connection,
+    const Transaction& transaction,
+    const finshield::fraud::FraudAssessment* assessment
+) {
+    bool duplicate = false;
+
+    {
+        StatementGuard statement(connection);
+
+        const char* sql =
+            "INSERT INTO transactions "
+            "(transaction_id, idempotency_key, sender_id, "
+            "receiver_id, amount_paise, status, occurred_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)";
+
+        if (mysql_stmt_prepare(
+                statement.get(),
+                sql,
+                static_cast<unsigned long>(std::strlen(sql))
+            ) != 0) {
+
+            checkStatement(
+                statement.get(),
+                "Preparing transaction statement failed"
+            );
+        }
+
+        unsigned long long transactionId =
+            transaction.id;
+
+        unsigned long long senderId =
+            transaction.senderId;
+
+        unsigned long long receiverId =
+            transaction.receiverId;
+
+        long long amount = transaction.amount;
+
+        unsigned long keyLength =
+            static_cast<unsigned long>(
+                transaction.idempotencyKey.size()
+            );
+
+        my_bool keyIsNull =
+            transaction.idempotencyKey.empty() ? 1 : 0;
+
+        const std::string status =
+            statusToString(transaction.status);
+
+        unsigned long statusLength =
+            static_cast<unsigned long>(status.size());
+
+        MYSQL_TIME occurredAt =
+            toMysqlDateTime(transaction.timestamp);
+
+        MYSQL_BIND parameters[7]{};
+
+        // Transaction ID
+        parameters[0].buffer_type = MYSQL_TYPE_LONGLONG;
+        parameters[0].buffer = &transactionId;
+        parameters[0].is_unsigned = 1;
+
+        // Idempotency key
+        parameters[1].buffer_type = MYSQL_TYPE_STRING;
+        parameters[1].buffer =
+            const_cast<char*>(transaction.idempotencyKey.data());
+        parameters[1].buffer_length = keyLength;
+        parameters[1].length = &keyLength;
+        parameters[1].is_null = &keyIsNull;
+
+        // Sender ID
+        parameters[2].buffer_type = MYSQL_TYPE_LONGLONG;
+        parameters[2].buffer = &senderId;
+        parameters[2].is_unsigned = 1;
+
+        // Receiver ID
+        parameters[3].buffer_type = MYSQL_TYPE_LONGLONG;
+        parameters[3].buffer = &receiverId;
+        parameters[3].is_unsigned = 1;
+
+        // Amount in paise
+        parameters[4].buffer_type = MYSQL_TYPE_LONGLONG;
+        parameters[4].buffer = &amount;
+
+        // Transaction status
+        parameters[5].buffer_type = MYSQL_TYPE_STRING;
+        parameters[5].buffer =
+            const_cast<char*>(status.data());
+        parameters[5].buffer_length = statusLength;
+        parameters[5].length = &statusLength;
+
+        // Transaction timestamp
+        parameters[6].buffer_type = MYSQL_TYPE_DATETIME;
+        parameters[6].buffer = &occurredAt;
+        parameters[6].buffer_length = sizeof(MYSQL_TIME);
+
+        if (mysql_stmt_bind_param(
+                statement.get(), parameters
+            ) != 0) {
+
+            checkStatement(
+                statement.get(),
+                "Binding transaction parameters failed"
+            );
+        }
+
+        if (mysql_stmt_execute(statement.get()) != 0) {
+
+            if (mysql_stmt_errno(statement.get()) == 1062) {
+                duplicate = true;
+            }
+            else {
+                checkStatement(
+                    statement.get(),
+                    "Saving transaction failed"
+                );
+            }
+        }
+    }
+
+    if (duplicate) {
+        return false;
+    }
+
+
+    // ==========================================
+    // Save fraud assessment and triggered rules
+    // ==========================================
+
+    if (assessment != nullptr) {
+
+        if (assessment->riskScore < 0 ||
+            assessment->riskScore > 100) {
+            throw std::invalid_argument(
+                "Fraud risk score must be between 0 and 100."
+            );
+        }
+
+        const std::string riskLevel =
+            riskLevelToString(assessment->riskLevel);
+
+        const std::string action =
+            actionToString(assessment->recommendedAction);
+
+        unsigned long long assessmentTransactionId =
+            transaction.id;
+
+        unsigned char riskScore =
+            static_cast<unsigned char>(assessment->riskScore);
+
+        unsigned long riskLevelLength =
+            static_cast<unsigned long>(riskLevel.size());
+
+        unsigned long actionLength =
+            static_cast<unsigned long>(action.size());
+
+        MYSQL_TIME assessedAt =
+            toMysqlDateTime(transaction.timestamp);
+
+        // Insert the main fraud assessment.
+        {
+            StatementGuard statement(connection);
+
+            const char* sql =
+                "INSERT INTO fraud_assessments "
+                "(transaction_id, risk_score, risk_level, "
+                "recommended_action, assessed_at) "
+                "VALUES (?, ?, ?, ?, ?)";
+
+            if (mysql_stmt_prepare(
+                    statement.get(),
+                    sql,
+                    static_cast<unsigned long>(std::strlen(sql))
+                ) != 0) {
+
+                checkStatement(
+                    statement.get(),
+                    "Preparing fraud assessment failed"
+                );
+            }
+
+            MYSQL_BIND parameters[5]{};
+
+            parameters[0].buffer_type = MYSQL_TYPE_LONGLONG;
+            parameters[0].buffer = &assessmentTransactionId;
+            parameters[0].is_unsigned = 1;
+
+            parameters[1].buffer_type = MYSQL_TYPE_TINY;
+            parameters[1].buffer = &riskScore;
+            parameters[1].buffer_length = sizeof(riskScore);
+            parameters[1].is_unsigned = 1;
+
+            parameters[2].buffer_type = MYSQL_TYPE_STRING;
+            parameters[2].buffer =
+                const_cast<char*>(riskLevel.data());
+            parameters[2].buffer_length = riskLevelLength;
+            parameters[2].length = &riskLevelLength;
+
+            parameters[3].buffer_type = MYSQL_TYPE_STRING;
+            parameters[3].buffer =
+                const_cast<char*>(action.data());
+            parameters[3].buffer_length = actionLength;
+            parameters[3].length = &actionLength;
+
+            parameters[4].buffer_type = MYSQL_TYPE_DATETIME;
+            parameters[4].buffer = &assessedAt;
+            parameters[4].buffer_length = sizeof(MYSQL_TIME);
+
+            if (mysql_stmt_bind_param(
+                    statement.get(), parameters
+                ) != 0) {
+
+                checkStatement(
+                    statement.get(),
+                    "Binding fraud assessment failed"
+                );
+            }
+
+            if (mysql_stmt_execute(statement.get()) != 0) {
+                checkStatement(
+                    statement.get(),
+                    "Saving fraud assessment failed"
+                );
+            }
+        }
+
+        // Insert every individual triggered rule.
+        for (const auto& hit : assessment->triggeredRules) {
+
+            if (hit.riskPoints < 0 ||
+                hit.riskPoints > 100 ||
+                hit.description.size() > 500) {
+
+                throw std::invalid_argument(
+                    "Invalid fraud rule assessment."
+                );
+            }
+
+            const std::string ruleCode =
+                ruleCodeToString(hit.rule);
+
+            unsigned long ruleCodeLength =
+                static_cast<unsigned long>(ruleCode.size());
+
+            unsigned long descriptionLength =
+                static_cast<unsigned long>(
+                    hit.description.size()
+                );
+
+            unsigned char rulePoints =
+                static_cast<unsigned char>(hit.riskPoints);
+
+            StatementGuard statement(connection);
+
+            const char* sql =
+                "INSERT INTO fraud_rule_hits "
+                "(transaction_id, rule_code, risk_points, description) "
+                "VALUES (?, ?, ?, ?)";
+
+            if (mysql_stmt_prepare(
+                    statement.get(),
+                    sql,
+                    static_cast<unsigned long>(std::strlen(sql))
+                ) != 0) {
+
+                checkStatement(
+                    statement.get(),
+                    "Preparing fraud rule statement failed"
+                );
+            }
+
+            MYSQL_BIND parameters[4]{};
+
+            parameters[0].buffer_type = MYSQL_TYPE_LONGLONG;
+            parameters[0].buffer = &assessmentTransactionId;
+            parameters[0].is_unsigned = 1;
+
+            parameters[1].buffer_type = MYSQL_TYPE_STRING;
+            parameters[1].buffer =
+                const_cast<char*>(ruleCode.data());
+            parameters[1].buffer_length = ruleCodeLength;
+            parameters[1].length = &ruleCodeLength;
+
+            parameters[2].buffer_type = MYSQL_TYPE_TINY;
+            parameters[2].buffer = &rulePoints;
+            parameters[2].buffer_length = sizeof(rulePoints);
+            parameters[2].is_unsigned = 1;
+
+            parameters[3].buffer_type = MYSQL_TYPE_STRING;
+            parameters[3].buffer =
+                const_cast<char*>(hit.description.data());
+            parameters[3].buffer_length = descriptionLength;
+            parameters[3].length = &descriptionLength;
+
+            if (mysql_stmt_bind_param(
+                    statement.get(), parameters
+                ) != 0) {
+
+                checkStatement(
+                    statement.get(),
+                    "Binding fraud rule parameters failed"
+                );
+            }
+
+            if (mysql_stmt_execute(statement.get()) != 0) {
+                checkStatement(
+                    statement.get(),
+                    "Saving fraud rule failed"
+                );
+            }
+        }
+    }
+
+    return true;
+}
+
+} // namespace
+
+// =====================================================
 // 12. Save Transaction to MySQL
 // =====================================================
 
@@ -590,316 +921,10 @@ PersistResult Database::saveTransactionInternal(
 
         ensureAccountExists(connection_, transaction.receiverId);
 
-        bool duplicate = false;
-
-        {
-            StatementGuard statement(connection_);
-
-            const char* sql =
-                "INSERT INTO transactions "
-                "(transaction_id, idempotency_key, sender_id, "
-                "receiver_id, amount_paise, status, occurred_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)";
-
-            if (mysql_stmt_prepare(
-                    statement.get(),
-                    sql,
-                    static_cast<unsigned long>(std::strlen(sql))
-                ) != 0) {
-
-                checkStatement(
-                    statement.get(),
-                    "Preparing transaction statement failed"
-                );
-            }
-
-            unsigned long long transactionId =
-                transaction.id;
-
-            unsigned long long senderId =
-                transaction.senderId;
-
-            unsigned long long receiverId =
-                transaction.receiverId;
-
-            long long amount = transaction.amount;
-
-            unsigned long keyLength =
-                static_cast<unsigned long>(
-                    transaction.idempotencyKey.size()
-                );
-
-            my_bool keyIsNull =
-                transaction.idempotencyKey.empty() ? 1 : 0;
-
-            const std::string status =
-                statusToString(transaction.status);
-
-            unsigned long statusLength =
-                static_cast<unsigned long>(status.size());
-
-            MYSQL_TIME occurredAt =
-                toMysqlDateTime(transaction.timestamp);
-
-            MYSQL_BIND parameters[7]{};
-
-            // Transaction ID
-            parameters[0].buffer_type = MYSQL_TYPE_LONGLONG;
-            parameters[0].buffer = &transactionId;
-            parameters[0].is_unsigned = 1;
-
-            // Idempotency key
-            parameters[1].buffer_type = MYSQL_TYPE_STRING;
-            parameters[1].buffer =
-                const_cast<char*>(transaction.idempotencyKey.data());
-            parameters[1].buffer_length = keyLength;
-            parameters[1].length = &keyLength;
-            parameters[1].is_null = &keyIsNull;
-
-            // Sender ID
-            parameters[2].buffer_type = MYSQL_TYPE_LONGLONG;
-            parameters[2].buffer = &senderId;
-            parameters[2].is_unsigned = 1;
-
-            // Receiver ID
-            parameters[3].buffer_type = MYSQL_TYPE_LONGLONG;
-            parameters[3].buffer = &receiverId;
-            parameters[3].is_unsigned = 1;
-
-            // Amount in paise
-            parameters[4].buffer_type = MYSQL_TYPE_LONGLONG;
-            parameters[4].buffer = &amount;
-
-            // Transaction status
-            parameters[5].buffer_type = MYSQL_TYPE_STRING;
-            parameters[5].buffer =
-                const_cast<char*>(status.data());
-            parameters[5].buffer_length = statusLength;
-            parameters[5].length = &statusLength;
-
-            // Transaction timestamp
-            parameters[6].buffer_type = MYSQL_TYPE_DATETIME;
-            parameters[6].buffer = &occurredAt;
-            parameters[6].buffer_length = sizeof(MYSQL_TIME);
-
-            if (mysql_stmt_bind_param(
-                    statement.get(), parameters
-                ) != 0) {
-
-                checkStatement(
-                    statement.get(),
-                    "Binding transaction parameters failed"
-                );
-            }
-
-            if (mysql_stmt_execute(statement.get()) != 0) {
-
-                if (mysql_stmt_errno(statement.get()) == 1062) {
-                    duplicate = true;
-                }
-                else {
-                    checkStatement(
-                        statement.get(),
-                        "Saving transaction failed"
-                    );
-                }
-            }
-        }
-
-        if (duplicate) {
+        if (!insertTransactionRecord(connection_, transaction, assessment)) {
             mysql_rollback(connection_);
             return PersistResult::Duplicate;
         }
-
-
-        // ==========================================
-        // Save fraud assessment and triggered rules
-        // ==========================================
-
-        if (assessment != nullptr) {
-
-            if (assessment->riskScore < 0 ||
-                assessment->riskScore > 100) {
-                throw std::invalid_argument(
-                    "Fraud risk score must be between 0 and 100."
-                );
-            }
-
-            const std::string riskLevel =
-                riskLevelToString(assessment->riskLevel);
-
-            const std::string action =
-                actionToString(assessment->recommendedAction);
-
-            unsigned long long assessmentTransactionId =
-                transaction.id;
-
-            unsigned char riskScore =
-                static_cast<unsigned char>(assessment->riskScore);
-
-            unsigned long riskLevelLength =
-                static_cast<unsigned long>(riskLevel.size());
-
-            unsigned long actionLength =
-                static_cast<unsigned long>(action.size());
-
-            MYSQL_TIME assessedAt =
-                toMysqlDateTime(transaction.timestamp);
-
-            // Insert the main fraud assessment.
-            {
-                StatementGuard statement(connection_);
-
-                const char* sql =
-                    "INSERT INTO fraud_assessments "
-                    "(transaction_id, risk_score, risk_level, "
-                    "recommended_action, assessed_at) "
-                    "VALUES (?, ?, ?, ?, ?)";
-
-                if (mysql_stmt_prepare(
-                        statement.get(),
-                        sql,
-                        static_cast<unsigned long>(std::strlen(sql))
-                    ) != 0) {
-
-                    checkStatement(
-                        statement.get(),
-                        "Preparing fraud assessment failed"
-                    );
-                }
-
-                MYSQL_BIND parameters[5]{};
-
-                parameters[0].buffer_type = MYSQL_TYPE_LONGLONG;
-                parameters[0].buffer = &assessmentTransactionId;
-                parameters[0].is_unsigned = 1;
-
-                parameters[1].buffer_type = MYSQL_TYPE_TINY;
-                parameters[1].buffer = &riskScore;
-                parameters[1].buffer_length = sizeof(riskScore);
-                parameters[1].is_unsigned = 1;
-
-                parameters[2].buffer_type = MYSQL_TYPE_STRING;
-                parameters[2].buffer =
-                    const_cast<char*>(riskLevel.data());
-                parameters[2].buffer_length = riskLevelLength;
-                parameters[2].length = &riskLevelLength;
-
-                parameters[3].buffer_type = MYSQL_TYPE_STRING;
-                parameters[3].buffer =
-                    const_cast<char*>(action.data());
-                parameters[3].buffer_length = actionLength;
-                parameters[3].length = &actionLength;
-
-                parameters[4].buffer_type = MYSQL_TYPE_DATETIME;
-                parameters[4].buffer = &assessedAt;
-                parameters[4].buffer_length = sizeof(MYSQL_TIME);
-
-                if (mysql_stmt_bind_param(
-                        statement.get(), parameters
-                    ) != 0) {
-
-                    checkStatement(
-                        statement.get(),
-                        "Binding fraud assessment failed"
-                    );
-                }
-
-                if (mysql_stmt_execute(statement.get()) != 0) {
-                    checkStatement(
-                        statement.get(),
-                        "Saving fraud assessment failed"
-                    );
-                }
-            }
-
-            // Insert every individual triggered rule.
-            for (const auto& hit : assessment->triggeredRules) {
-
-                if (hit.riskPoints < 0 ||
-                    hit.riskPoints > 100 ||
-                    hit.description.size() > 500) {
-
-                    throw std::invalid_argument(
-                        "Invalid fraud rule assessment."
-                    );
-                }
-
-                const std::string ruleCode =
-                    ruleCodeToString(hit.rule);
-
-                unsigned long ruleCodeLength =
-                    static_cast<unsigned long>(ruleCode.size());
-
-                unsigned long descriptionLength =
-                    static_cast<unsigned long>(
-                        hit.description.size()
-                    );
-
-                unsigned char rulePoints =
-                    static_cast<unsigned char>(hit.riskPoints);
-
-                StatementGuard statement(connection_);
-
-                const char* sql =
-                    "INSERT INTO fraud_rule_hits "
-                    "(transaction_id, rule_code, risk_points, description) "
-                    "VALUES (?, ?, ?, ?)";
-
-                if (mysql_stmt_prepare(
-                        statement.get(),
-                        sql,
-                        static_cast<unsigned long>(std::strlen(sql))
-                    ) != 0) {
-
-                    checkStatement(
-                        statement.get(),
-                        "Preparing fraud rule statement failed"
-                    );
-                }
-
-                MYSQL_BIND parameters[4]{};
-
-                parameters[0].buffer_type = MYSQL_TYPE_LONGLONG;
-                parameters[0].buffer = &assessmentTransactionId;
-                parameters[0].is_unsigned = 1;
-
-                parameters[1].buffer_type = MYSQL_TYPE_STRING;
-                parameters[1].buffer =
-                    const_cast<char*>(ruleCode.data());
-                parameters[1].buffer_length = ruleCodeLength;
-                parameters[1].length = &ruleCodeLength;
-
-                parameters[2].buffer_type = MYSQL_TYPE_TINY;
-                parameters[2].buffer = &rulePoints;
-                parameters[2].buffer_length = sizeof(rulePoints);
-                parameters[2].is_unsigned = 1;
-
-                parameters[3].buffer_type = MYSQL_TYPE_STRING;
-                parameters[3].buffer =
-                    const_cast<char*>(hit.description.data());
-                parameters[3].buffer_length = descriptionLength;
-                parameters[3].length = &descriptionLength;
-
-                if (mysql_stmt_bind_param(
-                        statement.get(), parameters
-                    ) != 0) {
-
-                    checkStatement(
-                        statement.get(),
-                        "Binding fraud rule parameters failed"
-                    );
-                }
-
-                if (mysql_stmt_execute(statement.get()) != 0) {
-                    checkStatement(
-                        statement.get(),
-                        "Saving fraud rule failed"
-                    );
-                }
-            }
-        }
-
 
         if (mysql_commit(connection_) != 0) {
             throw std::runtime_error(
@@ -1502,5 +1527,1273 @@ std::vector<BlacklistEntry> Database::loadBlacklistedAccounts() const {
     return entries;
 }
 
+
+
+// =====================================================
+// 16. Payments (Milestone 31)
+// =====================================================
+
+namespace {
+
+// Small helpers that keep the payment code readable.
+
+void prepareStatement(
+    MYSQL_STMT* statement,
+    const char* sql,
+    const char* what
+) {
+    if (mysql_stmt_prepare(
+            statement,
+            sql,
+            static_cast<unsigned long>(std::strlen(sql))
+        ) != 0) {
+        checkStatement(statement, std::string("Preparing ") + what + " failed");
+    }
+}
+
+void bindUnsigned(MYSQL_BIND& bind, unsigned long long& value) {
+    bind.buffer_type = MYSQL_TYPE_LONGLONG;
+    bind.buffer = &value;
+    bind.is_unsigned = 1;
+}
+
+void bindSigned(MYSQL_BIND& bind, long long& value) {
+    bind.buffer_type = MYSQL_TYPE_LONGLONG;
+    bind.buffer = &value;
+}
+
+void bindString(
+    MYSQL_BIND& bind,
+    const std::string& value,
+    unsigned long& length
+) {
+    length = static_cast<unsigned long>(value.size());
+    bind.buffer_type = MYSQL_TYPE_STRING;
+    bind.buffer = const_cast<char*>(value.data());
+    bind.buffer_length = length;
+    bind.length = &length;
+}
+
+void runSimpleQuery(MYSQL* connection, const char* sql) {
+    if (mysql_query(connection, sql) != 0) {
+        throw std::runtime_error(
+            std::string("Query failed: ") + mysql_error(connection)
+        );
+    }
+}
+
+void commitOrThrow(MYSQL* connection) {
+    if (mysql_commit(connection) != 0) {
+        throw std::runtime_error(
+            std::string("Database commit failed: ") + mysql_error(connection)
+        );
+    }
+}
+
+// Random 12-digit account number, like a bank account number.
+unsigned long long randomAccountNumber() {
+    static std::mutex generatorMutex;
+    static std::mt19937_64 generator{std::random_device{}()};
+    static std::uniform_int_distribution<unsigned long long> digits(
+        100'000'000'000ULL,
+        999'999'999'999ULL
+    );
+
+    std::lock_guard<std::mutex> lock(generatorMutex);
+    return digits(generator);
+}
+
+// Run a prepared statement that returns at most one account row:
+// account_id, upi_id, full_name, balance_paise.
+std::optional<PaymentAccount> fetchOneAccount(
+    MYSQL_STMT* statement
+) {
+    unsigned long long accountId = 0;
+    char upiBuffer[401]{};
+    char nameBuffer[481]{};
+    unsigned long upiLength = 0;
+    unsigned long nameLength = 0;
+    long long balance = 0;
+    my_bool isNull[4]{};
+
+    MYSQL_BIND results[4]{};
+
+    bindUnsigned(results[0], accountId);
+    results[0].is_null = &isNull[0];
+
+    results[1].buffer_type = MYSQL_TYPE_STRING;
+    results[1].buffer = upiBuffer;
+    results[1].buffer_length = sizeof(upiBuffer);
+    results[1].length = &upiLength;
+    results[1].is_null = &isNull[1];
+
+    results[2].buffer_type = MYSQL_TYPE_STRING;
+    results[2].buffer = nameBuffer;
+    results[2].buffer_length = sizeof(nameBuffer);
+    results[2].length = &nameLength;
+    results[2].is_null = &isNull[2];
+
+    bindSigned(results[3], balance);
+    results[3].is_null = &isNull[3];
+
+    if (mysql_stmt_bind_result(statement, results) != 0) {
+        checkStatement(statement, "Binding account result failed");
+    }
+
+    if (mysql_stmt_store_result(statement) != 0) {
+        checkStatement(statement, "Storing account result failed");
+    }
+
+    const int fetchResult = mysql_stmt_fetch(statement);
+
+    if (fetchResult == MYSQL_NO_DATA) {
+        return std::nullopt;
+    }
+
+    if (fetchResult != 0 || isNull[0] || isNull[3] ||
+        upiLength > sizeof(upiBuffer) ||
+        nameLength > sizeof(nameBuffer)) {
+        throw std::runtime_error("Invalid account record.");
+    }
+
+    PaymentAccount account;
+    account.accountId = static_cast<AccountId>(accountId);
+    account.upiId = isNull[1] ? "" : std::string(upiBuffer, upiLength);
+    account.fullName = isNull[2] ? "" : std::string(nameBuffer, nameLength);
+    account.balance = static_cast<Paise>(balance);
+
+    return account;
+}
+
+// Write one ledger entry. transactionId == 0 means "no transaction"
+// (used for the opening balance).
+void insertLedgerEntry(
+    MYSQL* connection,
+    AccountId accountId,
+    TxnId transactionId,
+    const std::string& entryType,
+    const std::string& direction,
+    Paise amount,
+    Paise balanceAfter,
+    Timestamp at
+) {
+    StatementGuard statement(connection);
+
+    prepareStatement(
+        statement.get(),
+        "INSERT INTO ledger_entries "
+        "(account_id, transaction_id, entry_type, direction, "
+        "amount_paise, balance_after_paise, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "ledger entry"
+    );
+
+    unsigned long long account = accountId;
+    unsigned long long transaction = transactionId;
+    my_bool transactionIsNull = transactionId == 0 ? 1 : 0;
+    unsigned long typeLength = 0;
+    unsigned long directionLength = 0;
+    long long amountValue = amount;
+    long long balanceValue = balanceAfter;
+    MYSQL_TIME createdAt = toMysqlDateTime(at);
+
+    MYSQL_BIND parameters[7]{};
+
+    bindUnsigned(parameters[0], account);
+    bindUnsigned(parameters[1], transaction);
+    parameters[1].is_null = &transactionIsNull;
+    bindString(parameters[2], entryType, typeLength);
+    bindString(parameters[3], direction, directionLength);
+    bindSigned(parameters[4], amountValue);
+    bindSigned(parameters[5], balanceValue);
+    parameters[6].buffer_type = MYSQL_TYPE_DATETIME;
+    parameters[6].buffer = &createdAt;
+    parameters[6].buffer_length = sizeof(MYSQL_TIME);
+
+    if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+        checkStatement(statement.get(), "Binding ledger entry failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Saving ledger entry failed");
+    }
+}
+
+// Add delta (may be negative) to an account balance.
+void adjustBalance(MYSQL* connection, AccountId accountId, Paise delta) {
+    StatementGuard statement(connection);
+
+    prepareStatement(
+        statement.get(),
+        "UPDATE accounts SET balance_paise = balance_paise + ? "
+        "WHERE account_id = ?",
+        "balance update"
+    );
+
+    long long deltaValue = delta;
+    unsigned long long account = accountId;
+
+    MYSQL_BIND parameters[2]{};
+    bindSigned(parameters[0], deltaValue);
+    bindUnsigned(parameters[1], account);
+
+    if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+        checkStatement(statement.get(), "Binding balance update failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Updating balance failed");
+    }
+
+    if (mysql_stmt_affected_rows(statement.get()) != 1) {
+        throw std::runtime_error("Balance update did not change exactly one account.");
+    }
+}
+
+bool upiIdExists(MYSQL* connection, const std::string& upiId) {
+    StatementGuard statement(connection);
+
+    prepareStatement(
+        statement.get(),
+        "SELECT account_id, upi_id, full_name, balance_paise "
+        "FROM accounts WHERE upi_id = ? LIMIT 1",
+        "UPI ID check"
+    );
+
+    unsigned long length = 0;
+    MYSQL_BIND parameter{};
+    bindString(parameter, upiId, length);
+
+    if (mysql_stmt_bind_param(statement.get(), &parameter) != 0) {
+        checkStatement(statement.get(), "Binding UPI ID check failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Checking UPI ID failed");
+    }
+
+    return fetchOneAccount(statement.get()).has_value();
+}
+
+
+// What an account sent in the 24 hours before `now`, and whether the
+// account itself is under 24 hours old.
+PaymentUsage queryPaymentUsage(
+    MYSQL* connection,
+    AccountId accountId,
+    Timestamp now
+) {
+    PaymentUsage usage;
+
+    {
+        StatementGuard statement(connection);
+
+        prepareStatement(
+            statement.get(),
+            "SELECT CAST(COALESCE(SUM(amount_paise), 0) AS SIGNED), COUNT(*) "
+            "FROM transactions "
+            "WHERE sender_id = ? "
+            "AND status IN ('success', 'pending') "
+            "AND occurred_at >= ?",
+            "payment usage"
+        );
+
+        unsigned long long account = accountId;
+        MYSQL_TIME since = toMysqlDateTime(now - std::chrono::hours(24));
+
+        MYSQL_BIND parameters[2]{};
+        bindUnsigned(parameters[0], account);
+        parameters[1].buffer_type = MYSQL_TYPE_DATETIME;
+        parameters[1].buffer = &since;
+        parameters[1].buffer_length = sizeof(MYSQL_TIME);
+
+        if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+            checkStatement(statement.get(), "Binding payment usage failed");
+        }
+
+        if (mysql_stmt_execute(statement.get()) != 0) {
+            checkStatement(statement.get(), "Loading payment usage failed");
+        }
+
+        long long amount = 0;
+        long long count = 0;
+        MYSQL_BIND results[2]{};
+        bindSigned(results[0], amount);
+        bindSigned(results[1], count);
+
+        if (mysql_stmt_bind_result(statement.get(), results) != 0 ||
+            mysql_stmt_store_result(statement.get()) != 0 ||
+            mysql_stmt_fetch(statement.get()) != 0) {
+            checkStatement(statement.get(), "Reading payment usage failed");
+            throw std::runtime_error("Payment usage returned no row.");
+        }
+
+        usage.amountLast24Hours = static_cast<Paise>(amount);
+        usage.countLast24Hours = static_cast<unsigned int>(count);
+    }
+
+    {
+        StatementGuard statement(connection);
+
+        // created_at and NOW() are both in the session time zone.
+        prepareStatement(
+            statement.get(),
+            "SELECT IF(created_at > NOW(3) - INTERVAL 24 HOUR, 1, 0) "
+            "FROM accounts WHERE account_id = ?",
+            "account age"
+        );
+
+        unsigned long long account = accountId;
+        MYSQL_BIND parameter{};
+        bindUnsigned(parameter, account);
+
+        if (mysql_stmt_bind_param(statement.get(), &parameter) != 0) {
+            checkStatement(statement.get(), "Binding account age failed");
+        }
+
+        if (mysql_stmt_execute(statement.get()) != 0) {
+            checkStatement(statement.get(), "Loading account age failed");
+        }
+
+        long long isNew = 0;
+        MYSQL_BIND result{};
+        bindSigned(result, isNew);
+
+        if (mysql_stmt_bind_result(statement.get(), &result) != 0 ||
+            mysql_stmt_store_result(statement.get()) != 0) {
+            checkStatement(statement.get(), "Reading account age failed");
+        }
+
+        const int fetchResult = mysql_stmt_fetch(statement.get());
+        if (fetchResult == MYSQL_NO_DATA) {
+            throw std::invalid_argument("Payment account was not found.");
+        }
+        if (fetchResult != 0) {
+            throw std::runtime_error("Unexpected account age result.");
+        }
+
+        usage.isNewAccount = isNew != 0;
+    }
+
+    return usage;
+}
+
+} // namespace
+
+CreateAccountResult Database::createPaymentAccount(
+    const std::string& upiId,
+    const std::string& fullName,
+    Paise openingBalance,
+    std::optional<std::uint64_t> linkUserId,
+    PaymentAccount& created
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (upiId.empty() || upiId.size() > 100 ||
+        fullName.empty() || fullName.size() > 120) {
+        throw std::invalid_argument("Invalid UPI ID or account holder name.");
+    }
+
+    if (openingBalance < 0) {
+        throw std::invalid_argument("Opening balance cannot be negative.");
+    }
+
+    if (linkUserId.has_value() && *linkUserId == 0) {
+        throw std::invalid_argument("User ID must be positive.");
+    }
+
+    runSimpleQuery(connection_, "START TRANSACTION");
+
+    try {
+        // Lock the user row so two requests cannot both link an account.
+        if (linkUserId.has_value()) {
+            StatementGuard statement(connection_);
+
+            prepareStatement(
+                statement.get(),
+                "SELECT account_id FROM users WHERE user_id = ? FOR UPDATE",
+                "user lock"
+            );
+
+            unsigned long long userId = *linkUserId;
+            MYSQL_BIND parameter{};
+            bindUnsigned(parameter, userId);
+
+            if (mysql_stmt_bind_param(statement.get(), &parameter) != 0) {
+                checkStatement(statement.get(), "Binding user lock failed");
+            }
+
+            if (mysql_stmt_execute(statement.get()) != 0) {
+                checkStatement(statement.get(), "Locking user failed");
+            }
+
+            unsigned long long linkedAccount = 0;
+            my_bool linkedIsNull = 0;
+            MYSQL_BIND result{};
+            bindUnsigned(result, linkedAccount);
+            result.is_null = &linkedIsNull;
+
+            if (mysql_stmt_bind_result(statement.get(), &result) != 0 ||
+                mysql_stmt_store_result(statement.get()) != 0) {
+                checkStatement(statement.get(), "Reading user lock failed");
+            }
+
+            const int fetchResult = mysql_stmt_fetch(statement.get());
+
+            if (fetchResult == MYSQL_NO_DATA) {
+                throw std::invalid_argument("User was not found.");
+            }
+
+            if (fetchResult != 0) {
+                throw std::runtime_error("Unexpected user lock result.");
+            }
+
+            if (!linkedIsNull) {
+                mysql_rollback(connection_);
+                return CreateAccountResult::UserAlreadyLinked;
+            }
+        }
+
+        if (upiIdExists(connection_, upiId)) {
+            mysql_rollback(connection_);
+            return CreateAccountResult::UpiIdTaken;
+        }
+
+        // Insert with a random account number; retry on the rare collision.
+        unsigned long long accountId = 0;
+        bool inserted = false;
+
+        for (int attempt = 0; attempt < 5 && !inserted; ++attempt) {
+            accountId = randomAccountNumber();
+
+            StatementGuard statement(connection_);
+
+            prepareStatement(
+                statement.get(),
+                "INSERT INTO accounts "
+                "(account_id, upi_id, full_name, balance_paise) "
+                "VALUES (?, ?, ?, ?)",
+                "account insert"
+            );
+
+            unsigned long upiLength = 0;
+            unsigned long nameLength = 0;
+            long long balance = openingBalance;
+
+            MYSQL_BIND parameters[4]{};
+            bindUnsigned(parameters[0], accountId);
+            bindString(parameters[1], upiId, upiLength);
+            bindString(parameters[2], fullName, nameLength);
+            bindSigned(parameters[3], balance);
+
+            if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+                checkStatement(statement.get(), "Binding account insert failed");
+            }
+
+            if (mysql_stmt_execute(statement.get()) == 0) {
+                inserted = true;
+            }
+            else if (mysql_stmt_errno(statement.get()) == 1062) {
+                // A concurrent request took this UPI ID.
+                if (upiIdExists(connection_, upiId)) {
+                    mysql_rollback(connection_);
+                    return CreateAccountResult::UpiIdTaken;
+                }
+                // Otherwise the account number collided: try another.
+            }
+            else {
+                checkStatement(statement.get(), "Creating account failed");
+            }
+        }
+
+        if (!inserted) {
+            throw std::runtime_error("Could not allocate an account number.");
+        }
+
+        const Timestamp now =
+            std::chrono::time_point_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now()
+            );
+
+        if (openingBalance > 0) {
+            insertLedgerEntry(
+                connection_,
+                static_cast<AccountId>(accountId),
+                0,
+                "opening_balance",
+                "credit",
+                openingBalance,
+                openingBalance,
+                now
+            );
+        }
+
+        if (linkUserId.has_value()) {
+            StatementGuard statement(connection_);
+
+            prepareStatement(
+                statement.get(),
+                "UPDATE users SET account_id = ? WHERE user_id = ?",
+                "account link"
+            );
+
+            unsigned long long userId = *linkUserId;
+            MYSQL_BIND parameters[2]{};
+            bindUnsigned(parameters[0], accountId);
+            bindUnsigned(parameters[1], userId);
+
+            if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+                checkStatement(statement.get(), "Binding account link failed");
+            }
+
+            if (mysql_stmt_execute(statement.get()) != 0) {
+                checkStatement(statement.get(), "Linking account failed");
+            }
+        }
+
+        commitOrThrow(connection_);
+
+        created.accountId = static_cast<AccountId>(accountId);
+        created.upiId = upiId;
+        created.fullName = fullName;
+        created.balance = openingBalance;
+
+        return CreateAccountResult::Created;
+    }
+    catch (...) {
+        mysql_rollback(connection_);
+        throw;
+    }
+}
+
+std::optional<PaymentAccount> Database::findAccountById(
+    AccountId accountId
+) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    StatementGuard statement(connection_);
+
+    prepareStatement(
+        statement.get(),
+        "SELECT account_id, upi_id, full_name, balance_paise "
+        "FROM accounts WHERE account_id = ?",
+        "account lookup"
+    );
+
+    unsigned long long id = accountId;
+    MYSQL_BIND parameter{};
+    bindUnsigned(parameter, id);
+
+    if (mysql_stmt_bind_param(statement.get(), &parameter) != 0) {
+        checkStatement(statement.get(), "Binding account lookup failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Looking up account failed");
+    }
+
+    return fetchOneAccount(statement.get());
+}
+
+std::optional<PaymentAccount> Database::findAccountByUpiId(
+    const std::string& upiId
+) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    StatementGuard statement(connection_);
+
+    prepareStatement(
+        statement.get(),
+        "SELECT account_id, upi_id, full_name, balance_paise "
+        "FROM accounts WHERE upi_id = ? LIMIT 1",
+        "UPI lookup"
+    );
+
+    unsigned long length = 0;
+    MYSQL_BIND parameter{};
+    bindString(parameter, upiId, length);
+
+    if (mysql_stmt_bind_param(statement.get(), &parameter) != 0) {
+        checkStatement(statement.get(), "Binding UPI lookup failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Looking up UPI ID failed");
+    }
+
+    return fetchOneAccount(statement.get());
+}
+
+std::optional<Transaction> Database::findTransactionByIdempotencyKey(
+    const std::string& idempotencyKey
+) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (idempotencyKey.empty()) {
+        return std::nullopt;
+    }
+
+    StatementGuard statement(connection_);
+
+    prepareStatement(
+        statement.get(),
+        "SELECT transaction_id, sender_id, receiver_id, "
+        "amount_paise, status, occurred_at "
+        "FROM transactions WHERE idempotency_key = ?",
+        "idempotency lookup"
+    );
+
+    unsigned long keyLength = 0;
+    MYSQL_BIND parameter{};
+    bindString(parameter, idempotencyKey, keyLength);
+
+    if (mysql_stmt_bind_param(statement.get(), &parameter) != 0) {
+        checkStatement(statement.get(), "Binding idempotency lookup failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Idempotency lookup failed");
+    }
+
+    unsigned long long transactionId = 0;
+    unsigned long long senderId = 0;
+    unsigned long long receiverId = 0;
+    long long amount = 0;
+    char statusBuffer[16]{};
+    unsigned long statusLength = 0;
+    MYSQL_TIME occurredAt{};
+
+    MYSQL_BIND results[6]{};
+    bindUnsigned(results[0], transactionId);
+    bindUnsigned(results[1], senderId);
+    bindUnsigned(results[2], receiverId);
+    bindSigned(results[3], amount);
+    results[4].buffer_type = MYSQL_TYPE_STRING;
+    results[4].buffer = statusBuffer;
+    results[4].buffer_length = sizeof(statusBuffer);
+    results[4].length = &statusLength;
+    results[5].buffer_type = MYSQL_TYPE_DATETIME;
+    results[5].buffer = &occurredAt;
+    results[5].buffer_length = sizeof(MYSQL_TIME);
+
+    if (mysql_stmt_bind_result(statement.get(), results) != 0 ||
+        mysql_stmt_store_result(statement.get()) != 0) {
+        checkStatement(statement.get(), "Reading idempotency lookup failed");
+    }
+
+    const int fetchResult = mysql_stmt_fetch(statement.get());
+
+    if (fetchResult == MYSQL_NO_DATA) {
+        return std::nullopt;
+    }
+
+    if (fetchResult != 0 || statusLength >= sizeof(statusBuffer)) {
+        throw std::runtime_error("Invalid transaction record.");
+    }
+
+    Transaction transaction;
+    transaction.id = static_cast<TxnId>(transactionId);
+    transaction.idempotencyKey = idempotencyKey;
+    transaction.senderId = static_cast<AccountId>(senderId);
+    transaction.receiverId = static_cast<AccountId>(receiverId);
+    transaction.amount = static_cast<Paise>(amount);
+    transaction.status = statusFromString(std::string(statusBuffer, statusLength));
+    transaction.timestamp = fromMysqlDateTime(occurredAt);
+
+    return transaction;
+}
+
+PaymentStatus Database::executePayment(
+    const Transaction& transaction,
+    const finshield::fraud::FraudAssessment& assessment,
+    const PaymentLimits& limits
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (transaction.id == 0 ||
+        transaction.senderId == 0 ||
+        transaction.receiverId == 0 ||
+        transaction.amount <= 0) {
+        throw std::invalid_argument("Invalid payment.");
+    }
+
+    if (transaction.senderId == transaction.receiverId) {
+        throw std::invalid_argument("Sender and receiver accounts must be different.");
+    }
+
+    if (transaction.status != TxnStatus::Success &&
+        transaction.status != TxnStatus::Pending) {
+        throw std::invalid_argument("A payment must be saved as success or pending.");
+    }
+
+    runSimpleQuery(connection_, "START TRANSACTION");
+
+    try {
+        // Lock both rows in account-number order so two opposite payments
+        // (A->B and B->A) cannot deadlock.
+        Paise senderBalance = 0;
+        Paise receiverBalance = 0;
+        int lockedRows = 0;
+
+        {
+            StatementGuard statement(connection_);
+
+            prepareStatement(
+                statement.get(),
+                "SELECT account_id, upi_id, full_name, balance_paise "
+                "FROM accounts WHERE account_id IN (?, ?) "
+                "ORDER BY account_id FOR UPDATE",
+                "account lock"
+            );
+
+            unsigned long long sender = transaction.senderId;
+            unsigned long long receiver = transaction.receiverId;
+
+            MYSQL_BIND parameters[2]{};
+            bindUnsigned(parameters[0], sender);
+            bindUnsigned(parameters[1], receiver);
+
+            if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+                checkStatement(statement.get(), "Binding account lock failed");
+            }
+
+            if (mysql_stmt_execute(statement.get()) != 0) {
+                checkStatement(statement.get(), "Locking accounts failed");
+            }
+
+            unsigned long long accountId = 0;
+            char upiBuffer[401]{};
+            char nameBuffer[481]{};
+            unsigned long upiLength = 0;
+            unsigned long nameLength = 0;
+            long long balance = 0;
+            my_bool isNull[4]{};
+
+            MYSQL_BIND results[4]{};
+            bindUnsigned(results[0], accountId);
+            results[0].is_null = &isNull[0];
+            results[1].buffer_type = MYSQL_TYPE_STRING;
+            results[1].buffer = upiBuffer;
+            results[1].buffer_length = sizeof(upiBuffer);
+            results[1].length = &upiLength;
+            results[1].is_null = &isNull[1];
+            results[2].buffer_type = MYSQL_TYPE_STRING;
+            results[2].buffer = nameBuffer;
+            results[2].buffer_length = sizeof(nameBuffer);
+            results[2].length = &nameLength;
+            results[2].is_null = &isNull[2];
+            bindSigned(results[3], balance);
+            results[3].is_null = &isNull[3];
+
+            if (mysql_stmt_bind_result(statement.get(), results) != 0 ||
+                mysql_stmt_store_result(statement.get()) != 0) {
+                checkStatement(statement.get(), "Reading locked accounts failed");
+            }
+
+            while (true) {
+                const int fetchResult = mysql_stmt_fetch(statement.get());
+
+                if (fetchResult == MYSQL_NO_DATA) {
+                    break;
+                }
+
+                if (fetchResult != 0) {
+                    throw std::runtime_error("Failed to read a locked account.");
+                }
+
+                if (accountId == transaction.senderId) {
+                    senderBalance = static_cast<Paise>(balance);
+                }
+                else if (accountId == transaction.receiverId) {
+                    receiverBalance = static_cast<Paise>(balance);
+                }
+
+                ++lockedRows;
+            }
+        }
+
+        if (lockedRows != 2) {
+            throw std::invalid_argument("Payment account was not found.");
+        }
+
+        // Funds are checked for every payment, including ones that will be
+        // held: a held payment must still be payable when it is approved.
+        if (senderBalance < transaction.amount) {
+            mysql_rollback(connection_);
+            return PaymentStatus::InsufficientFunds;
+        }
+
+        // Sending limits. The sender row is locked above, so a second
+        // payment from the same account waits here until this one commits.
+        if (limits.dailyAmountLimit > 0 ||
+            limits.dailyCountLimit > 0 ||
+            limits.newAccountDailyLimit > 0) {
+
+            const PaymentUsage usage = queryPaymentUsage(
+                connection_,
+                transaction.senderId,
+                transaction.timestamp
+            );
+
+            if (limits.dailyCountLimit > 0 &&
+                usage.countLast24Hours >= limits.dailyCountLimit) {
+                mysql_rollback(connection_);
+                return PaymentStatus::DailyCountLimitExceeded;
+            }
+
+            if (limits.newAccountDailyLimit > 0 &&
+                usage.isNewAccount &&
+                usage.amountLast24Hours + transaction.amount >
+                    limits.newAccountDailyLimit) {
+                mysql_rollback(connection_);
+                return PaymentStatus::NewAccountLimitExceeded;
+            }
+
+            if (limits.dailyAmountLimit > 0 &&
+                usage.amountLast24Hours + transaction.amount >
+                    limits.dailyAmountLimit) {
+                mysql_rollback(connection_);
+                return PaymentStatus::DailyAmountLimitExceeded;
+            }
+        }
+
+        if (!insertTransactionRecord(connection_, transaction, &assessment)) {
+            mysql_rollback(connection_);
+            return PaymentStatus::Duplicate;
+        }
+
+        if (transaction.status == TxnStatus::Success) {
+
+            if (receiverBalance >
+                std::numeric_limits<Paise>::max() - transaction.amount) {
+                throw std::overflow_error("Receiver balance would overflow.");
+            }
+
+            const Paise senderAfter = senderBalance - transaction.amount;
+            const Paise receiverAfter = receiverBalance + transaction.amount;
+
+            adjustBalance(connection_, transaction.senderId, -transaction.amount);
+            adjustBalance(connection_, transaction.receiverId, transaction.amount);
+
+            // Double entry: every payment writes one debit and one credit
+            // of the same amount, so the ledger always sums to the balances.
+            insertLedgerEntry(
+                connection_, transaction.senderId, transaction.id,
+                "payment", "debit", transaction.amount, senderAfter,
+                transaction.timestamp
+            );
+
+            insertLedgerEntry(
+                connection_, transaction.receiverId, transaction.id,
+                "payment", "credit", transaction.amount, receiverAfter,
+                transaction.timestamp
+            );
+        }
+
+        commitOrThrow(connection_);
+
+        return transaction.status == TxnStatus::Success
+            ? PaymentStatus::Completed
+            : PaymentStatus::HeldForReview;
+    }
+    catch (...) {
+        mysql_rollback(connection_);
+        throw;
+    }
+}
+
+std::vector<AccountTransaction> Database::loadAccountTransactions(
+    AccountId accountId,
+    std::size_t limit
+) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (accountId == 0 || limit == 0) {
+        throw std::invalid_argument("Account ID and limit must be positive.");
+    }
+
+    StatementGuard statement(connection_);
+
+    // UNION ALL lets each half use its own index (sender / receiver).
+    prepareStatement(
+        statement.get(),
+        "SELECT * FROM ("
+        "  SELECT t.transaction_id, 1 AS outgoing, t.receiver_id AS counterparty, "
+        "         t.amount_paise, t.status, t.occurred_at "
+        "  FROM transactions t WHERE t.sender_id = ? "
+        "  UNION ALL "
+        "  SELECT t.transaction_id, 0 AS outgoing, t.sender_id AS counterparty, "
+        "         t.amount_paise, t.status, t.occurred_at "
+        "  FROM transactions t WHERE t.receiver_id = ? "
+        ") history "
+        "ORDER BY occurred_at DESC, transaction_id DESC LIMIT ?",
+        "account history"
+    );
+
+    unsigned long long sender = accountId;
+    unsigned long long receiver = accountId;
+    unsigned long long rowLimit = limit;
+
+    MYSQL_BIND parameters[3]{};
+    bindUnsigned(parameters[0], sender);
+    bindUnsigned(parameters[1], receiver);
+    bindUnsigned(parameters[2], rowLimit);
+
+    if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+        checkStatement(statement.get(), "Binding account history failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Loading account history failed");
+    }
+
+    unsigned long long transactionId = 0;
+    long long outgoing = 0;
+    unsigned long long counterparty = 0;
+    long long amount = 0;
+    char statusBuffer[16]{};
+    unsigned long statusLength = 0;
+    MYSQL_TIME occurredAt{};
+
+    MYSQL_BIND results[6]{};
+    bindUnsigned(results[0], transactionId);
+    bindSigned(results[1], outgoing);
+    bindUnsigned(results[2], counterparty);
+    bindSigned(results[3], amount);
+    results[4].buffer_type = MYSQL_TYPE_STRING;
+    results[4].buffer = statusBuffer;
+    results[4].buffer_length = sizeof(statusBuffer);
+    results[4].length = &statusLength;
+    results[5].buffer_type = MYSQL_TYPE_DATETIME;
+    results[5].buffer = &occurredAt;
+    results[5].buffer_length = sizeof(MYSQL_TIME);
+
+    if (mysql_stmt_bind_result(statement.get(), results) != 0 ||
+        mysql_stmt_store_result(statement.get()) != 0) {
+        checkStatement(statement.get(), "Reading account history failed");
+    }
+
+    std::vector<AccountTransaction> history;
+
+    while (true) {
+        const int fetchResult = mysql_stmt_fetch(statement.get());
+
+        if (fetchResult == MYSQL_NO_DATA) {
+            break;
+        }
+
+        if (fetchResult != 0 || statusLength >= sizeof(statusBuffer)) {
+            throw std::runtime_error("Failed to read a history record.");
+        }
+
+        AccountTransaction item;
+        item.transactionId = static_cast<TxnId>(transactionId);
+        item.outgoing = outgoing != 0;
+        item.counterpartyId = static_cast<AccountId>(counterparty);
+        item.amount = static_cast<Paise>(amount);
+        item.status = statusFromString(std::string(statusBuffer, statusLength));
+        item.occurredAt = fromMysqlDateTime(occurredAt);
+
+        history.push_back(std::move(item));
+    }
+
+    // Fill in counterparty names (at most `limit` small lookups).
+    for (auto& item : history) {
+        const auto counterpartyAccount = findAccountById(item.counterpartyId);
+
+        if (counterpartyAccount.has_value()) {
+            item.counterpartyUpiId = counterpartyAccount->upiId;
+            item.counterpartyName = counterpartyAccount->fullName;
+        }
+    }
+
+    return history;
+}
+
+std::vector<LedgerMismatch> Database::reconcileLedger() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    StatementGuard statement(connection_);
+
+    prepareStatement(
+        statement.get(),
+        "SELECT a.account_id, a.balance_paise, "
+        "CAST(COALESCE(SUM(CASE WHEN l.direction = 'credit' "
+        "THEN l.amount_paise ELSE -l.amount_paise END), 0) AS SIGNED) "
+        "AS ledger_balance "
+        "FROM accounts a "
+        "LEFT JOIN ledger_entries l ON l.account_id = a.account_id "
+        "GROUP BY a.account_id, a.balance_paise "
+        "HAVING a.balance_paise <> ledger_balance "
+        "ORDER BY a.account_id",
+        "ledger reconciliation"
+    );
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Reconciling ledger failed");
+    }
+
+    unsigned long long accountId = 0;
+    long long balance = 0;
+    long long ledgerBalance = 0;
+
+    MYSQL_BIND results[3]{};
+    bindUnsigned(results[0], accountId);
+    bindSigned(results[1], balance);
+    bindSigned(results[2], ledgerBalance);
+
+    if (mysql_stmt_bind_result(statement.get(), results) != 0 ||
+        mysql_stmt_store_result(statement.get()) != 0) {
+        checkStatement(statement.get(), "Reading reconciliation failed");
+    }
+
+    std::vector<LedgerMismatch> mismatches;
+
+    while (true) {
+        const int fetchResult = mysql_stmt_fetch(statement.get());
+
+        if (fetchResult == MYSQL_NO_DATA) {
+            break;
+        }
+
+        if (fetchResult != 0) {
+            throw std::runtime_error("Failed to read a reconciliation row.");
+        }
+
+        mismatches.push_back({
+            static_cast<AccountId>(accountId),
+            static_cast<Paise>(balance),
+            static_cast<Paise>(ledgerBalance)
+        });
+    }
+
+    return mismatches;
+}
+
+
+// =====================================================
+// 17. UPI PIN and Usage (Milestone 31, part 2)
+// =====================================================
+
+PaymentUsage Database::loadPaymentUsage(AccountId accountId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    return queryPaymentUsage(
+        connection_,
+        accountId,
+        std::chrono::time_point_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now()
+        )
+    );
+}
+
+PinState Database::loadPinState(AccountId accountId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    StatementGuard statement(connection_);
+
+    // Only report a lock that is still in force.
+    prepareStatement(
+        statement.get(),
+        "SELECT upi_pin_hash, pin_failed_attempts, "
+        "IF(pin_locked_until > UTC_TIMESTAMP(3), pin_locked_until, NULL) "
+        "FROM accounts WHERE account_id = ?",
+        "PIN state"
+    );
+
+    unsigned long long account = accountId;
+    MYSQL_BIND parameter{};
+    bindUnsigned(parameter, account);
+
+    if (mysql_stmt_bind_param(statement.get(), &parameter) != 0) {
+        checkStatement(statement.get(), "Binding PIN state failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Loading PIN state failed");
+    }
+
+    char hashBuffer[256]{};
+    unsigned long hashLength = 0;
+    long long attempts = 0;
+    MYSQL_TIME lockedUntil{};
+    my_bool isNull[3]{};
+
+    MYSQL_BIND results[3]{};
+    results[0].buffer_type = MYSQL_TYPE_STRING;
+    results[0].buffer = hashBuffer;
+    results[0].buffer_length = sizeof(hashBuffer);
+    results[0].length = &hashLength;
+    results[0].is_null = &isNull[0];
+    bindSigned(results[1], attempts);
+    results[1].is_null = &isNull[1];
+    results[2].buffer_type = MYSQL_TYPE_DATETIME;
+    results[2].buffer = &lockedUntil;
+    results[2].buffer_length = sizeof(MYSQL_TIME);
+    results[2].is_null = &isNull[2];
+
+    if (mysql_stmt_bind_result(statement.get(), results) != 0 ||
+        mysql_stmt_store_result(statement.get()) != 0) {
+        checkStatement(statement.get(), "Reading PIN state failed");
+    }
+
+    const int fetchResult = mysql_stmt_fetch(statement.get());
+
+    if (fetchResult == MYSQL_NO_DATA) {
+        throw std::invalid_argument("Payment account was not found.");
+    }
+
+    if (fetchResult != 0 || hashLength > sizeof(hashBuffer)) {
+        throw std::runtime_error("Invalid PIN state record.");
+    }
+
+    PinState state;
+
+    if (!isNull[0] && hashLength > 0) {
+        state.pinHash = std::string(hashBuffer, hashLength);
+    }
+
+    state.failedAttempts =
+        isNull[1] ? 0U : static_cast<unsigned int>(attempts);
+
+    if (!isNull[2]) {
+        state.lockedUntil = fromMysqlDateTime(lockedUntil);
+    }
+
+    return state;
+}
+
+void Database::setPinHash(AccountId accountId, const std::string& pinHash) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (pinHash.empty() || pinHash.size() > 255) {
+        throw std::invalid_argument("Invalid PIN hash.");
+    }
+
+    StatementGuard statement(connection_);
+
+    prepareStatement(
+        statement.get(),
+        "UPDATE accounts SET upi_pin_hash = ?, pin_failed_attempts = 0, "
+        "pin_locked_until = NULL WHERE account_id = ?",
+        "PIN update"
+    );
+
+    unsigned long hashLength = 0;
+    unsigned long long account = accountId;
+
+    MYSQL_BIND parameters[2]{};
+    bindString(parameters[0], pinHash, hashLength);
+    bindUnsigned(parameters[1], account);
+
+    if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+        checkStatement(statement.get(), "Binding PIN update failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Saving PIN failed");
+    }
+
+    if (mysql_stmt_affected_rows(statement.get()) == 0) {
+        throw std::invalid_argument("Payment account was not found.");
+    }
+}
+
+PinState Database::recordPinFailure(
+    AccountId accountId,
+    unsigned int maxAttempts,
+    unsigned int lockHours
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (maxAttempts == 0 || lockHours == 0) {
+        throw std::invalid_argument("PIN lock settings must be positive.");
+    }
+
+    StatementGuard statement(connection_);
+
+    // pin_locked_until is assigned first, while pin_failed_attempts still
+    // holds its old value, so this reads the same on MySQL and MariaDB.
+    prepareStatement(
+        statement.get(),
+        "UPDATE accounts SET "
+        "pin_locked_until = IF(pin_failed_attempts + 1 >= ?, "
+        "  UTC_TIMESTAMP(3) + INTERVAL ? HOUR, pin_locked_until), "
+        "pin_failed_attempts = IF(pin_failed_attempts + 1 >= ?, 0, "
+        "  pin_failed_attempts + 1) "
+        "WHERE account_id = ?",
+        "PIN failure"
+    );
+
+    unsigned long long attemptsLimit = maxAttempts;
+    unsigned long long hours = lockHours;
+    unsigned long long attemptsLimitAgain = maxAttempts;
+    unsigned long long account = accountId;
+
+    MYSQL_BIND parameters[4]{};
+    bindUnsigned(parameters[0], attemptsLimit);
+    bindUnsigned(parameters[1], hours);
+    bindUnsigned(parameters[2], attemptsLimitAgain);
+    bindUnsigned(parameters[3], account);
+
+    if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+        checkStatement(statement.get(), "Binding PIN failure failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Recording PIN failure failed");
+    }
+
+    return loadPinState(accountId);
+}
+
+void Database::clearPinFailures(AccountId accountId) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    StatementGuard statement(connection_);
+
+    prepareStatement(
+        statement.get(),
+        "UPDATE accounts SET pin_failed_attempts = 0 "
+        "WHERE account_id = ? AND pin_failed_attempts <> 0",
+        "PIN reset"
+    );
+
+    unsigned long long account = accountId;
+    MYSQL_BIND parameter{};
+    bindUnsigned(parameter, account);
+
+    if (mysql_stmt_bind_param(statement.get(), &parameter) != 0) {
+        checkStatement(statement.get(), "Binding PIN reset failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Clearing PIN failures failed");
+    }
+}
 
 } // END finshield::database

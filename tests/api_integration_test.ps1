@@ -31,6 +31,17 @@ Add-Type -AssemblyName System.Net.Http
 $client = [System.Net.Http.HttpClient]::new()
 $client.Timeout = [TimeSpan]::FromSeconds(10)
 
+# Windows PowerShell 5.1 runs on .NET Framework, whose HTTP client sends
+# "Expect: 100-continue" on POSTs and keeps connections open in a way that
+# can pair a request with the wrong response. Send every request on its own
+# connection without that header, as PowerShell 7 effectively does.
+[System.Net.ServicePointManager]::Expect100Continue = $false
+$client.DefaultRequestHeaders.ExpectContinue = $false
+$client.DefaultRequestHeaders.ConnectionClose = $true
+
+# The last response body, shown when an assertion fails.
+$script:lastResponseText = ""
+
 function Invoke-ApiRequest {
     param(
         [Parameter(Mandatory = $true)]
@@ -77,6 +88,7 @@ function Invoke-ApiRequest {
         try {
             $statusCode = [int]$response.StatusCode
             $content = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            $script:lastResponseText = "$Method $Path -> HTTP $statusCode $content"
             $data = $null
 
             if (-not [string]::IsNullOrWhiteSpace($content)) {
@@ -101,7 +113,7 @@ function Assert-Equal {
     param($Actual, $Expected, [string]$Description)
 
     if ($Actual -ne $Expected) {
-        throw "$Description - Expected '$Expected', got '$Actual'."
+        throw "$Description - Expected '$Expected', got '$Actual'. Last response: $script:lastResponseText"
     }
 
     Write-Host "[PASS] $Description"
@@ -111,7 +123,7 @@ function Assert-True {
     param([bool]$Condition, [string]$Description)
 
     if (-not $Condition) {
-        throw "Failed: $Description"
+        throw "Failed: $Description. Last response: $script:lastResponseText"
     }
 
     Write-Host "[PASS] $Description"
@@ -569,6 +581,322 @@ try {
     $blacklistRules = @($result.Data.triggeredRules | Where-Object { $_.rule -eq "Blacklisted Account" })
     Assert-Equal $blacklistRules.Count 1 "Blacklisted Account rule returned"
 
+
+    # ------------------------------------------------------------
+    # Milestone 31: UPI payment processing
+    # ------------------------------------------------------------
+    function New-TestCustomer {
+        param([string]$Tag)
+        $email = "pay-$Tag.$customerTag@example.com"
+        $password = "FinShield-Payment-Test#2026"
+        $reg = Invoke-ApiRequest POST "/api/auth/register" @{
+            username = "pay_${Tag}_$customerTag"
+            email    = $email
+            password = $password
+        }
+        Assert-Equal $reg.StatusCode 201 "Payment test user '$Tag' registered"
+        $script:authToken = $null
+        $login = Invoke-ApiRequest POST "/api/auth/login" @{
+            email    = $email
+            password = $password
+        }
+        Assert-Equal $login.StatusCode 200 "Payment test user '$Tag' login"
+        return [string]$login.Data.sessionToken
+    }
+
+    $payerToken = New-TestCustomer "payer"
+    $payeeToken = New-TestCustomer "payee"
+    $payerUpi = "payer$customerTag@finbank"
+    $payeeUpi = "payee$customerTag@finbank"
+
+    $script:authToken = $null
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "100"
+        idempotencyKey = "unauth-$runId"
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 401 "Unauthenticated payment rejected"
+
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest GET "/api/accounts/me"
+    Assert-Equal $result.StatusCode 404 "No account before creation"
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "100"
+        idempotencyKey = "noaccount-$runId"
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 403 "Payment without an account rejected"
+
+    $result = Invoke-ApiRequest POST "/api/accounts" @{
+        upiId    = $payerUpi.ToUpper()
+        fullName = "Payer Test"
+    }
+    Assert-Equal $result.StatusCode 201 "Payer creates payment account"
+    Assert-Equal $result.Data.account.upiId $payerUpi "UPI ID stored in lower case"
+    Assert-Equal $result.Data.account.balancePaise "1000000" "Opening balance is Rs 10,000"
+
+    $result = Invoke-ApiRequest POST "/api/accounts" @{
+        upiId    = "second$customerTag@finbank"
+        fullName = "Payer Test"
+    }
+    Assert-Equal $result.StatusCode 409 "Second account for the same user rejected"
+
+    $script:authToken = $payeeToken
+    $result = Invoke-ApiRequest POST "/api/accounts" @{
+        upiId    = $payerUpi
+        fullName = "Payee Test"
+    }
+    Assert-Equal $result.StatusCode 409 "Duplicate UPI ID rejected"
+
+    $result = Invoke-ApiRequest POST "/api/accounts" @{
+        upiId    = "bad id"
+        fullName = "Payee Test"
+    }
+    Assert-Equal $result.StatusCode 422 "Invalid UPI ID rejected"
+
+    $result = Invoke-ApiRequest POST "/api/accounts" @{
+        upiId    = $payeeUpi
+        fullName = "Payee Test"
+    }
+    Assert-Equal $result.StatusCode 201 "Payee creates payment account"
+
+    # UPI PIN: required for every payment, 4 or 6 digits, not trivial.
+    $payerPin = "482916"
+    $script:authToken = $payerToken
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "100"
+        idempotencyKey = "pay-$runId-nopin"
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 403 "Payment before setting a PIN rejected"
+    Assert-Equal $result.Data.code "PIN_NOT_SET" "PIN_NOT_SET code returned"
+
+    $result = Invoke-ApiRequest POST "/api/accounts/me/pin" @{ newPin = "123456" }
+    Assert-Equal $result.Data.code "PIN_WEAK" "Sequential PIN rejected"
+
+    $result = Invoke-ApiRequest POST "/api/accounts/me/pin" @{ newPin = "11111" }
+    Assert-Equal $result.Data.code "PIN_FORMAT" "Five-digit PIN rejected"
+
+    $result = Invoke-ApiRequest POST "/api/accounts/me/pin" @{ newPin = $payerPin }
+    Assert-Equal $result.StatusCode 200 "Payer sets UPI PIN"
+
+    $result = Invoke-ApiRequest POST "/api/accounts/me/pin" @{ newPin = "305172" }
+    Assert-Equal $result.StatusCode 400 "Changing a PIN requires the current PIN"
+
+    $result = Invoke-ApiRequest GET "/api/accounts/me"
+    Assert-True ([bool]$result.Data.pinSet) "Account reports PIN is set"
+    Assert-True ([bool]$result.Data.limits.newAccount) "Account reports new-account limits"
+    Assert-Equal $result.Data.limits.dailyAmountLimitPaise "500000" "New account limit is Rs 5,000"
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "100"
+        idempotencyKey = "pay-$runId-wrongpin"
+        upiPin         = "905172"
+    }
+    Assert-Equal $result.StatusCode 403 "Wrong PIN rejected"
+    Assert-Equal $result.Data.code "PIN_INCORRECT" "PIN_INCORRECT code returned"
+    Assert-Equal $result.Data.attemptsRemaining 2 "Two PIN attempts remain"
+
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest GET "/api/accounts/lookup?upiId=$payeeUpi"
+    Assert-Equal $result.StatusCode 200 "Payee lookup"
+    Assert-Equal $result.Data.fullName "Payee Test" "Lookup shows the registered name"
+
+    $result = Invoke-ApiRequest GET "/api/accounts/lookup?upiId=nobody$customerTag@finbank"
+    Assert-Equal $result.StatusCode 404 "Unknown UPI ID lookup returns 404"
+
+    $paymentKey = "pay-$runId-first"
+    $firstPayment = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "25000"
+        idempotencyKey = $paymentKey
+        upiPin         = $payerPin
+    }
+    Assert-Equal $firstPayment.StatusCode 201 "Payment completed"
+    Assert-Equal $firstPayment.Data.result "completed" "Payment result is completed"
+    Assert-Equal $firstPayment.Data.transactionStatus "success" "Payment status is success"
+    Assert-Equal $firstPayment.Data.balancePaise "975000" "Payer balance after payment"
+    Assert-True (-not [string]::IsNullOrWhiteSpace([string]$firstPayment.Data.transactionId)) "Server generated a transaction ID"
+    # A completed payment is a successful transaction for analytics too.
+    $expectedTotal = [string]([long]$expectedTotal + 1)
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "25000"
+        idempotencyKey = $paymentKey
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 200 "Retried payment returns 200"
+    Assert-Equal $result.Data.result "duplicate" "Retried payment is not charged again"
+    Assert-Equal $result.Data.transactionId $firstPayment.Data.transactionId "Retry returns the original transaction ID"
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "5000000"
+        idempotencyKey = "pay-$runId-toomuch"
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 422 "Insufficient balance rejected"
+    Assert-Equal $result.Data.code "INSUFFICIENT_FUNDS" "INSUFFICIENT_FUNDS code returned"
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "10000001"
+        idempotencyKey = "pay-$runId-limit"
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 422 "UPI per-transaction limit enforced"
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payerUpi
+        amountPaise    = "100"
+        idempotencyKey = "pay-$runId-self"
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 422 "Payment to own UPI ID rejected"
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        transactionId  = "12345"
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "100"
+        idempotencyKey = "pay-$runId-clientid"
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 400 "Client-chosen transaction ID rejected"
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = "nobody$customerTag@finbank"
+        amountPaise    = "100"
+        idempotencyKey = "pay-$runId-unknown"
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 404 "Payment to unknown UPI ID rejected"
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "100"
+        idempotencyKey = "short"
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 422 "Short idempotency key rejected"
+
+    $script:authToken = $payeeToken
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payerUpi
+        amountPaise    = "100"
+        idempotencyKey = $paymentKey
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 409 "Another account cannot reuse an idempotency key"
+
+    $result = Invoke-ApiRequest GET "/api/accounts/me"
+    Assert-Equal $result.Data.account.balancePaise "1025000" "Payee balance after payment"
+
+    $result = Invoke-ApiRequest GET "/api/accounts/me/transactions?limit=5"
+    Assert-Equal $result.StatusCode 200 "Payee transaction history"
+    $received = @($result.Data.transactions | Where-Object { $_.transactionId -eq $firstPayment.Data.transactionId })
+    Assert-Equal $received.Count 1 "Payment appears in payee history"
+    Assert-Equal $received[0].direction "received" "History shows the payment as received"
+    Assert-Equal $received[0].counterpartyUpiId $payerUpi "History shows the payer's UPI ID"
+
+    # A payment to a blacklisted account is held and moves no money.
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest POST "/api/admin/accounts" @{
+        upiId    = "mule$customerTag@finbank"
+        fullName = "Mule Account"
+    }
+    Assert-Equal $result.StatusCode 403 "Customer cannot create accounts for others"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/accounts" @{
+        upiId    = "mule$customerTag@finbank"
+        fullName = "Mule Account"
+    }
+    Assert-Equal $result.StatusCode 201 "Administrator creates a payment account"
+    $muleAccount = [string]$result.Data.account.accountId
+
+    $result = Invoke-ApiRequest POST "/api/admin/blacklist" @{
+        accountId = $muleAccount
+        reason    = "Payment test mule"
+    }
+    Assert-Equal $result.StatusCode 201 "Mule account blacklisted"
+
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = "mule$customerTag@finbank"
+        amountPaise    = "10000"
+        idempotencyKey = "pay-$runId-mule"
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 202 "Payment to blacklisted account held"
+    Assert-Equal $result.Data.transactionStatus "pending" "Held payment is pending"
+    Assert-Equal $result.Data.balancePaise "975000" "Held payment moves no money"
+
+    # A new account may send only Rs 5,000 in its first 24 hours
+    # (Rs 250 sent + Rs 100 held so far).
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "480000"
+        idempotencyKey = "pay-$runId-newlimit"
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.StatusCode 422 "New-account limit enforced"
+    Assert-Equal $result.Data.code "NEW_ACCOUNT_LIMIT" "NEW_ACCOUNT_LIMIT code returned"
+
+    $result = Invoke-ApiRequest GET "/api/accounts/me"
+    Assert-Equal $result.Data.limits.usedLast24HoursPaise "35000" "Usage counts completed and held payments"
+    Assert-Equal $result.Data.limits.countLast24Hours 2 "Usage counts two payments"
+
+    # Three wrong PINs lock the PIN for 24 hours (tested on the payee).
+    $script:authToken = $payeeToken
+    $result = Invoke-ApiRequest POST "/api/accounts/me/pin" @{ newPin = "740219" }
+    Assert-Equal $result.StatusCode 200 "Payee sets UPI PIN"
+
+    foreach ($attempt in 1..2) {
+        $result = Invoke-ApiRequest POST "/api/payments" @{
+            receiverUpiId  = $payerUpi
+            amountPaise    = "100"
+            idempotencyKey = "lock-$runId-$attempt"
+            upiPin         = "111222"
+        }
+        Assert-Equal $result.StatusCode 403 "Wrong PIN attempt $attempt"
+    }
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payerUpi
+        amountPaise    = "100"
+        idempotencyKey = "lock-$runId-3"
+        upiPin         = "111222"
+    }
+    Assert-Equal $result.StatusCode 423 "Third wrong PIN locks the PIN"
+    Assert-Equal $result.Data.code "PIN_LOCKED" "PIN_LOCKED code returned"
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payerUpi
+        amountPaise    = "100"
+        idempotencyKey = "lock-$runId-4"
+        upiPin         = "740219"
+    }
+    Assert-Equal $result.StatusCode 423 "Correct PIN refused while locked"
+
+    $result = Invoke-ApiRequest GET "/api/accounts/me"
+    Assert-True ([bool]$result.Data.pinLocked) "Account reports the PIN lock"
+
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest GET "/api/admin/ledger/reconcile"
+    Assert-Equal $result.StatusCode 403 "Customer cannot run ledger reconciliation"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest GET "/api/admin/ledger/reconcile"
+    Assert-Equal $result.StatusCode 200 "Administrator runs ledger reconciliation"
+    Assert-True ([bool]$result.Data.balanced) "Ledger balances match account balances"
+
     $result = Invoke-ApiRequest GET "/api/analytics/summary"
     Assert-Equal $result.Data.totalSuccessfulTransactions $expectedTotal `
         "Invalid and client-controlled status requests did not change successful transaction count"
@@ -629,6 +957,24 @@ try {
     }
     $result = Invoke-ApiRequest POST "/api/analytics/transactions" $afterRestartBlacklisted
     Assert-Equal $result.StatusCode 202 "Blacklist survives API restart"
+
+
+    # Payments survive a restart: balances, ledger and idempotency keys.
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest GET "/api/accounts/me"
+    Assert-Equal $result.Data.account.balancePaise "975000" "Payer balance survives API restart"
+
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $payeeUpi
+        amountPaise    = "25000"
+        idempotencyKey = $paymentKey
+        upiPin         = $payerPin
+    }
+    Assert-Equal $result.Data.result "duplicate" "Idempotency key still recognised after restart"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest GET "/api/admin/ledger/reconcile"
+    Assert-True ([bool]$result.Data.balanced) "Ledger still balanced after restart"
 
     $adminMe = Invoke-ApiRequest GET "/api/auth/me"
     Assert-Equal $adminMe.StatusCode 200 "Admin session survives API restart"

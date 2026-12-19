@@ -1,6 +1,8 @@
 #include "finshield/analytics/transaction_analytics.hpp"
 #include "finshield/auth/auth_service.hpp"
+#include "finshield/auth/password_hasher.hpp"
 #include "finshield/database/database.hpp"
+#include "finshield/dsa/lru_cache.hpp"
 #include "finshield/fraud/fraud_detection.hpp"
 #include "crow/middlewares/cors.h"
 
@@ -24,6 +26,7 @@
 #include <system_error>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -357,6 +360,224 @@ crow::json::wvalue identityJson(
     return user;
 }
 
+// =====================================================
+// Payments (Milestone 31) helpers
+// =====================================================
+
+// Simulated opening balance for a customer's self-created account: ₹10,000.
+constexpr Paise customerOpeningBalance = 1'000'000;
+
+// NPCI's standard per-transaction UPI limit: ₹1,00,000.
+constexpr Paise upiPerTransactionLimit = 10'000'000;
+
+// Rolling 24-hour sending limits, as UPI apps apply them:
+// ₹1,00,000 and 20 payments. A new account may send only ₹5,000 in its
+// first 24 hours (a common bank rule that slows down mule accounts).
+constexpr Paise dailyAmountLimit = 10'000'000;
+constexpr unsigned int dailyCountLimit = 20;
+constexpr Paise newAccountDailyLimit = 500'000;
+
+// Three wrong UPI PINs lock the PIN for 24 hours.
+constexpr unsigned int pinMaxAttempts = 3;
+constexpr unsigned int pinLockHours = 24;
+
+crow::response errorWithCode(
+    int status,
+    const std::string& code,
+    const std::string& message
+) {
+    crow::json::wvalue body;
+    body["error"] = message;
+    body["code"] = code;
+    return crow::response(status, std::move(body));
+}
+
+// A UPI PIN is 4 or 6 digits.
+bool validPinFormat(const std::string& pin) {
+    if (pin.size() != 4 && pin.size() != 6) {
+        return false;
+    }
+    for (unsigned char character : pin) {
+        if (!std::isdigit(character)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Reject PINs that are easy to guess: all one digit (000000) or a
+// straight run up or down (123456, 654321).
+bool weakPin(const std::string& pin) {
+    bool allSame = true;
+    bool ascending = true;
+    bool descending = true;
+
+    for (std::size_t i = 1; i < pin.size(); ++i) {
+        const int previous = pin[i - 1] - '0';
+        const int current = pin[i] - '0';
+
+        allSame = allSame && current == previous;
+        ascending = ascending && current == (previous + 1) % 10;
+        descending = descending && current == (previous + 9) % 10;
+    }
+
+    return allSame || ascending || descending;
+}
+
+// Lower-case a UPI ID so lookups are case-insensitive.
+std::string normalizeUpiId(const std::string& upiId) {
+    std::string result;
+    result.reserve(upiId.size());
+    for (unsigned char character : upiId) {
+        result.push_back(static_cast<char>(std::tolower(character)));
+    }
+    return result;
+}
+
+// handle@bank: handle is 3-50 of a-z 0-9 . _ - starting with a letter or
+// digit; bank is 2-30 letters. Expects a normalized (lower-case) ID.
+bool validUpiId(const std::string& upiId) {
+    const auto at = upiId.find('@');
+    if (at == std::string::npos || upiId.find('@', at + 1) != std::string::npos) {
+        return false;
+    }
+
+    const std::string handle = upiId.substr(0, at);
+    const std::string bank = upiId.substr(at + 1);
+
+    if (handle.size() < 3 || handle.size() > 50 ||
+        bank.size() < 2 || bank.size() > 30) {
+        return false;
+    }
+
+    if (!std::isalnum(static_cast<unsigned char>(handle.front()))) {
+        return false;
+    }
+
+    for (unsigned char character : handle) {
+        if (!std::isalnum(character) &&
+            character != '.' && character != '_' && character != '-') {
+            return false;
+        }
+    }
+
+    for (unsigned char character : bank) {
+        if (!std::isalpha(character)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Account holder name: 2-120 bytes, no control characters.
+bool validFullName(const std::string& name) {
+    if (name.size() < 2 || name.size() > 120) {
+        return false;
+    }
+    for (unsigned char character : name) {
+        if (std::iscntrl(character)) {
+            return false;
+        }
+    }
+    return std::isspace(static_cast<unsigned char>(name.front())) == 0 &&
+           std::isspace(static_cast<unsigned char>(name.back())) == 0;
+}
+
+// Idempotency key: 8-128 of A-Z a-z 0-9 - _ (a UUID fits).
+bool validIdempotencyKey(const std::string& key) {
+    if (key.size() < 8 || key.size() > 128) {
+        return false;
+    }
+    for (unsigned char character : key) {
+        if (!std::isalnum(character) && character != '-' && character != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Server-generated transaction IDs: milliseconds since the epoch shifted
+// left 10 bits, plus a per-millisecond sequence. IDs are unique within
+// the process and sort by creation time, like a "snowflake" ID.
+class TransactionIdGenerator {
+public:
+    TxnId next() {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        std::uint64_t now = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()
+            ).count()
+        );
+
+        if (now <= lastMillisecond_) {
+            now = lastMillisecond_;
+            if (++sequence_ >= 1024) {
+                // Sequence exhausted: borrow the next millisecond.
+                ++now;
+                sequence_ = 0;
+            }
+        }
+        else {
+            sequence_ = 0;
+        }
+
+        lastMillisecond_ = now;
+        return static_cast<TxnId>((now << 10) | sequence_);
+    }
+
+private:
+    std::mutex mutex_;
+    std::uint64_t lastMillisecond_ = 0;
+    std::uint64_t sequence_ = 0;
+};
+
+crow::json::wvalue accountJson(
+    const finshield::database::PaymentAccount& account,
+    bool includeBalance
+) {
+    crow::json::wvalue json;
+    json["accountId"] = std::to_string(account.accountId);
+    json["upiId"] = account.upiId;
+    json["fullName"] = account.fullName;
+    if (includeBalance) {
+        json["balancePaise"] = std::to_string(account.balance);
+    }
+    return json;
+}
+
+// Add risk fields of an assessment to a response.
+void addAssessmentJson(
+    crow::json::wvalue& response,
+    const finshield::fraud::FraudAssessment& assessment
+) {
+    response["riskScore"] = assessment.riskScore;
+    response["riskLevel"] = finshield::fraud::toString(assessment.riskLevel);
+    response["recommendedAction"] =
+        finshield::fraud::toString(assessment.recommendedAction);
+
+    crow::json::wvalue::list triggeredRules;
+    for (const auto& hit : assessment.triggeredRules) {
+        crow::json::wvalue rule;
+        rule["rule"] = finshield::fraud::toString(hit.rule);
+        rule["riskPoints"] = hit.riskPoints;
+        rule["description"] = hit.description;
+        triggeredRules.emplace_back(std::move(rule));
+    }
+    response["triggeredRules"] = std::move(triggeredRules);
+}
+
+const char* statusName(TxnStatus status) {
+    switch (status) {
+        case TxnStatus::Pending: return "pending";
+        case TxnStatus::Success: return "success";
+        case TxnStatus::Failed: return "failed";
+        case TxnStatus::Reversed: return "reversed";
+    }
+    return "unknown";
+}
+
 crow::response rateLimitedResponse() {
     crow::response response = errorResponse(
         429,
@@ -494,6 +715,135 @@ int main() {
 
     AuthAttemptLimiter authAttemptLimiter;
     AuthWorkLimiter authWorkLimiter;
+
+    TransactionIdGenerator transactionIds;
+
+    // Hashes UPI PINs with Argon2id, like passwords. Hashing is bounded by
+    // authWorkLimiter so a burst of PIN checks cannot exhaust memory.
+    finshield::auth::PasswordHasher pinHasher;
+
+    // UPI ID -> account (number and name) cache. Account numbers and names
+    // never change once created, so entries never go stale; balances are
+    // never cached. Only successful lookups are cached.
+    finshield::LRUCache<std::string, finshield::database::PaymentAccount>
+        upiLookupCache(1024);
+    std::mutex upiLookupCacheMutex;
+
+    // Resolve a normalized UPI ID, using the cache first.
+    auto resolveUpiId = [&](const std::string& upiId)
+        -> std::optional<finshield::database::PaymentAccount> {
+        {
+            std::lock_guard<std::mutex> cacheLock(upiLookupCacheMutex);
+            if (auto* cached = upiLookupCache.get(upiId)) {
+                return *cached;
+            }
+        }
+
+        std::optional<finshield::database::PaymentAccount> account;
+        {
+            std::lock_guard<std::mutex> databaseLock(databaseMutex);
+            account = database->findAccountByUpiId(upiId);
+        }
+
+        if (account.has_value()) {
+            account->balance = 0;  // never cache balances
+            std::lock_guard<std::mutex> cacheLock(upiLookupCacheMutex);
+            upiLookupCache.put(upiId, *account);
+        }
+
+        return account;
+    };
+
+    // Authenticate a request; on failure, fill `failure` with the response.
+    auto requireIdentity = [&](const crow::request& request,
+                               crow::response& failure)
+        -> std::optional<finshield::auth::SessionIdentity> {
+        try {
+            auto identity = authenticateRequest(request, *authService);
+            if (!identity.has_value()) {
+                failure = errorResponse(401, "Authentication is required for this endpoint.");
+            }
+            return identity;
+        }
+        catch (const std::exception&) {
+            failure = errorResponse(500, "Session validation could not be completed.");
+            return std::nullopt;
+        }
+    };
+
+    // Locked-PIN response with the time the lock ends.
+    auto pinLockedResponse = [](finshield::Timestamp lockedUntil) {
+        crow::json::wvalue body;
+        body["error"] =
+            "UPI PIN is locked after 3 wrong attempts. Try again after the lock ends.";
+        body["code"] = "PIN_LOCKED";
+        body["lockedUntilEpochMs"] =
+            std::to_string(lockedUntil.time_since_epoch().count());
+        return crow::response(423, std::move(body));
+    };
+
+    // Check a UPI PIN. Returns a response to send on failure, or nothing
+    // when the PIN is correct.
+    auto checkUpiPin = [&](AccountId accountId, const std::string& pin)
+        -> std::optional<crow::response> {
+        finshield::database::PinState state;
+        {
+            std::lock_guard<std::mutex> databaseLock(databaseMutex);
+            state = database->loadPinState(accountId);
+        }
+
+        if (!state.isSet()) {
+            return errorWithCode(403, "PIN_NOT_SET",
+                "Set a UPI PIN for your account before making payments.");
+        }
+
+        if (state.lockedUntil.has_value()) {
+            return pinLockedResponse(*state.lockedUntil);
+        }
+
+        // A malformed PIN is an input error, not a wrong guess.
+        if (!validPinFormat(pin)) {
+            return errorWithCode(422, "PIN_FORMAT", "UPI PIN must be 4 or 6 digits.");
+        }
+
+        bool correct = false;
+        {
+            AuthWorkGuard workGuard(authWorkLimiter);
+            if (!workGuard.acquired()) {
+                return errorResponse(503, "Too many requests are being verified. Please retry.");
+            }
+            correct = pinHasher.verify(pin, *state.pinHash);
+        }
+
+        if (!correct) {
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                state = database->recordPinFailure(accountId, pinMaxAttempts, pinLockHours);
+            }
+
+            if (state.lockedUntil.has_value()) {
+                return pinLockedResponse(*state.lockedUntil);
+            }
+
+            crow::json::wvalue body;
+            const unsigned int remaining =
+                pinMaxAttempts > state.failedAttempts
+                    ? pinMaxAttempts - state.failedAttempts
+                    : 0;
+            body["error"] = "Incorrect UPI PIN. " + std::to_string(remaining) +
+                (remaining == 1 ? " attempt" : " attempts") + " left.";
+            body["code"] = "PIN_INCORRECT";
+            body["attemptsRemaining"] = remaining;
+            return crow::response(403, std::move(body));
+        }
+
+        if (state.failedAttempts > 0) {
+            std::lock_guard<std::mutex> databaseLock(databaseMutex);
+            database->clearPinFailures(accountId);
+        }
+
+        return std::nullopt;
+    };
 
     crow::App<crow::CORSHandler> app;
     auto& cors = app.get_middleware<crow::CORSHandler>();
@@ -893,6 +1243,701 @@ int main() {
     });
 
     // =====================================================
+    // Payments (Milestone 31): My Account
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/accounts/me")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (!identity->accountId.has_value()) {
+            return errorResponse(404, "No payment account is linked to this profile yet.");
+        }
+
+        try {
+            std::optional<finshield::database::PaymentAccount> account;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                account = database->findAccountById(*identity->accountId);
+            }
+
+            if (!account.has_value()) {
+                return errorResponse(404, "Linked payment account was not found.");
+            }
+
+            finshield::database::PinState pin;
+            finshield::database::PaymentUsage usage;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                pin = database->loadPinState(account->accountId);
+                usage = database->loadPaymentUsage(account->accountId);
+            }
+
+            crow::json::wvalue response;
+            response["account"] = accountJson(*account, true);
+            response["pinSet"] = pin.isSet();
+            response["pinLocked"] = pin.lockedUntil.has_value();
+            if (pin.lockedUntil.has_value()) {
+                response["pinLockedUntilEpochMs"] =
+                    std::to_string(pin.lockedUntil->time_since_epoch().count());
+            }
+
+            crow::json::wvalue limits;
+            limits["dailyAmountLimitPaise"] = std::to_string(
+                usage.isNewAccount ? newAccountDailyLimit : dailyAmountLimit
+            );
+            limits["usedLast24HoursPaise"] = std::to_string(usage.amountLast24Hours);
+            limits["dailyCountLimit"] = dailyCountLimit;
+            limits["countLast24Hours"] = usage.countLast24Hours;
+            limits["newAccount"] = usage.isNewAccount;
+            limits["perPaymentLimitPaise"] = std::to_string(upiPerTransactionLimit);
+            response["limits"] = std::move(limits);
+
+            response["moneyUnit"] = "paise";
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Account could not be loaded.");
+        }
+    });
+
+    // =====================================================
+    // Payments: Create My Account (self-service)
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/accounts")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (identity->accountId.has_value()) {
+            return errorResponse(409, "A payment account is already linked to this profile.");
+        }
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        std::string upiId;
+        std::string fullName;
+        if (!readStringField(body, "upiId", upiId, 100) ||
+            !readStringField(body, "fullName", fullName, 120)) {
+            return errorResponse(400, "upiId and fullName are required strings.");
+        }
+
+        upiId = normalizeUpiId(upiId);
+        if (!validUpiId(upiId)) {
+            return errorResponse(422, "UPI ID must look like name@bank (3-50 characters before @, letters after).");
+        }
+
+        if (!validFullName(fullName)) {
+            return errorResponse(422, "Full name must be 2-120 characters.");
+        }
+
+        try {
+            finshield::database::PaymentAccount created;
+            finshield::database::CreateAccountResult result;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                result = database->createPaymentAccount(
+                    upiId, fullName, customerOpeningBalance,
+                    identity->userId, created
+                );
+            }
+
+            if (result == finshield::database::CreateAccountResult::UpiIdTaken) {
+                return errorResponse(409, "That UPI ID is already taken.");
+            }
+            if (result == finshield::database::CreateAccountResult::UserAlreadyLinked) {
+                return errorResponse(409, "A payment account is already linked to this profile.");
+            }
+
+            crow::json::wvalue response;
+            response["message"] =
+                "Payment account created with a simulated opening balance.";
+            response["account"] = accountJson(created, true);
+            return crow::response(201, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Payment account could not be created.");
+        }
+    });
+
+    // =====================================================
+    // Payments: Set or Change My UPI PIN
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/accounts/me/pin")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (!identity->accountId.has_value()) {
+            return errorResponse(403, "Create or link a payment account first.");
+        }
+        const AccountId accountId = *identity->accountId;
+
+        if (request.body.size() > 1024) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        std::string newPin;
+        if (!readStringField(body, "newPin", newPin, 16)) {
+            return errorResponse(400, "newPin is required.");
+        }
+
+        if (!validPinFormat(newPin)) {
+            return errorWithCode(422, "PIN_FORMAT", "UPI PIN must be 4 or 6 digits.");
+        }
+
+        if (weakPin(newPin)) {
+            return errorWithCode(422, "PIN_WEAK",
+                "Choose a PIN that is not one repeated digit or a sequence like 123456.");
+        }
+
+        try {
+            finshield::database::PinState state;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                state = database->loadPinState(accountId);
+            }
+
+            // Changing an existing PIN needs the current one.
+            if (state.isSet()) {
+                std::string currentPin;
+                if (!readStringField(body, "currentPin", currentPin, 16)) {
+                    return errorResponse(400, "currentPin is required to change your UPI PIN.");
+                }
+
+                if (auto pinFailure = checkUpiPin(accountId, currentPin)) {
+                    return std::move(*pinFailure);
+                }
+
+                if (currentPin == newPin) {
+                    return errorWithCode(422, "PIN_UNCHANGED",
+                        "The new PIN must be different from the current one.");
+                }
+            }
+
+            std::string pinHash;
+            {
+                AuthWorkGuard workGuard(authWorkLimiter);
+                if (!workGuard.acquired()) {
+                    return errorResponse(503, "Too many requests are being verified. Please retry.");
+                }
+                pinHash = pinHasher.hash(newPin);
+            }
+
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                database->setPinHash(accountId, pinHash);
+            }
+
+            crow::json::wvalue response;
+            response["message"] = state.isSet()
+                ? "UPI PIN changed."
+                : "UPI PIN set. You can now make payments.";
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "UPI PIN could not be saved.");
+        }
+    });
+
+    // =====================================================
+    // Payments: Look Up a Payee by UPI ID
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/accounts/lookup")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        const char* upiParameter = request.url_params.get("upiId");
+        if (upiParameter == nullptr) {
+            return errorResponse(400, "upiId query parameter is required.");
+        }
+
+        const std::string upiId = normalizeUpiId(upiParameter);
+        if (!validUpiId(upiId)) {
+            return errorResponse(422, "UPI ID must look like name@bank.");
+        }
+
+        try {
+            const auto account = resolveUpiId(upiId);
+            if (!account.has_value()) {
+                return errorResponse(404, "No account has that UPI ID.");
+            }
+
+            // Like a UPI app, show the registered name before paying.
+            crow::json::wvalue response;
+            response["upiId"] = account->upiId;
+            response["fullName"] = account->fullName;
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "UPI ID could not be looked up.");
+        }
+    });
+
+    // =====================================================
+    // Payments: Send Money
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/payments")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        // Every user, admin included, pays only from their own linked account.
+        if (!identity->accountId.has_value()) {
+            return errorResponse(403, "Create or link a payment account before sending money.");
+        }
+        const AccountId senderId = *identity->accountId;
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        // The server chooses the transaction ID, the sender and the status.
+        if (body.has("transactionId") || body.has("senderId") || body.has("status")) {
+            return errorResponse(
+                400,
+                "transactionId, senderId and status are set by the server and must not be supplied."
+            );
+        }
+
+        std::string receiverUpiId;
+        std::string idempotencyKey;
+        std::string upiPin;
+        std::uint64_t amount = 0;
+
+        if (!readStringField(body, "receiverUpiId", receiverUpiId, 100) ||
+            !readUnsignedField(body, "amountPaise", amount) ||
+            !readStringField(body, "idempotencyKey", idempotencyKey, 128) ||
+            !readStringField(body, "upiPin", upiPin, 16)) {
+            return errorResponse(
+                400,
+                "receiverUpiId, amountPaise, idempotencyKey and upiPin are required."
+            );
+        }
+
+        receiverUpiId = normalizeUpiId(receiverUpiId);
+        if (!validUpiId(receiverUpiId)) {
+            return errorResponse(422, "Receiver UPI ID must look like name@bank.");
+        }
+
+        if (!validIdempotencyKey(idempotencyKey)) {
+            return errorResponse(
+                422,
+                "idempotencyKey must be 8-128 letters, digits, hyphens or underscores."
+            );
+        }
+
+        if (amount == 0) {
+            return errorResponse(422, "amountPaise must be positive.");
+        }
+
+        if (amount > static_cast<std::uint64_t>(upiPerTransactionLimit)) {
+            return errorResponse(422, "Amount exceeds the UPI per-transaction limit of Rs 1,00,000.");
+        }
+
+        try {
+            const auto receiver = resolveUpiId(receiverUpiId);
+            if (!receiver.has_value()) {
+                return errorResponse(404, "No account has that UPI ID.");
+            }
+
+            if (receiver->accountId == senderId) {
+                return errorResponse(422, "Sender and receiver accounts must be different.");
+            }
+
+            // Reply to a retried request with the original result.
+            auto replay = [&](const Transaction& original) -> crow::response {
+                if (original.senderId != senderId) {
+                    return errorResponse(409, "That idempotency key was already used by another account.");
+                }
+                crow::json::wvalue response;
+                response["result"] = "duplicate";
+                response["message"] =
+                    "This payment was already processed; the original result is returned.";
+                response["transactionId"] = std::to_string(original.id);
+                response["transactionStatus"] = statusName(original.status);
+                response["amountPaise"] = std::to_string(original.amount);
+                return crow::response(200, std::move(response));
+            };
+
+            // A retry of a payment that already happened gets its original
+            // result without asking for the PIN again.
+            {
+                std::optional<Transaction> existing;
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    existing = database->findTransactionByIdempotencyKey(idempotencyKey);
+                }
+                if (existing.has_value()) {
+                    return replay(*existing);
+                }
+            }
+
+            // Every new payment is authorised with the UPI PIN.
+            if (auto pinFailure = checkUpiPin(senderId, upiPin)) {
+                return std::move(*pinFailure);
+            }
+
+            std::lock_guard<std::mutex> pipelineLock(fraudPipelineMutex);
+
+            {
+                std::optional<Transaction> existing;
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    existing = database->findTransactionByIdempotencyKey(idempotencyKey);
+                }
+                if (existing.has_value()) {
+                    return replay(*existing);
+                }
+            }
+
+            Transaction transaction;
+            transaction.id = transactionIds.next();
+            transaction.idempotencyKey = idempotencyKey;
+            transaction.senderId = senderId;
+            transaction.receiverId = receiver->accountId;
+            transaction.amount = static_cast<Paise>(amount);
+            transaction.status = TxnStatus::Pending;
+            transaction.timestamp =
+                std::chrono::time_point_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now()
+                );
+
+            const auto assessment = fraudEngine.assess(transaction);
+
+            const bool requiresReview =
+                assessment.recommendedAction ==
+                    finshield::fraud::RecommendedAction::ManualReview ||
+                assessment.recommendedAction ==
+                    finshield::fraud::RecommendedAction::HoldForReview;
+
+            transaction.status = requiresReview ? TxnStatus::Pending : TxnStatus::Success;
+
+            finshield::database::PaymentStatus paymentStatus;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                finshield::database::PaymentLimits limits;
+                limits.dailyAmountLimit = dailyAmountLimit;
+                limits.dailyCountLimit = dailyCountLimit;
+                limits.newAccountDailyLimit = newAccountDailyLimit;
+
+                paymentStatus = database->executePayment(transaction, assessment, limits);
+            }
+
+            using finshield::database::PaymentStatus;
+
+            if (paymentStatus == PaymentStatus::InsufficientFunds) {
+                return errorWithCode(422, "INSUFFICIENT_FUNDS",
+                    "Insufficient balance for this payment.");
+            }
+
+            if (paymentStatus == PaymentStatus::DailyAmountLimitExceeded) {
+                return errorWithCode(422, "DAILY_LIMIT",
+                    "This payment would take you over the Rs 1,00,000 limit for the last 24 hours.");
+            }
+
+            if (paymentStatus == PaymentStatus::DailyCountLimitExceeded) {
+                return errorWithCode(422, "DAILY_COUNT_LIMIT",
+                    "You have made 20 payments in the last 24 hours. Please try again later.");
+            }
+
+            if (paymentStatus == PaymentStatus::NewAccountLimitExceeded) {
+                return errorWithCode(422, "NEW_ACCOUNT_LIMIT",
+                    "New accounts can send up to Rs 5,000 in their first 24 hours.");
+            }
+
+            if (paymentStatus == finshield::database::PaymentStatus::Duplicate) {
+                std::optional<Transaction> existing;
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    existing = database->findTransactionByIdempotencyKey(idempotencyKey);
+                }
+                if (existing.has_value()) {
+                    return replay(*existing);
+                }
+                return errorResponse(409, "Payment could not be recorded; please retry.");
+            }
+
+            // Saved: update in-memory fraud history and analytics.
+            if (!fraudEngine.record(transaction)) {
+                throw std::runtime_error("Fraud history rejected a saved payment.");
+            }
+
+            if (transaction.status == TxnStatus::Success) {
+                std::lock_guard<std::mutex> analyticsLock(analyticsMutex);
+                if (analytics.ingest(transaction) != IngestResult::Recorded) {
+                    throw std::runtime_error("Saved payment could not be added to analytics.");
+                }
+            }
+
+            std::optional<finshield::database::PaymentAccount> senderAccount;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                senderAccount = database->findAccountById(senderId);
+            }
+
+            crow::json::wvalue response;
+            response["transactionId"] = std::to_string(transaction.id);
+            response["amountPaise"] = std::to_string(transaction.amount);
+            response["transactionStatus"] = statusName(transaction.status);
+            response["receiver"] = accountJson(*receiver, false);
+            if (senderAccount.has_value()) {
+                response["balancePaise"] = std::to_string(senderAccount->balance);
+            }
+            addAssessmentJson(response, assessment);
+
+            if (requiresReview) {
+                response["result"] = "review";
+                response["message"] =
+                    "Payment held for fraud review. No money has moved yet.";
+                return crow::response(202, std::move(response));
+            }
+
+            response["result"] = "completed";
+            response["message"] =
+                assessment.recommendedAction == finshield::fraud::RecommendedAction::Monitor
+                    ? "Payment completed and flagged for monitoring."
+                    : "Payment completed.";
+            return crow::response(201, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::overflow_error& exception) {
+            return errorResponse(409, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Payment could not be completed.");
+        }
+    });
+
+    // =====================================================
+    // Payments: My Transaction History
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/accounts/me/transactions")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (!identity->accountId.has_value()) {
+            return errorResponse(404, "No payment account is linked to this profile yet.");
+        }
+
+        std::uint64_t limit = 20;
+        if (const char* limitText = request.url_params.get("limit")) {
+            if (!parseUnsignedText(limitText, limit) || limit == 0 || limit > 100) {
+                return errorResponse(400, "limit must be between 1 and 100.");
+            }
+        }
+
+        try {
+            std::vector<finshield::database::AccountTransaction> history;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                history = database->loadAccountTransactions(
+                    *identity->accountId, static_cast<std::size_t>(limit)
+                );
+            }
+
+            crow::json::wvalue::list items;
+            for (const auto& item : history) {
+                crow::json::wvalue json;
+                json["transactionId"] = std::to_string(item.transactionId);
+                json["direction"] = item.outgoing ? "sent" : "received";
+                json["counterpartyUpiId"] = item.counterpartyUpiId;
+                json["counterpartyName"] = item.counterpartyName;
+                json["amountPaise"] = std::to_string(item.amount);
+                json["status"] = statusName(item.status);
+                json["occurredAtEpochMs"] = std::to_string(
+                    item.occurredAt.time_since_epoch().count()
+                );
+                items.emplace_back(std::move(json));
+            }
+
+            crow::json::wvalue response;
+            response["transactions"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Transaction history could not be loaded.");
+        }
+    });
+
+    // =====================================================
+    // Administrative: Create Payment Account
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/accounts")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (identity->role != finshield::auth::UserRole::Admin) {
+            return errorResponse(403, "Administrator privileges are required.");
+        }
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        std::string upiId;
+        std::string fullName;
+        if (!readStringField(body, "upiId", upiId, 100) ||
+            !readStringField(body, "fullName", fullName, 120)) {
+            return errorResponse(400, "upiId and fullName are required strings.");
+        }
+
+        std::uint64_t openingBalance = 0;
+        if (body.has("openingBalancePaise") &&
+            !readUnsignedField(body, "openingBalancePaise", openingBalance)) {
+            return errorResponse(400, "openingBalancePaise must be a non-negative integer.");
+        }
+
+        // Cap simulated money at Rs 10 crore per account.
+        if (openingBalance > 1'000'000'000ULL) {
+            return errorResponse(422, "openingBalancePaise is too large for the simulation.");
+        }
+
+        upiId = normalizeUpiId(upiId);
+        if (!validUpiId(upiId)) {
+            return errorResponse(422, "UPI ID must look like name@bank.");
+        }
+
+        if (!validFullName(fullName)) {
+            return errorResponse(422, "Full name must be 2-120 characters.");
+        }
+
+        try {
+            finshield::database::PaymentAccount created;
+            finshield::database::CreateAccountResult result;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                result = database->createPaymentAccount(
+                    upiId, fullName, static_cast<Paise>(openingBalance),
+                    std::nullopt, created
+                );
+            }
+
+            if (result == finshield::database::CreateAccountResult::UpiIdTaken) {
+                return errorResponse(409, "That UPI ID is already taken.");
+            }
+
+            crow::json::wvalue response;
+            response["message"] = "Payment account created.";
+            response["account"] = accountJson(created, true);
+            return crow::response(201, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Payment account could not be created.");
+        }
+    });
+
+    // =====================================================
+    // Administrative: Ledger Reconciliation
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/ledger/reconcile")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (identity->role != finshield::auth::UserRole::Admin) {
+            return errorResponse(403, "Administrator privileges are required.");
+        }
+
+        try {
+            std::vector<finshield::database::LedgerMismatch> mismatches;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                mismatches = database->reconcileLedger();
+            }
+
+            crow::json::wvalue::list items;
+            for (const auto& mismatch : mismatches) {
+                crow::json::wvalue json;
+                json["accountId"] = std::to_string(mismatch.accountId);
+                json["balancePaise"] = std::to_string(mismatch.balance);
+                json["ledgerBalancePaise"] = std::to_string(mismatch.ledgerBalance);
+                items.emplace_back(std::move(json));
+            }
+
+            crow::json::wvalue response;
+            response["balanced"] = mismatches.empty();
+            response["mismatches"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Ledger could not be reconciled.");
+        }
+    });
+
+    // =====================================================
     // 2. Submit Transaction
     // =====================================================
 
@@ -1284,6 +2329,14 @@ int main() {
         << "GET  /api/auth/me\n"
         << "POST /api/auth/logout\n"
         << "POST /api/admin/users/{id}/link-account (admin)\n"
+        << "GET  /api/accounts/me (authenticated)\n"
+        << "POST /api/accounts (authenticated)\n"
+        << "POST /api/accounts/me/pin (authenticated)\n"
+        << "GET  /api/accounts/lookup?upiId= (authenticated)\n"
+        << "POST /api/payments (authenticated)\n"
+        << "GET  /api/accounts/me/transactions (authenticated)\n"
+        << "POST /api/admin/accounts (admin)\n"
+        << "GET  /api/admin/ledger/reconcile (admin)\n"
         << "GET  /api/admin/blacklist (admin)\n"
         << "POST /api/admin/blacklist (admin)\n"
         << "POST /api/analytics/transactions (authenticated)\n"

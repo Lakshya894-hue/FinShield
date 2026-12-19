@@ -65,9 +65,13 @@ async function apiRequest(path, options = {}) {
     }
 
     if (!response.ok) {
-        throw new Error(
+        const error = new Error(
             data.error || `API request failed: HTTP ${response.status}`
         );
+        // Callers can tell an HTTP error (has a status) from a network failure.
+        error.status = response.status;
+        error.data = data;
+        throw error;
     }
 
     return {
@@ -116,6 +120,7 @@ function setAuthView(view) {
 
 function showAuthScreen(message = "", type = "info") {
     currentUser = null;
+    resetPaymentsUi();
 
     if (dashboardPollingId !== null) {
         clearInterval(dashboardPollingId);
@@ -187,6 +192,7 @@ function showDashboard(user) {
     element("appShell").classList.remove("is-hidden");
 
     refreshDashboard();
+    loadMyAccount();
 
     if (dashboardPollingId === null) {
         dashboardPollingId = setInterval(refreshDashboard, 5000);
@@ -914,6 +920,607 @@ async function lookupRecipient(event) {
 }
 
 // =============================================
+// UPI Payments (Milestone 31)
+// =============================================
+
+const UPI_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{2,49}@[a-z]{2,30}$/;
+const UPI_LIMIT_PAISE = 10000000n; // ₹1,00,000 per payment
+
+let myAccount = null;
+let verifiedPayee = null;
+
+// PIN state and sending limits from GET /api/accounts/me.
+let accountSecurity = null;
+
+// Name and amount from a scanned or pasted upi://pay link.
+let paymentLink = null;
+
+// The idempotency key of a payment that has not had a definite answer yet.
+// Pressing Pay again after a network error reuses it, so the server can
+// recognise the retry and never charge twice.
+let pendingPayment = null;
+
+function setFeedback(id, message = "", type = "") {
+    const feedback = element(id);
+    feedback.textContent = message;
+    feedback.className = message ? `form-feedback ${type}` : "form-feedback";
+}
+
+function normalizeUpiInput(value) {
+    return String(value).trim().toLowerCase();
+}
+
+function newIdempotencyKey() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+        return window.crypto.randomUUID();
+    }
+
+    const bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function resetPaymentsUi() {
+    myAccount = null;
+    verifiedPayee = null;
+    pendingPayment = null;
+    accountSecurity = null;
+    paymentLink = null;
+
+    element("pinForm").reset();
+    element("pinForm").classList.add("is-hidden");
+
+    element("createAccountForm").reset();
+    element("paymentForm").reset();
+    element("payeeName").classList.add("is-hidden");
+    setFeedback("accountFeedback");
+    setFeedback("paymentFeedback");
+    renderAccount();
+    renderPaymentHistory([]);
+}
+
+function renderAccount() {
+    const details = element("accountDetails");
+    const form = element("createAccountForm");
+
+    if (myAccount) {
+        details.classList.remove("is-hidden");
+        form.classList.add("is-hidden");
+
+        setText("accountBalance", formatPaise(myAccount.balancePaise));
+        setText("accountUpiId", myAccount.upiId || "—");
+        setText("accountHolder", myAccount.fullName || "—");
+        setText("accountNumber", myAccount.accountId);
+        renderSecurity();
+        element("receiveLink").textContent = paymentLinkFor(myAccount);
+    }
+    else {
+        details.classList.add("is-hidden");
+        form.classList.remove("is-hidden");
+    }
+
+    element("payButton").disabled =
+        !myAccount || !verifiedPayee || Boolean(accountSecurity && accountSecurity.pinLocked);
+}
+
+function formatTime(epochMs) {
+    return new Date(Number(epochMs)).toLocaleString("en-IN", {
+        dateStyle: "medium",
+        timeStyle: "short"
+    });
+}
+
+// The standard UPI deep link that payment QR codes contain.
+function paymentLinkFor(account) {
+    const params = new URLSearchParams({
+        pa: account.upiId,
+        pn: account.fullName,
+        cu: "INR"
+    });
+    // UPI links conventionally keep the @ readable.
+    return `upi://pay?${params.toString().replace(/%40/g, "@")}`;
+}
+
+function renderSecurity() {
+    const status = element("pinStatus");
+    const toggle = element("pinToggleButton");
+
+    if (!accountSecurity) {
+        status.textContent = "—";
+        return;
+    }
+
+    if (accountSecurity.pinLocked) {
+        status.textContent = `Locked until ${formatTime(accountSecurity.pinLockedUntilEpochMs)}`;
+        status.className = "locked";
+        toggle.classList.add("is-hidden");
+    }
+    else if (accountSecurity.pinSet) {
+        status.textContent = "Set";
+        status.className = "";
+        toggle.textContent = "Change PIN";
+        toggle.classList.remove("is-hidden");
+    }
+    else {
+        status.textContent = "Not set: needed to send money";
+        status.className = "missing";
+        toggle.textContent = "Set PIN";
+        toggle.classList.remove("is-hidden");
+    }
+
+    element("currentPinGroup").classList.toggle("is-hidden", !accountSecurity.pinSet);
+
+    const limits = accountSecurity.limits;
+    if (limits) {
+        const used = BigInt(limits.usedLast24HoursPaise);
+        const cap = BigInt(limits.dailyAmountLimitPaise);
+        const percent = cap > 0n ? Number((used * 100n) / cap) : 0;
+
+        setText(
+            "limitUsage",
+            `${formatPaise(limits.usedLast24HoursPaise)} of ${formatPaise(limits.dailyAmountLimitPaise)}`
+        );
+
+        const bar = element("limitBar");
+        bar.style.width = `${Math.min(percent, 100)}%`;
+        bar.classList.toggle("high", percent >= 80);
+
+        setText(
+            "limitNote",
+            `${limits.countLast24Hours} of ${limits.dailyCountLimit} payments used.` +
+            (limits.newAccount
+                ? " New accounts can send up to ₹5,000 in their first 24 hours."
+                : "")
+        );
+    }
+}
+
+function togglePinForm() {
+    const form = element("pinForm");
+    form.classList.toggle("is-hidden");
+    if (!form.classList.contains("is-hidden")) {
+        element(accountSecurity && accountSecurity.pinSet ? "currentPin" : "newPin").focus();
+    }
+}
+
+async function savePin(event) {
+    event.preventDefault();
+
+    const newPin = element("newPin").value.trim();
+    const confirmPin = element("confirmPin").value.trim();
+    const currentPin = element("currentPin").value.trim();
+
+    if (!/^(\d{4}|\d{6})$/.test(newPin)) {
+        setFeedback("accountFeedback", "UPI PIN must be 4 or 6 digits.", "error");
+        return;
+    }
+
+    if (newPin !== confirmPin) {
+        setFeedback("accountFeedback", "The two PINs do not match.", "error");
+        return;
+    }
+
+    const body = { newPin };
+    if (accountSecurity && accountSecurity.pinSet) {
+        body.currentPin = currentPin;
+    }
+
+    const button = element("savePinButton");
+    button.disabled = true;
+
+    try {
+        const result = await apiRequest("/api/accounts/me/pin", {
+            method: "POST",
+            body: JSON.stringify(body)
+        });
+
+        element("pinForm").reset();
+        element("pinForm").classList.add("is-hidden");
+        setFeedback("accountFeedback", result.data.message, "success");
+        await loadMyAccount();
+    }
+    catch (error) {
+        setFeedback("accountFeedback", error.message, "error");
+        if (error.data && error.data.code === "PIN_LOCKED") {
+            await loadMyAccount();
+        }
+    }
+    finally {
+        button.disabled = false;
+        element("currentPin").value = "";
+    }
+}
+
+async function copyPaymentLink() {
+    const link = element("receiveLink").textContent;
+
+    try {
+        await navigator.clipboard.writeText(link);
+        setFeedback("accountFeedback", "Payment link copied.", "success");
+    }
+    catch {
+        setFeedback("accountFeedback", "Copy failed. Select the link and copy it manually.", "error");
+    }
+}
+
+// Read pa (UPI ID), pn (payee name) and am (amount in rupees) from a
+// upi://pay link. Returns null if the text is not such a link.
+function parseUpiLink(text) {
+    const trimmed = String(text).trim();
+    if (!/^upi:\/\/pay\?/i.test(trimmed)) {
+        return null;
+    }
+
+    const params = new URLSearchParams(trimmed.slice(trimmed.indexOf("?") + 1));
+    const upiId = normalizeUpiInput(params.get("pa") || "");
+
+    if (!upiId) {
+        return null;
+    }
+
+    return {
+        upiId,
+        name: (params.get("pn") || "").trim(),
+        amount: (params.get("am") || "").trim()
+    };
+}
+
+function sameName(first, second) {
+    const clean = value => value.toLowerCase().replace(/\s+/g, " ").trim();
+    return clean(first) === clean(second);
+}
+
+// Keep the older analytics simulator in step with a newly created account.
+function applyLinkedAccount(accountId) {
+    if (!currentUser) {
+        return;
+    }
+
+    currentUser.accountId = String(accountId);
+
+    if (String(currentUser.role).toLowerCase() === "customer") {
+        element("senderId").value = String(accountId);
+        element("lookupRecipientId").value = String(accountId);
+        element("submitTransaction").disabled = false;
+    }
+}
+
+async function loadMyAccount() {
+    try {
+        const result = await apiRequest("/api/accounts/me");
+        myAccount = result.data.account;
+        accountSecurity = {
+            pinSet: Boolean(result.data.pinSet),
+            pinLocked: Boolean(result.data.pinLocked),
+            pinLockedUntilEpochMs: result.data.pinLockedUntilEpochMs,
+            limits: result.data.limits
+        };
+        renderAccount();
+        await loadPaymentHistory();
+    }
+    catch (error) {
+        myAccount = null;
+        accountSecurity = null;
+        renderAccount();
+        renderPaymentHistory([]);
+
+        if (error.status !== 404) {
+            setFeedback("accountFeedback", `Account could not be loaded: ${error.message}`, "error");
+        }
+    }
+}
+
+async function createAccount(event) {
+    event.preventDefault();
+
+    const button = element("createAccountButton");
+    const upiId = normalizeUpiInput(element("newUpiId").value);
+    const fullName = element("newFullName").value.trim();
+
+    if (!UPI_ID_PATTERN.test(upiId)) {
+        setFeedback("accountFeedback", "UPI ID must look like yourname@bank.", "error");
+        return;
+    }
+
+    if (fullName.length < 2) {
+        setFeedback("accountFeedback", "Enter the account holder's full name.", "error");
+        return;
+    }
+
+    button.disabled = true;
+
+    try {
+        const result = await apiRequest("/api/accounts", {
+            method: "POST",
+            body: JSON.stringify({ upiId, fullName })
+        });
+
+        myAccount = result.data.account;
+        applyLinkedAccount(myAccount.accountId);
+        await loadMyAccount();
+        element("pinForm").classList.remove("is-hidden");
+        setFeedback(
+            "accountFeedback",
+            `UPI ID ${myAccount.upiId} is ready with ${formatPaise(myAccount.balancePaise)}. ` +
+            "Set a UPI PIN to start sending money.",
+            "success"
+        );
+    }
+    catch (error) {
+        setFeedback("accountFeedback", error.message, "error");
+    }
+    finally {
+        button.disabled = false;
+    }
+}
+
+// Any change to the payee or amount makes this a new payment.
+function invalidatePayee() {
+    verifiedPayee = null;
+    pendingPayment = null;
+    paymentLink = null;
+    element("payeeName").classList.add("is-hidden");
+    renderAccount();
+}
+
+async function verifyPayee() {
+    const chip = element("payeeName");
+    const button = element("verifyPayeeButton");
+    const input = element("payeeUpiId");
+
+    // A pasted or scanned upi://pay link: use its UPI ID and amount, and
+    // remember the name it claims so it can be checked below.
+    const link = parseUpiLink(input.value);
+    if (link) {
+        paymentLink = link;
+        input.value = link.upiId;
+        if (link.amount && /^\d+(\.\d{1,2})?$/.test(link.amount)) {
+            element("paymentAmount").value = link.amount;
+        }
+    }
+
+    const upiId = normalizeUpiInput(input.value);
+
+    verifiedPayee = null;
+    renderAccount();
+
+    if (!UPI_ID_PATTERN.test(upiId)) {
+        chip.textContent = "Enter a UPI ID like friend@bank.";
+        chip.className = "payee-chip not-found";
+        return;
+    }
+
+    if (myAccount && upiId === myAccount.upiId) {
+        chip.textContent = "That is your own UPI ID.";
+        chip.className = "payee-chip not-found";
+        return;
+    }
+
+    button.disabled = true;
+
+    try {
+        const result = await apiRequest(
+            `/api/accounts/lookup?upiId=${encodeURIComponent(upiId)}`
+        );
+
+        verifiedPayee = result.data;
+
+        // QR-swap check: a fraudster can stick their own QR code over a
+        // shop's. The name in the link is chosen by whoever made the QR; the
+        // registered name comes from FinShield.
+        if (paymentLink && paymentLink.name && paymentLink.upiId === verifiedPayee.upiId &&
+            !sameName(paymentLink.name, verifiedPayee.fullName)) {
+            chip.textContent =
+                `⚠ The link says "${paymentLink.name}", but ${verifiedPayee.upiId} is ` +
+                `registered to "${verifiedPayee.fullName}". This could be a swapped QR code. ` +
+                "Pay only if you trust this person.";
+            chip.className = "payee-chip warn";
+        }
+        else {
+            chip.textContent = `✓ ${verifiedPayee.fullName} (${verifiedPayee.upiId})`;
+            chip.className = "payee-chip";
+        }
+    }
+    catch (error) {
+        chip.textContent = error.status === 404
+            ? "No account has this UPI ID."
+            : error.message;
+        chip.className = "payee-chip not-found";
+    }
+    finally {
+        button.disabled = false;
+        renderAccount();
+    }
+}
+
+async function sendPayment(event) {
+    event.preventDefault();
+
+    if (!myAccount || !verifiedPayee) {
+        setFeedback("paymentFeedback", "Verify the payee before paying.", "error");
+        return;
+    }
+
+    let amountPaise;
+
+    try {
+        amountPaise = parseRupeesToPaise(element("paymentAmount").value);
+    }
+    catch (error) {
+        setFeedback("paymentFeedback", error.message, "error");
+        return;
+    }
+
+    if (BigInt(amountPaise) > UPI_LIMIT_PAISE) {
+        setFeedback("paymentFeedback", "UPI payments are limited to ₹1,00,000 each.", "error");
+        return;
+    }
+
+    const pinInput = element("paymentPin");
+    const upiPin = pinInput.value.trim();
+
+    if (!/^(\d{4}|\d{6})$/.test(upiPin)) {
+        setFeedback("paymentFeedback", "Enter your 4 or 6 digit UPI PIN.", "error");
+        return;
+    }
+
+    // Reuse the key only when retrying exactly the same payment.
+    if (!pendingPayment ||
+        pendingPayment.upiId !== verifiedPayee.upiId ||
+        pendingPayment.amountPaise !== amountPaise) {
+        pendingPayment = {
+            upiId: verifiedPayee.upiId,
+            amountPaise,
+            key: newIdempotencyKey()
+        };
+    }
+
+    const button = element("payButton");
+    button.disabled = true;
+    setFeedback("paymentFeedback", "Processing payment…", "info");
+
+    try {
+        const result = await apiRequest("/api/payments", {
+            method: "POST",
+            body: JSON.stringify({
+                receiverUpiId: pendingPayment.upiId,
+                amountPaise: pendingPayment.amountPaise,
+                idempotencyKey: pendingPayment.key,
+                upiPin
+            })
+        });
+
+        const data = result.data;
+        const amountText = formatPaise(data.amountPaise);
+        pendingPayment = null;
+
+        if (data.balancePaise !== undefined) {
+            myAccount.balancePaise = data.balancePaise;
+        }
+
+        if (data.result === "completed") {
+            setFeedback(
+                "paymentFeedback",
+                `Paid ${amountText} to ${verifiedPayee.fullName}. ` +
+                `Reference ${data.transactionId}.`,
+                "success"
+            );
+            element("paymentAmount").value = "";
+        }
+        else if (data.result === "review") {
+            const rules = (data.triggeredRules || []).map(rule => rule.rule).join(", ");
+            setFeedback(
+                "paymentFeedback",
+                `Payment of ${amountText} is held for fraud review (${data.riskLevel} risk` +
+                `${rules ? `: ${rules}` : ""}). No money has left your account.`,
+                "warning"
+            );
+        }
+        else {
+            setFeedback(
+                "paymentFeedback",
+                `This payment was already processed (reference ${data.transactionId}). ` +
+                "You were not charged again.",
+                "info"
+            );
+        }
+    }
+    catch (error) {
+        if (error.status === undefined) {
+            // No answer from the server: the payment may or may not have gone
+            // through, so keep the same key for a safe retry.
+            setFeedback(
+                "paymentFeedback",
+                "Network problem. Press Pay again: the same payment will not be charged twice.",
+                "error"
+            );
+        }
+        else {
+            pendingPayment = null;
+            const code = error.data && error.data.code;
+
+            if (code === "PIN_NOT_SET") {
+                setFeedback("paymentFeedback", "Set your UPI PIN in the account panel first.", "error");
+                element("pinForm").classList.remove("is-hidden");
+            }
+            else if (code === "PIN_LOCKED") {
+                setFeedback(
+                    "paymentFeedback",
+                    `Your UPI PIN is locked after 3 wrong attempts. Try again after ${formatTime(error.data.lockedUntilEpochMs)}.`,
+                    "error"
+                );
+            }
+            else {
+                setFeedback("paymentFeedback", error.message, "error");
+            }
+        }
+    }
+    finally {
+        // Never keep a PIN on screen after it has been used.
+        pinInput.value = "";
+        loadMyAccount();
+        button.disabled = !myAccount || !verifiedPayee;
+    }
+}
+
+async function loadPaymentHistory() {
+    if (!myAccount) {
+        renderPaymentHistory([]);
+        return;
+    }
+
+    try {
+        const result = await apiRequest("/api/accounts/me/transactions?limit=10");
+        renderPaymentHistory(result.data.transactions || []);
+    }
+    catch (error) {
+        console.error("Payment history failed:", error);
+    }
+}
+
+function renderPaymentHistory(transactions) {
+    const list = element("paymentHistory");
+    list.replaceChildren();
+
+    if (transactions.length === 0) {
+        const empty = document.createElement("li");
+        empty.className = "empty-table";
+        empty.textContent = "No payments yet.";
+        list.appendChild(empty);
+        return;
+    }
+
+    for (const item of transactions) {
+        const sent = item.direction === "sent";
+        const row = document.createElement("li");
+
+        const party = document.createElement("span");
+        party.className = "history-party";
+        party.textContent = item.counterpartyName || item.counterpartyUpiId || "Unknown account";
+
+        const amount = document.createElement("span");
+        amount.className = `history-amount ${sent ? "sent" : "received"}`;
+        amount.textContent = `${sent ? "−" : "+"}${formatPaise(item.amountPaise)}`;
+
+        const when = new Date(Number(item.occurredAtEpochMs)).toLocaleString("en-IN", {
+            dateStyle: "medium",
+            timeStyle: "short"
+        });
+
+        const meta = document.createElement("span");
+        meta.className = "history-meta";
+        meta.textContent = `${sent ? "To" : "From"} ${item.counterpartyUpiId || "—"} · ${when}`;
+
+        const status = document.createElement("span");
+        status.className = `status-pill status-${item.status} history-status`;
+        status.textContent = item.status;
+
+        row.append(party, amount, meta, status);
+        list.appendChild(row);
+    }
+}
+
+// =============================================
 // Event Listeners
 // =============================================
 
@@ -938,6 +1545,17 @@ element("refreshButton").addEventListener(
     "click",
     refreshDashboard
 );
+
+element("refreshButton").addEventListener("click", loadMyAccount);
+
+element("createAccountForm").addEventListener("submit", createAccount);
+element("verifyPayeeButton").addEventListener("click", verifyPayee);
+element("payeeUpiId").addEventListener("input", invalidatePayee);
+element("paymentAmount").addEventListener("input", () => { pendingPayment = null; });
+element("paymentForm").addEventListener("submit", sendPayment);
+element("pinToggleButton").addEventListener("click", togglePinForm);
+element("pinForm").addEventListener("submit", savePin);
+element("copyLinkButton").addEventListener("click", copyPaymentLink);
 
 // =============================================
 // Application Startup

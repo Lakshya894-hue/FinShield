@@ -1,4 +1,3 @@
-
 cmake_minimum_required(VERSION 3.20)
 
 project(FinShield
@@ -905,7 +904,7 @@ if(BUILD_TESTING)
     )
 
 
-    # ==============================
+# ==============================
 # Fraud Detection Tests
 # ==============================
 
@@ -929,6 +928,39 @@ add_test(
     NAME FraudDetectionTests
     COMMAND fraud_detection_test
 )
+
+    # ==============================
+    # Payment Database Tests (Milestone 31)
+    # ==============================
+
+    add_executable(payment_database_test
+        tests/payment_database_test.cpp
+    )
+
+    target_link_libraries(payment_database_test
+        PRIVATE
+            finshield_database
+            Threads::Threads
+    )
+
+    if(MSVC)
+        target_compile_options(payment_database_test PRIVATE /W4)
+    else()
+        target_compile_options(payment_database_test
+            PRIVATE -Wall -Wextra -Wpedantic
+        )
+    endif()
+
+    add_test(
+        NAME PaymentDatabaseTests
+        COMMAND payment_database_test
+    )
+
+    set_tests_properties(
+        PaymentDatabaseTests
+        PROPERTIES ENVIRONMENT
+            "FINSHIELD_DB_NAME=finshield_auth_test_db"
+    )
 
     # ==============================
     # REST API Integration Tests

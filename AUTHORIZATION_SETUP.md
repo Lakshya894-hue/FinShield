@@ -10,6 +10,10 @@
 - `GET /api/analytics/recipients/{id}`: requires authentication. Customers may query only their own linked account; administrators may query any account.
 - `POST /api/admin/users/{userId}/link-account`: administrator only. It links an existing row in `accounts` to an existing authentication user. A payment account already linked to another user cannot be reused.
 - `GET /api/admin/blacklist` and `POST /api/admin/blacklist`: administrator only. They list the fraud blacklist and add an account to it.
+- `POST /api/accounts`, `GET /api/accounts/me`, `GET /api/accounts/me/transactions` and `GET /api/accounts/lookup`: any signed-in user. A user can create one account, and only ever sees their own balance and history.
+- `POST /api/accounts/me/pin`: any signed-in user with a linked account, for their own account only.
+- `POST /api/payments`: any signed-in user with a linked account, authorised with their UPI PIN. The sender is always the caller's own account; a request naming `senderId` is rejected.
+- `POST /api/admin/accounts` and `GET /api/admin/ledger/reconcile`: administrator only.
 
 All authorization is enforced by the C++ API. Hiding controls in the browser is not treated as security.
 

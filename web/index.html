@@ -161,6 +161,11 @@
                 Transactions
             </a>
 
+            <a href="#payments" class="nav-item">
+                <span class="nav-icon">₹</span>
+                UPI Payments
+            </a>
+
             <a href="#recipient-lookup" class="nav-item">
                 <span class="nav-icon">◎</span>
                 Recipient Analytics
@@ -343,6 +348,173 @@
                 <h3 id="uniqueRecipients">—</h3>
 
                 <p>HyperLogLog estimate</p>
+            </article>
+
+        </section>
+
+
+        <!-- UPI Payments (Milestone 31) -->
+        <section id="payments" class="payments-grid">
+
+            <!-- My Account -->
+            <article class="panel account-panel">
+
+                <div class="panel-heading">
+                    <div>
+                        <span class="section-eyebrow">MY UPI ACCOUNT</span>
+                        <h3>Account &amp; Balance</h3>
+                        <p>Your linked payment account</p>
+                    </div>
+                </div>
+
+                <div id="accountDetails" class="account-details is-hidden">
+                    <span class="balance-label">Available balance</span>
+                    <strong id="accountBalance" class="balance-amount">—</strong>
+                    <dl class="account-facts">
+                        <div><dt>UPI ID</dt><dd id="accountUpiId">—</dd></div>
+                        <div><dt>Account holder</dt><dd id="accountHolder">—</dd></div>
+                        <div><dt>Account number</dt><dd id="accountNumber">—</dd></div>
+                    </dl>
+
+                    <div class="limit-meter">
+                        <div class="limit-text">
+                            <span>Sent in the last 24 hours</span>
+                            <strong id="limitUsage">—</strong>
+                        </div>
+                        <div class="limit-bar"><span id="limitBar"></span></div>
+                        <small id="limitNote"></small>
+                    </div>
+
+                    <div class="pin-row">
+                        <span>UPI PIN</span>
+                        <strong id="pinStatus">—</strong>
+                        <button type="button" id="pinToggleButton" class="link-button">Set PIN</button>
+                    </div>
+
+                    <form id="pinForm" class="pin-form is-hidden">
+                        <div class="form-group" id="currentPinGroup">
+                            <label for="currentPin">Current PIN</label>
+                            <input id="currentPin" type="password" inputmode="numeric"
+                                   autocomplete="off" maxlength="6">
+                        </div>
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label for="newPin">New PIN</label>
+                                <input id="newPin" type="password" inputmode="numeric"
+                                       autocomplete="off" maxlength="6" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="confirmPin">Confirm PIN</label>
+                                <input id="confirmPin" type="password" inputmode="numeric"
+                                       autocomplete="off" maxlength="6" required>
+                            </div>
+                        </div>
+                        <small class="pin-help">4 or 6 digits. Avoid easy PINs like 123456 or 000000.</small>
+                        <button type="submit" id="savePinButton" class="secondary-button">Save PIN</button>
+                    </form>
+
+                    <div class="receive-box">
+                        <span>Receive money: share your payment link</span>
+                        <code id="receiveLink">—</code>
+                        <button type="button" id="copyLinkButton" class="link-button">Copy link</button>
+                    </div>
+                </div>
+
+                <form id="createAccountForm" class="is-hidden">
+                    <p class="form-hint">
+                        Create a UPI ID to start sending money. New accounts get a
+                        simulated opening balance of ₹10,000.
+                    </p>
+
+                    <div class="form-group">
+                        <label for="newUpiId">UPI ID</label>
+                        <input id="newUpiId" type="text" placeholder="yourname@finbank"
+                               autocomplete="off" maxlength="100" required>
+                        <small>Letters, digits, dots, hyphens or underscores, then @bank.</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="newFullName">Account holder name</label>
+                        <input id="newFullName" type="text" placeholder="Full name"
+                               maxlength="120" required>
+                    </div>
+
+                    <button type="submit" id="createAccountButton" class="primary-button">
+                        Create UPI account <span>→</span>
+                    </button>
+                </form>
+
+                <div id="accountFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+            </article>
+
+            <!-- Send Money -->
+            <article class="panel send-panel">
+
+                <div class="panel-heading">
+                    <div>
+                        <span class="section-eyebrow">SEND MONEY</span>
+                        <h3>Pay by UPI ID</h3>
+                        <p>Verify the payee's name before you pay</p>
+                    </div>
+                </div>
+
+                <form id="paymentForm">
+
+                    <div class="form-group">
+                        <label for="payeeUpiId">Payee UPI ID</label>
+                        <div class="input-with-button">
+                            <input id="payeeUpiId" type="text" placeholder="friend@finbank or upi://pay link"
+                                   autocomplete="off" maxlength="300" required>
+                            <button type="button" id="verifyPayeeButton" class="secondary-button">
+                                Verify
+                            </button>
+                        </div>
+                        <div id="payeeName" class="payee-chip is-hidden" aria-live="polite"></div>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="paymentAmount">Amount</label>
+                        <div class="amount-input">
+                            <span>₹</span>
+                            <input id="paymentAmount" type="text" placeholder="0.00"
+                                   inputmode="decimal" required>
+                        </div>
+                        <small>Up to ₹1,00,000 per payment (UPI limit).</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="paymentPin">UPI PIN</label>
+                        <input id="paymentPin" type="password" inputmode="numeric"
+                               autocomplete="off" maxlength="6" placeholder="••••••" required>
+                        <small>Never share your UPI PIN. You only need it to send money, never to receive it.</small>
+                    </div>
+
+                    <button type="submit" id="payButton" class="primary-button" disabled>
+                        Pay <span>→</span>
+                    </button>
+
+                    <div id="paymentFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+                </form>
+
+            </article>
+
+            <!-- Payment History -->
+            <article class="panel history-panel">
+
+                <div class="panel-heading">
+                    <div>
+                        <span class="section-eyebrow">STATEMENT</span>
+                        <h3>Payment History</h3>
+                        <p>Your last 10 payments</p>
+                    </div>
+                </div>
+
+                <ul id="paymentHistory" class="payment-history">
+                    <li class="empty-table">No payments yet.</li>
+                </ul>
+
             </article>
 
         </section>
