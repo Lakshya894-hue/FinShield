@@ -99,6 +99,31 @@ void FraudNetwork::recordTransaction(const Transaction& transaction) {
     trim(in, config_.maximumTransfersPerAccount);
 }
 
+void FraudNetwork::resolvePending(const Transaction& transaction, bool settled) {
+    const auto found = pendingOutgoing_.find(transaction.senderId);
+
+    if (found != pendingOutgoing_.end()) {
+        auto& pending = found->second;
+        const auto hop = std::find_if(pending.begin(), pending.end(),
+            [&](const TransferHop& item) {
+                return item.transactionId == transaction.id;
+            });
+
+        if (hop != pending.end()) {
+            pending.erase(hop);
+        }
+        if (pending.empty()) {
+            pendingOutgoing_.erase(found);
+        }
+    }
+
+    if (settled) {
+        Transaction completed = transaction;
+        completed.status = TxnStatus::Success;
+        recordTransaction(completed);
+    }
+}
+
 std::size_t FraudNetwork::deviceIndex(AccountId accountId) {
     const auto found = accountToDevice_.find(accountId);
     if (found != accountToDevice_.end()) {

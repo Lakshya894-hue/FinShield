@@ -177,6 +177,11 @@ public:
         const Transaction& transaction
     );
 
+    // A held payment was approved (settled = true) or rejected, cancelled
+    // or expired (Milestone 33). Updates the stored copy and the network.
+    // Returns false if the transaction is not in the recent history.
+    bool resolveHeld(const Transaction& transaction, bool settled);
+
     // Add an account to the blacklist.
     // Returns false if it was already blacklisted.
     bool addToBlacklist(AccountId accountId);

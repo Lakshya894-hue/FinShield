@@ -157,6 +157,8 @@ function showAuthScreen(message = "", type = "info") {
 
     element("appShell").classList.add("is-hidden");
     element("authScreen").classList.remove("is-hidden");
+    element("fraud-monitoring").classList.add("is-hidden");
+    element("fraudNavItem").classList.add("is-hidden");
 
     if (message) {
         authFeedback(message, type);
@@ -219,8 +221,18 @@ function showDashboard(user) {
     element("authScreen").classList.add("is-hidden");
     element("appShell").classList.remove("is-hidden");
 
+    // Milestone 33: fraud monitoring is for administrators only (the API
+    // enforces this too).
+    const isAdmin = role === "admin";
+    element("fraud-monitoring").classList.toggle("is-hidden", !isAdmin);
+    element("fraudNavItem").classList.toggle("is-hidden", !isAdmin);
+
     refreshDashboard();
     loadMyAccount();
+
+    if (isAdmin) {
+        loadFraudMonitoring();
+    }
 
     if (dashboardPollingId === null) {
         dashboardPollingId = setInterval(refreshDashboard, 5000);
@@ -1015,7 +1027,12 @@ function renderAccount() {
         details.classList.remove("is-hidden");
         form.classList.add("is-hidden");
 
-        setText("accountBalance", formatPaise(myAccount.balancePaise));
+        // Money under a lien cannot be spent, so show what is available.
+        const available = accountSecurity && accountSecurity.availablePaise !== undefined
+            ? accountSecurity.availablePaise
+            : myAccount.balancePaise;
+        setText("accountBalance", formatPaise(available));
+        renderAccountAlert();
         setText("accountUpiId", myAccount.upiId || "—");
         setText("accountHolder", myAccount.fullName || "—");
         setText("accountNumber", myAccount.accountId);
@@ -1028,7 +1045,34 @@ function renderAccount() {
     }
 
     element("payButton").disabled =
-        !myAccount || !verifiedPayee || Boolean(accountSecurity && accountSecurity.pinLocked);
+        !myAccount || !verifiedPayee ||
+        Boolean(accountSecurity && (accountSecurity.pinLocked || accountSecurity.frozen));
+}
+
+// Milestone 33: frozen account and money on hold.
+function renderAccountAlert() {
+    const alert = element("accountAlert");
+    const messages = [];
+
+    if (accountSecurity && accountSecurity.frozen) {
+        messages.push(
+            "Your account is frozen" +
+            (accountSecurity.freezeReason ? ` (${accountSecurity.freezeReason})` : "") +
+            ". You cannot send or receive money until it is reviewed."
+        );
+    }
+
+    if (accountSecurity && BigInt(accountSecurity.lienPaise || "0") > 0n) {
+        messages.push(
+            `${formatPaise(accountSecurity.lienPaise)} of your balance ` +
+            `(${formatPaise(myAccount.balancePaise)}) is on hold because a payment ` +
+            "you received was reported as fraud."
+        );
+    }
+
+    alert.textContent = messages.join(" ");
+    alert.classList.toggle("is-hidden", messages.length === 0);
+    alert.classList.toggle("frozen", Boolean(accountSecurity && accountSecurity.frozen));
 }
 
 function formatTime(epochMs) {
@@ -1221,7 +1265,11 @@ async function loadMyAccount() {
             pinSet: Boolean(result.data.pinSet),
             pinLocked: Boolean(result.data.pinLocked),
             pinLockedUntilEpochMs: result.data.pinLockedUntilEpochMs,
-            limits: result.data.limits
+            limits: result.data.limits,
+            frozen: Boolean(result.data.frozen),
+            freezeReason: result.data.freezeReason || "",
+            lienPaise: result.data.lienPaise || "0",
+            availablePaise: result.data.availablePaise
         };
         renderAccount();
         await loadPaymentHistory();
@@ -1449,7 +1497,8 @@ async function sendPayment(event) {
             setFeedback(
                 "paymentFeedback",
                 `Payment of ${amountText} is held for fraud review (${data.riskLevel} risk` +
-                `${rules ? `: ${rules}` : ""}). No money has left your account.`,
+                `${rules ? `: ${rules}` : ""}). No money has left your account. ` +
+                "If you did not mean to make it, cancel it from your payment history.",
                 "warning"
             );
         }
@@ -1553,8 +1602,492 @@ function renderPaymentHistory(transactions) {
         status.textContent = item.status;
 
         row.append(party, amount, meta, status);
+
+        // Milestone 33: what happened to a held payment or a complaint.
+        const note = historyNote(item);
+        if (note) {
+            const noteElement = document.createElement("span");
+            noteElement.className = "history-note";
+            noteElement.textContent = note;
+            row.append(noteElement);
+        }
+
+        if (sent && item.status === "pending") {
+            row.append(historyAction("Cancel payment", () => cancelHeldPayment(item)));
+        }
+        else if (sent && item.status === "success" && !item.complaintStatus) {
+            row.append(historyAction("Report fraud", () => openComplaintForm(row, item)));
+        }
+
         list.appendChild(row);
     }
+}
+
+// =============================================
+// Milestone 33: Customer actions on payments
+// =============================================
+
+const REVIEW_NOTES = {
+    approved: "Approved after a fraud check.",
+    rejected: "Declined by the fraud team. No money moved.",
+    expired: "Not reviewed in time, so it was declined. No money moved.",
+    cancelled: "You cancelled this payment. No money moved."
+};
+
+const COMPLAINT_NOTES = {
+    open: "Reported as fraud. Under investigation.",
+    refunded: "Reported as fraud. Refund issued.",
+    rejected: "Reported as fraud. Complaint closed after review."
+};
+
+function historyNote(item) {
+    if (item.complaintStatus) {
+        return COMPLAINT_NOTES[item.complaintStatus] || "";
+    }
+    if (item.reviewDecision) {
+        return REVIEW_NOTES[item.reviewDecision] || "";
+    }
+    if (item.status === "pending") {
+        return "Held for a fraud check. No money has moved yet.";
+    }
+    return "";
+}
+
+function historyAction(label, handler) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "link-button history-action";
+    button.textContent = label;
+    button.addEventListener("click", handler);
+    return button;
+}
+
+async function cancelHeldPayment(item) {
+    try {
+        await apiRequest(`/api/payments/${encodeURIComponent(item.transactionId)}/cancel`, {
+            method: "POST"
+        });
+        setFeedback("paymentFeedback", "Payment cancelled. No money moved.", "success");
+    }
+    catch (error) {
+        setFeedback("paymentFeedback", error.message, "error");
+    }
+    await loadMyAccount();
+}
+
+function openComplaintForm(row, item) {
+    if (row.querySelector(".complaint-form")) {
+        return;
+    }
+
+    const form = document.createElement("form");
+    form.className = "complaint-form";
+
+    const label = document.createElement("label");
+    label.textContent = "What happened? (Also call the cyber-crime helpline 1930 straight away.)";
+    const text = document.createElement("textarea");
+    text.rows = 3;
+    text.maxLength = 1000;
+    text.required = true;
+    text.placeholder = "e.g. A caller said he was from my bank and asked me to pay to unblock my account.";
+    label.append(text);
+
+    const actions = document.createElement("div");
+    actions.className = "complaint-actions";
+    const submit = document.createElement("button");
+    submit.type = "submit";
+    submit.className = "secondary-button danger";
+    submit.textContent = "Report payment";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "link-button";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => form.remove());
+    actions.append(submit, cancel);
+
+    form.append(label, actions);
+    form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        submit.disabled = true;
+        try {
+            const result = await apiRequest("/api/complaints", {
+                method: "POST",
+                body: JSON.stringify({
+                    transactionId: item.transactionId,
+                    description: text.value.trim()
+                })
+            });
+            setFeedback("paymentFeedback", result.data.message, "success");
+            await loadMyAccount();
+        }
+        catch (error) {
+            submit.disabled = false;
+            setFeedback("paymentFeedback", error.message, "error");
+        }
+    });
+
+    row.append(form);
+    text.focus();
+}
+
+// =============================================
+// Milestone 33: Fraud Monitoring (administrators)
+// =============================================
+
+const RULE_NAMES = {
+    high_value_transaction: "High value",
+    transaction_velocity: "Velocity",
+    repeated_payment: "Repeated payment",
+    unusual_spending: "Unusual spending",
+    suspicious_recipient: "Suspicious recipient",
+    blacklisted_account: "Blacklisted account",
+    receiver_fan_out: "Receiver fan-out",
+    fraud_ring: "Fraud ring",
+    pass_through: "Pass-through (mule)",
+    shared_device: "Shared device",
+    lookalike_payee: "Lookalike payee"
+};
+
+function ruleName(code) {
+    return RULE_NAMES[code] || code;
+}
+
+function relativeHours(epochMs) {
+    const minutes = Math.round((Number(epochMs) - Date.now()) / 60000);
+    const absolute = Math.abs(minutes);
+    if (absolute < 1) {
+        return "just now";
+    }
+    const text = absolute < 60
+        ? `${absolute} min`
+        : `${Math.round(absolute / 60)} h`;
+    return minutes >= 0 ? `in ${text}` : `${text} ago`;
+}
+
+function makeElement(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) {
+        node.className = className;
+    }
+    if (text !== undefined) {
+        node.textContent = text;
+    }
+    return node;
+}
+
+async function loadFraudMonitoring() {
+    if (!currentUser || String(currentUser.role).toLowerCase() !== "admin") {
+        return;
+    }
+
+    try {
+        const [dashboard, reviews, complaints, audit] = await Promise.all([
+            apiRequest("/api/admin/fraud/dashboard"),
+            apiRequest("/api/admin/reviews?limit=50"),
+            apiRequest("/api/admin/complaints"),
+            apiRequest("/api/admin/audit?limit=20")
+        ]);
+
+        renderFraudKpis(dashboard.data);
+        renderHourly(dashboard.data.hourly || []);
+        renderTopRules(dashboard.data);
+        renderFrozen(dashboard.data.frozenAccounts || []);
+        renderReviewQueue(reviews.data);
+        renderComplaints(complaints.data.complaints || []);
+        renderAudit(audit.data.entries || []);
+    }
+    catch (error) {
+        setFeedback("reviewFeedback", `Fraud monitoring could not be loaded: ${error.message}`, "error");
+    }
+}
+
+function renderFraudKpis(data) {
+    setText("kpiPending", formatNumber(data.pendingReviews));
+    setText("kpiPendingAmount", `${formatPaise(data.pendingAmountPaise)} on hold for review`);
+    setText("kpiHeld", formatNumber(data.heldLast24Hours));
+    const total = Number(data.paymentsLast24Hours) || 0;
+    const rate = total ? ((Number(data.heldLast24Hours) / total) * 100).toFixed(1) : "0.0";
+    setText("kpiHeldRate", `${rate}% of ${formatNumber(total)} payments`);
+    setText("kpiComplaints", formatNumber(data.openComplaints));
+    setText("kpiLien", `${formatPaise(data.totalLienPaise)} under lien`);
+    setText("kpiRefunded", formatPaise(data.refundedLast30DaysPaise));
+    setText("kpiFrozen", formatNumber((data.frozenAccounts || []).length));
+    setText("kpiRings", `${formatNumber(data.fraudRings)} fraud ring(s) detected`);
+    setText(
+        "reviewQueueNote",
+        `Highest risk first. Payments not reviewed within ${data.reviewExpiryHours} hours are declined automatically.`
+    );
+}
+
+function renderHourly(hourly) {
+    const container = element("fraudHourly");
+    container.replaceChildren();
+
+    const maximum = Math.max(1, ...hourly.map((bucket) => Number(bucket.payments)));
+
+    hourly.forEach((bucket, index) => {
+        const column = makeElement("div", "hour-column");
+        const hour = new Date(Number(bucket.hourStartEpochMs));
+        column.title = `${hour.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}: ` +
+            `${bucket.payments} payments, ${bucket.held} held`;
+
+        const bars = makeElement("div", "hour-bars");
+        const total = makeElement("span", "hour-bar total");
+        total.style.height = `${(Number(bucket.payments) / maximum) * 100}%`;
+        const held = makeElement("span", "hour-bar held");
+        held.style.height = `${(Number(bucket.held) / maximum) * 100}%`;
+        bars.append(total, held);
+
+        const label = makeElement("small", "hour-label",
+            index % 4 === 0 ? String(hour.getHours()).padStart(2, "0") : "");
+        column.append(bars, label);
+        container.append(column);
+    });
+}
+
+function renderTopRules(data) {
+    const list = element("fraudTopRules");
+    list.replaceChildren();
+
+    const rules = data.topRulesLast7Days || [];
+    const maximum = Math.max(1, ...rules.map((item) => Number(item.count)));
+
+    if (!rules.length) {
+        list.append(makeElement("li", "empty-table", "No rules triggered this week."));
+    }
+
+    for (const item of rules) {
+        const row = makeElement("li");
+        const name = makeElement("span", "bar-name", ruleName(item.rule));
+        const track = makeElement("span", "bar-track");
+        const fill = makeElement("span", "bar-fill");
+        fill.style.width = `${(Number(item.count) / maximum) * 100}%`;
+        track.append(fill);
+        const count = makeElement("span", "bar-count", formatNumber(item.count));
+        row.append(name, track, count);
+        list.append(row);
+    }
+
+    const decisions = (data.decisionsLast24Hours || [])
+        .map((item) => `${item.count} ${item.decision}`)
+        .join(" · ");
+    setText("fraudDecisions", decisions
+        ? `Decisions in the last 24 hours: ${decisions}`
+        : "No review decisions in the last 24 hours.");
+}
+
+function renderReviewQueue(data) {
+    const container = element("reviewQueue");
+    container.replaceChildren();
+
+    const payments = data.payments || [];
+
+    if (!payments.length) {
+        container.append(makeElement("p", "empty-table", "No payments are waiting for review."));
+        return;
+    }
+
+    for (const payment of payments) {
+        const card = makeElement("div", "case-card");
+
+        const head = makeElement("div", "case-head");
+        head.append(
+            makeElement("strong", "case-amount", formatPaise(payment.amountPaise)),
+            makeElement("span", `risk-badge risk-${payment.riskLevel}`,
+                `${payment.riskLevel} · ${payment.riskScore}`)
+        );
+
+        const parties = makeElement("p", "case-parties",
+            `${payment.senderName || "—"} (${payment.senderUpiId || payment.senderAccountId}) → ` +
+            `${payment.receiverName || "—"} (${payment.receiverUpiId || payment.receiverAccountId})`);
+
+        const rules = makeElement("div", "case-rules");
+        for (const rule of payment.rules || []) {
+            const chip = makeElement("span", "rule-chip", `${ruleName(rule.rule)} +${rule.riskPoints}`);
+            chip.title = rule.description;
+            rules.append(chip);
+        }
+
+        const timing = makeElement("small", "case-meta",
+            `Held ${relativeHours(payment.heldAtEpochMs)} · declined automatically ` +
+            `${relativeHours(payment.expiresAtEpochMs)} · ref ${payment.transactionId}`);
+
+        const actions = makeElement("div", "case-actions");
+        const note = document.createElement("input");
+        note.type = "text";
+        note.maxLength = 500;
+        note.placeholder = "Note (required to reject)";
+        note.setAttribute("aria-label", `Note for payment ${payment.transactionId}`);
+
+        const approve = makeElement("button", "secondary-button approve", "Approve");
+        approve.type = "button";
+        const reject = makeElement("button", "secondary-button danger", "Reject");
+        reject.type = "button";
+
+        const decide = async (action) => {
+            if (action === "reject" && !note.value.trim()) {
+                setFeedback("reviewFeedback", "Write a note explaining the rejection.", "error");
+                note.focus();
+                return;
+            }
+            approve.disabled = true;
+            reject.disabled = true;
+            try {
+                const result = await apiRequest(
+                    `/api/admin/reviews/${encodeURIComponent(payment.transactionId)}/${action}`,
+                    { method: "POST", body: JSON.stringify({ note: note.value.trim() }) }
+                );
+                setFeedback("reviewFeedback", result.data.message, "success");
+            }
+            catch (error) {
+                setFeedback("reviewFeedback", error.message, "error");
+            }
+            await loadFraudMonitoring();
+        };
+
+        approve.addEventListener("click", () => decide("approve"));
+        reject.addEventListener("click", () => decide("reject"));
+        actions.append(note, approve, reject);
+
+        card.append(head, parties, rules, timing, actions);
+        container.append(card);
+    }
+}
+
+function renderComplaints(complaints) {
+    const container = element("complaintQueue");
+    container.replaceChildren();
+
+    if (!complaints.length) {
+        container.append(makeElement("p", "empty-table", "No open complaints."));
+        return;
+    }
+
+    for (const complaint of complaints) {
+        const card = makeElement("div", "case-card");
+
+        const head = makeElement("div", "case-head");
+        head.append(
+            makeElement("strong", "case-amount", formatPaise(complaint.amountPaise)),
+            makeElement("span", "risk-badge risk-high",
+                `${formatPaise(complaint.lienPaise)} on hold`)
+        );
+
+        const parties = makeElement("p", "case-parties",
+            `${complaint.senderUpiId} paid ${complaint.receiverName || "—"} (${complaint.receiverUpiId})`);
+        const story = makeElement("p", "case-story", `"${complaint.description}"`);
+        const meta = makeElement("small", "case-meta",
+            `Reported ${relativeHours(complaint.createdAtEpochMs)} · payment ref ${complaint.transactionId} · ` +
+            `receiver account ${complaint.receiverAccountId}`);
+
+        const actions = makeElement("div", "case-actions");
+        const note = document.createElement("input");
+        note.type = "text";
+        note.maxLength = 500;
+        note.placeholder = "Decision note (required)";
+        note.setAttribute("aria-label", `Note for complaint ${complaint.complaintId}`);
+
+        const refund = makeElement("button", "secondary-button approve", "Refund");
+        refund.type = "button";
+        const reject = makeElement("button", "secondary-button", "Reject");
+        reject.type = "button";
+
+        const resolve = async (action) => {
+            if (!note.value.trim()) {
+                setFeedback("complaintFeedback", "Write a note explaining the decision.", "error");
+                note.focus();
+                return;
+            }
+            refund.disabled = true;
+            reject.disabled = true;
+            try {
+                const result = await apiRequest(
+                    `/api/admin/complaints/${encodeURIComponent(complaint.complaintId)}/${action}`,
+                    { method: "POST", body: JSON.stringify({ note: note.value.trim() }) }
+                );
+                setFeedback("complaintFeedback", result.data.message, "success");
+            }
+            catch (error) {
+                setFeedback("complaintFeedback", error.message, "error");
+            }
+            await loadFraudMonitoring();
+        };
+
+        refund.addEventListener("click", () => resolve("refund"));
+        reject.addEventListener("click", () => resolve("reject"));
+        actions.append(note, refund, reject);
+
+        card.append(head, parties, story, meta, actions);
+        container.append(card);
+    }
+}
+
+function renderFrozen(accounts) {
+    const list = element("frozenList");
+    list.replaceChildren();
+
+    for (const account of accounts) {
+        const item = makeElement("li");
+        item.append(
+            makeElement("strong", "", `${account.upiId || account.accountId}`),
+            makeElement("span", "", ` · ${account.reason} · frozen ${relativeHours(account.frozenAtEpochMs)}`)
+        );
+        item.title = `Account ${account.accountId}`;
+        list.append(item);
+    }
+}
+
+function renderAudit(entries) {
+    const list = element("auditList");
+    list.replaceChildren();
+
+    if (!entries.length) {
+        list.append(makeElement("li", "empty-table", "No actions yet."));
+    }
+
+    for (const entry of entries) {
+        const item = makeElement("li");
+        item.append(
+            makeElement("code", "", entry.action),
+            makeElement("span", "", ` ${entry.targetType} ${entry.targetId} by ${entry.actor}`),
+            makeElement("small", "", ` · ${relativeHours(entry.createdAtEpochMs)}`)
+        );
+        if (entry.details) {
+            item.title = entry.details;
+        }
+        list.append(item);
+    }
+}
+
+async function submitFreeze(event) {
+    event.preventDefault();
+
+    const action = event.submitter?.dataset.action || "freeze";
+    const accountId = element("freezeAccountId").value.trim();
+    const reason = element("freezeReason").value.trim();
+
+    if (!/^\d{1,20}$/.test(accountId)) {
+        setFeedback("freezeFeedback", "Enter an account number.", "error");
+        return;
+    }
+
+    if (action === "freeze" && !reason) {
+        setFeedback("freezeFeedback", "A reason is required to freeze an account.", "error");
+        return;
+    }
+
+    try {
+        const result = await apiRequest(
+            `/api/admin/accounts/${accountId}/${action}`,
+            { method: "POST", body: JSON.stringify(reason ? { reason } : {}) }
+        );
+        setFeedback("freezeFeedback", result.data.message, "success");
+        element("freezeReason").value = "";
+    }
+    catch (error) {
+        setFeedback("freezeFeedback", error.message, "error");
+    }
+    await loadFraudMonitoring();
 }
 
 // =============================================
@@ -1740,6 +2273,8 @@ async function checkScamMessage(event) {
 }
 
 element("scamForm").addEventListener("submit", checkScamMessage);
+element("fraudRefreshButton").addEventListener("click", loadFraudMonitoring);
+element("freezeForm").addEventListener("submit", submitFreeze);
 
 // =============================================
 // Application Startup

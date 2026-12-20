@@ -166,6 +166,11 @@
                 UPI Payments
             </a>
 
+            <a href="#fraud-monitoring" class="nav-item is-hidden" id="fraudNavItem">
+                <span class="nav-icon">◉</span>
+                Fraud Monitoring
+            </a>
+
             <a href="#scam-check" class="nav-item">
                 <span class="nav-icon">⚑</span>
                 Scam Check
@@ -375,6 +380,7 @@
                 <div id="accountDetails" class="account-details is-hidden">
                     <span class="balance-label">Available balance</span>
                     <strong id="accountBalance" class="balance-amount">—</strong>
+                    <div id="accountAlert" class="account-alert is-hidden" role="status"></div>
                     <dl class="account-facts">
                         <div><dt>UPI ID</dt><dd id="accountUpiId">—</dd></div>
                         <div><dt>Account holder</dt><dd id="accountHolder">—</dd></div>
@@ -521,6 +527,103 @@
                 </ul>
 
             </article>
+
+        </section>
+
+
+        <!-- Fraud Monitoring (Milestone 33, administrators only) -->
+        <section id="fraud-monitoring" class="fraud-section is-hidden">
+
+            <div class="fraud-header">
+                <div>
+                    <span class="section-eyebrow">FRAUD OPERATIONS</span>
+                    <h2>Fraud Monitoring</h2>
+                    <p>Review held payments, handle customer complaints and freeze mule accounts. Every action is recorded in the audit log.</p>
+                </div>
+                <button type="button" id="fraudRefreshButton" class="secondary-button">Refresh</button>
+            </div>
+
+            <div class="fraud-kpis">
+                <article class="metric-card"><span class="metric-label">Waiting for review</span><h3 id="kpiPending">—</h3><p id="kpiPendingAmount">—</p></article>
+                <article class="metric-card"><span class="metric-label">Held in last 24 h</span><h3 id="kpiHeld">—</h3><p id="kpiHeldRate">—</p></article>
+                <article class="metric-card"><span class="metric-label">Open complaints</span><h3 id="kpiComplaints">—</h3><p id="kpiLien">—</p></article>
+                <article class="metric-card"><span class="metric-label">Refunded (30 days)</span><h3 id="kpiRefunded">—</h3><p>Recovered from money on hold</p></article>
+                <article class="metric-card"><span class="metric-label">Frozen accounts</span><h3 id="kpiFrozen">—</h3><p id="kpiRings">—</p></article>
+            </div>
+
+            <div class="fraud-grid">
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">LAST 24 HOURS</span>
+                        <h3>Payments and holds per hour</h3>
+                    </div></div>
+                    <div id="fraudHourly" class="fraud-hourly" aria-label="Payments and held payments per hour"></div>
+                    <div class="fraud-legend"><span class="legend-total">Payments</span><span class="legend-held">Held</span></div>
+                </article>
+
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">LAST 7 DAYS</span>
+                        <h3>Rules triggered most</h3>
+                    </div></div>
+                    <ul id="fraudTopRules" class="fraud-bars"></ul>
+                    <p id="fraudDecisions" class="fraud-note"></p>
+                </article>
+            </div>
+
+            <article class="panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">REVIEW QUEUE</span>
+                    <h3>Held payments</h3>
+                    <p id="reviewQueueNote">Highest risk first. Unreviewed payments are declined automatically.</p>
+                </div></div>
+                <div id="reviewFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                <div id="reviewQueue" class="case-list"></div>
+            </article>
+
+            <article class="panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">CUSTOMER REPORTS</span>
+                    <h3>Open fraud complaints</h3>
+                    <p>Money still in the receiver's account was put on hold when the complaint was filed.</p>
+                </div></div>
+                <div id="complaintFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                <div id="complaintQueue" class="case-list"></div>
+            </article>
+
+            <div class="fraud-grid">
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">ACCOUNT CONTROLS</span>
+                        <h3>Freeze an account</h3>
+                        <p>A frozen account can neither send nor receive money.</p>
+                    </div></div>
+                    <form id="freezeForm" class="freeze-form">
+                        <div class="form-group">
+                            <label for="freezeAccountId">Account number</label>
+                            <input id="freezeAccountId" type="text" inputmode="numeric" placeholder="e.g. 868201550708" required>
+                        </div>
+                        <div class="form-group">
+                            <label for="freezeReason">Reason</label>
+                            <input id="freezeReason" type="text" maxlength="255" placeholder="Suspected mule account">
+                        </div>
+                        <div class="freeze-actions">
+                            <button type="submit" class="secondary-button danger" data-action="freeze">Freeze</button>
+                            <button type="submit" class="secondary-button" data-action="unfreeze">Unfreeze</button>
+                        </div>
+                        <div id="freezeFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                    </form>
+                    <ul id="frozenList" class="compact-list"></ul>
+                </article>
+
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">AUDIT TRAIL</span>
+                        <h3>Recent actions</h3>
+                    </div></div>
+                    <ul id="auditList" class="compact-list audit-list"></ul>
+                </article>
+            </div>
 
         </section>
 

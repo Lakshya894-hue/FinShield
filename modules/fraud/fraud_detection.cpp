@@ -804,6 +804,38 @@ bool FraudDetectionEngine::addVerifiedMerchant(const std::string& upiId) {
     return network_.addVerifiedMerchant(upiId);
 }
 
+bool FraudDetectionEngine::resolveHeld(
+    const Transaction& transaction,
+    bool settled
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    network_.resolvePending(transaction, settled);
+
+    const auto stored = std::find_if(
+        recentTransactions_.begin(), recentTransactions_.end(),
+        [&](const Transaction& item) { return item.id == transaction.id; }
+    );
+
+    if (stored == recentTransactions_.end()) {
+        return false;
+    }
+
+    stored->status = settled ? TxnStatus::Success : TxnStatus::Failed;
+
+    // An approved payment now counts towards the sender's spending median.
+    if (settled) {
+        const auto profile = senderProfiles_.find(transaction.senderId);
+        if (profile != senderProfiles_.end() && profile->second) {
+            profile->second->successfulAmounts.push(transaction.amount);
+            profile->second->medianAmount =
+                calculateMedian(profile->second->successfulAmounts);
+        }
+    }
+
+    return true;
+}
+
 bool FraudDetectionEngine::isVerifiedMerchant(const std::string& upiId) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return network_.isVerifiedMerchant(upiId);

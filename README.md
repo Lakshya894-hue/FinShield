@@ -82,6 +82,10 @@ Users create a UPI account (for example `ravi@finbank`) and send money by UPI ID
 
 Administrators can list fraud rings, see an account's device cluster and time-ordered mule chains (A → B → C → D within minutes), and mark accounts as verified merchants. When a user verifies a payee that imitates a verified merchant, the app warns them before they pay. A scam message checker finds scam phrases in one pass with Aho-Corasick (KYC threats, OTP requests, "digital arrest", fake job and investment offers, and more), checks links for fake bank domains, IP addresses, punycode and shorteners, and highlights what it found with plain-language advice. See `docs/FRAUD_NETWORK_AND_SCAM_API.md`.
 
+## Fraud Monitoring (Milestone 33)
+
+Administrators get a fraud operations dashboard: payments held by the fraud engine wait in a review queue, highest risk first, where an analyst approves (the money moves) or rejects them with a note. Payments nobody reviews are declined after 24 hours. Customers can cancel their own held payments and report a completed payment as fraud; the money still in the receiver's account is immediately put under a lien so it cannot be moved on, and is refunded to the victim after review. Administrators can freeze mule accounts so they can neither send nor receive, and every action is written to an audit log in the same database transaction as the change. See `docs/FRAUD_MONITORING_API.md`.
+
 
 The server calculates the risk score and recommended action. Clients must not submit a transaction `status`. Low-risk payments are recorded; medium-risk payments are recorded with monitoring; high- and critical-risk payments are saved as pending for manual review. The transaction, assessment and triggered rule records are persisted in one database transaction. Recent transaction history is restored at API startup so fraud checks continue across restarts.
 

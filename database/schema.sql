@@ -21,6 +21,13 @@ CREATE TABLE IF NOT EXISTS accounts (
     -- Verified merchant: payees that imitate it are flagged (Milestone 32).
     is_verified_merchant TINYINT(1) NOT NULL DEFAULT 0,
 
+    -- Fraud operations (Milestone 33). A frozen account can neither send
+    -- nor receive. A lien is money on hold while a fraud complaint is
+    -- open; it cannot be spent, so the balance always covers it.
+    frozen_at DATETIME(3) NULL,
+    freeze_reason VARCHAR(255) NULL,
+    lien_paise BIGINT NOT NULL DEFAULT 0,
+
     created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
         ON UPDATE CURRENT_TIMESTAMP(3),
@@ -28,7 +35,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     PRIMARY KEY (account_id),
     UNIQUE KEY uq_accounts_upi_id (upi_id),
 
-    CONSTRAINT chk_account_balance CHECK (balance_paise >= 0)
+    CONSTRAINT chk_account_balance CHECK (balance_paise >= 0),
+    CONSTRAINT chk_account_lien CHECK (lien_paise >= 0 AND lien_paise <= balance_paise)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -217,6 +225,85 @@ CREATE TABLE IF NOT EXISTS blacklisted_accounts (
 
 
 -- =========================================
+-- FRAUD OPERATIONS (Milestone 33)
+-- =========================================
+
+-- Decision on a payment that the fraud engine held.
+CREATE TABLE IF NOT EXISTS payment_reviews (
+    transaction_id BIGINT UNSIGNED NOT NULL,
+
+    decision ENUM('approved', 'rejected', 'expired', 'cancelled') NOT NULL,
+
+    -- NULL for automatic decisions (expired) and customer cancellations.
+    decided_by_user_id BIGINT UNSIGNED NULL,
+
+    note VARCHAR(500) NULL,
+
+    decided_at DATETIME(3) NOT NULL,
+
+    PRIMARY KEY (transaction_id),
+
+    KEY idx_payment_reviews_time (decided_at),
+
+    CONSTRAINT fk_review_transaction
+        FOREIGN KEY (transaction_id)
+        REFERENCES transactions(transaction_id),
+
+    CONSTRAINT fk_review_user
+        FOREIGN KEY (decided_by_user_id)
+        REFERENCES users(user_id)
+        ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+-- A customer's report that a completed payment was fraud.
+CREATE TABLE IF NOT EXISTS fraud_complaints (
+    complaint_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    transaction_id BIGINT UNSIGNED NOT NULL,
+
+    reporter_user_id BIGINT UNSIGNED NULL,
+
+    description VARCHAR(1000) NOT NULL,
+
+    status ENUM('open', 'refunded', 'rejected') NOT NULL DEFAULT 'open',
+
+    -- Amount put on hold in the receiver's account when the complaint
+    -- was filed (at most the payment amount and the receiver's balance).
+    lien_paise BIGINT NOT NULL,
+
+    refunded_paise BIGINT NOT NULL DEFAULT 0,
+
+    created_at DATETIME(3) NOT NULL,
+    resolved_at DATETIME(3) NULL,
+    resolved_by_user_id BIGINT UNSIGNED NULL,
+    resolution_note VARCHAR(500) NULL,
+
+    PRIMARY KEY (complaint_id),
+
+    UNIQUE KEY uq_complaint_transaction (transaction_id),
+
+    KEY idx_complaints_status (status, created_at),
+
+    CONSTRAINT fk_complaint_transaction
+        FOREIGN KEY (transaction_id)
+        REFERENCES transactions(transaction_id),
+
+    CONSTRAINT fk_complaint_reporter
+        FOREIGN KEY (reporter_user_id)
+        REFERENCES users(user_id)
+        ON DELETE SET NULL,
+
+    CONSTRAINT fk_complaint_resolver
+        FOREIGN KEY (resolved_by_user_id)
+        REFERENCES users(user_id)
+        ON DELETE SET NULL,
+
+    CONSTRAINT chk_complaint_amounts
+        CHECK (lien_paise >= 0 AND refunded_paise >= 0 AND refunded_paise <= lien_paise)
+) ENGINE=InnoDB;
+
+
+-- =========================================
 -- PAYMENT LEDGER (Milestone 31)
 -- =========================================
 
@@ -231,7 +318,7 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     -- NULL for entries not caused by a payment (opening balance).
     transaction_id BIGINT UNSIGNED NULL,
 
-    entry_type ENUM('opening_balance', 'payment') NOT NULL,
+    entry_type ENUM('opening_balance', 'payment', 'refund') NOT NULL,
 
     direction ENUM('debit', 'credit') NOT NULL,
 
@@ -241,7 +328,12 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
 
     created_at DATETIME(3) NOT NULL,
 
+    -- Set for refunds (Milestone 33).
+    complaint_id BIGINT UNSIGNED NULL,
+
     PRIMARY KEY (entry_id),
+
+    UNIQUE KEY uq_ledger_complaint_account (complaint_id, account_id),
 
     -- A payment is posted at most once per account.
     UNIQUE KEY uq_ledger_transaction_account (transaction_id, account_id),
@@ -255,6 +347,10 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     CONSTRAINT fk_ledger_transaction
         FOREIGN KEY (transaction_id)
         REFERENCES transactions(transaction_id),
+
+    CONSTRAINT fk_ledger_complaint
+        FOREIGN KEY (complaint_id)
+        REFERENCES fraud_complaints(complaint_id),
 
     CONSTRAINT chk_ledger_amount CHECK (amount_paise > 0),
 
@@ -286,4 +382,36 @@ CREATE TABLE IF NOT EXISTS account_devices (
         FOREIGN KEY (account_id)
         REFERENCES accounts(account_id)
         ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+
+-- =========================================
+-- ADMIN AUDIT LOG (Milestone 33)
+-- =========================================
+
+-- Every administrator action, and automatic expiries.
+CREATE TABLE IF NOT EXISTS admin_audit_log (
+    audit_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    -- NULL for automatic actions.
+    actor_user_id BIGINT UNSIGNED NULL,
+
+    action VARCHAR(64) NOT NULL,
+
+    target_type VARCHAR(32) NOT NULL,
+
+    target_id VARCHAR(64) NOT NULL,
+
+    details VARCHAR(500) NULL,
+
+    created_at DATETIME(3) NOT NULL,
+
+    PRIMARY KEY (audit_id),
+
+    KEY idx_audit_time (created_at),
+
+    CONSTRAINT fk_audit_actor
+        FOREIGN KEY (actor_user_id)
+        REFERENCES users(user_id)
+        ON DELETE SET NULL
 ) ENGINE=InnoDB;

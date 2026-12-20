@@ -80,6 +80,10 @@ public:
     void recordTransaction(const Transaction& transaction);
 
     // Remember that an account was used from a device.
+    // A held payment was decided (Milestone 33): it leaves the pending
+    // list and, if approved, becomes a completed transfer.
+    void resolvePending(const Transaction& transaction, bool settled);
+
     void recordDevice(AccountId accountId, const std::string& deviceId);
 
     // Returns false if the UPI ID was already verified.

@@ -972,6 +972,7 @@ try {
 
     $script:deviceId = "dev-one-$runId"
     $result = Send-RingPayment "one" "two" "a"
+    $ringTxnA = [string]$result.Data.transactionId
     Assert-Equal $result.StatusCode 201 "Ring payment one -> two completes"
     Assert-Equal @($result.Data.triggeredRules).Count 0 "First ring payment raises no rules"
 
@@ -1004,10 +1005,12 @@ try {
     $result = Send-RingPayment "one" "two" "d" "12000"
     Assert-Equal $result.StatusCode 201 "First account on shared device pays"
     $result = Send-RingPayment "two" "three" "e" "13000"
+    $heldTxnE = [string]$result.Data.transactionId
     Assert-Equal $result.StatusCode 202 "Ring member paying a lookalike payee is held"
     $hits = @($result.Data.triggeredRules | Where-Object { $_.rule -eq "Shared Device" })
     Assert-Equal $hits.Count 0 "Two accounts on one device is not flagged"
     $result = Send-RingPayment "three" "one" "f" "14000"
+    $heldTxnF = [string]$result.Data.transactionId
     Assert-Equal $result.StatusCode 202 "Third account on shared device in a ring is held"
     $hits = @($result.Data.triggeredRules | Where-Object { $_.rule -eq "Shared Device" })
     Assert-Equal $hits.Count 1 "Shared Device rule returned"
@@ -1053,6 +1056,102 @@ try {
 
     $result = Invoke-ApiRequest POST "/api/scam/check-message" @{ message = "" }
     Assert-Equal $result.StatusCode 400 "Empty message rejected"
+
+
+    # ------------------------------------------------------------
+    # Milestone 33: fraud monitoring - review queue, decisions,
+    # customer cancellation, account freeze and audit log
+    # ------------------------------------------------------------
+    $script:deviceId = $null
+    $script:authToken = $ringTokens.one
+    $result = Invoke-ApiRequest GET "/api/admin/fraud/dashboard"
+    Assert-Equal $result.StatusCode 403 "Customer cannot open the fraud dashboard"
+    $result = Invoke-ApiRequest GET "/api/admin/reviews"
+    Assert-Equal $result.StatusCode 403 "Customer cannot see the review queue"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest GET "/api/admin/fraud/dashboard"
+    Assert-Equal $result.StatusCode 200 "Administrator opens the fraud dashboard"
+    Assert-True ([int]$result.Data.pendingReviews -ge 2) "Dashboard counts held payments"
+    Assert-Equal @($result.Data.hourly).Count 24 "Dashboard has 24 hourly buckets"
+
+    $result = Invoke-ApiRequest GET "/api/admin/reviews?limit=200"
+    Assert-Equal $result.StatusCode 200 "Administrator loads the review queue"
+    $queued = @($result.Data.payments | Where-Object { $_.transactionId -eq $heldTxnF })
+    Assert-Equal $queued.Count 1 "Held payment is in the review queue"
+    Assert-True (@($queued[0].rules).Count -ge 2) "Queue shows the rules that held the payment"
+    Assert-Equal $queued[0].senderUpiId $ringUpis.three "Queue shows the sender"
+
+    $result = Invoke-ApiRequest POST "/api/admin/reviews/$heldTxnF/approve" @{ note = "Customer confirmed by phone" }
+    Assert-Equal $result.StatusCode 200 "Administrator approves a held payment"
+    Assert-Equal $result.Data.transactionStatus "success" "Approved payment completes"
+    $expectedTotal = [string]([long]$expectedTotal + 1)
+
+    $result = Invoke-ApiRequest POST "/api/admin/reviews/$heldTxnF/approve"
+    Assert-Equal $result.StatusCode 409 "A decided payment cannot be decided again"
+
+    $result = Invoke-ApiRequest POST "/api/admin/reviews/$heldTxnE/reject"
+    Assert-Equal $result.StatusCode 400 "Rejection needs a note"
+    $result = Invoke-ApiRequest POST "/api/admin/reviews/$heldTxnE/reject" @{ note = "Lookalike payee in a fraud ring" }
+    Assert-Equal $result.StatusCode 200 "Administrator rejects a held payment"
+    Assert-Equal $result.Data.transactionStatus "failed" "Rejected payment fails"
+
+    $result = Invoke-ApiRequest POST "/api/admin/reviews/$heldTxnE/hold"
+    Assert-Equal $result.StatusCode 404 "Unknown review action rejected"
+
+    # The sender cancels a payment that is waiting for review.
+    $script:deviceId = "farm-$runId"
+    $result = Send-RingPayment "one" "two" "g" "15000"
+    Assert-Equal $result.StatusCode 202 "Shared-device ring payment held"
+    $heldTxnG = [string]$result.Data.transactionId
+
+    $script:authToken = $ringTokens.two
+    $result = Invoke-ApiRequest POST "/api/payments/$heldTxnG/cancel"
+    Assert-Equal $result.StatusCode 403 "Only the sender can cancel a held payment"
+
+    $script:authToken = $ringTokens.one
+    $result = Invoke-ApiRequest POST "/api/payments/$heldTxnG/cancel"
+    Assert-Equal $result.StatusCode 200 "Sender cancels a held payment"
+    $result = Invoke-ApiRequest POST "/api/payments/$heldTxnG/cancel"
+    Assert-Equal $result.StatusCode 409 "Cancelled payment cannot be cancelled again"
+
+    $result = Invoke-ApiRequest GET "/api/accounts/me/transactions?limit=20"
+    $cancelled = @($result.Data.transactions | Where-Object { $_.transactionId -eq $heldTxnG })
+    Assert-Equal $cancelled[0].reviewDecision "cancelled" "History shows the cancellation"
+
+    # Freeze stops an account sending and receiving.
+    $script:deviceId = "dev-one-$runId"
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/accounts/$($ringIds.two)/freeze"
+    Assert-Equal $result.StatusCode 400 "Freeze needs a reason"
+    $result = Invoke-ApiRequest POST "/api/admin/accounts/$($ringIds.two)/freeze" @{ reason = "Suspected mule account" }
+    Assert-Equal $result.StatusCode 200 "Administrator freezes an account"
+    $result = Invoke-ApiRequest POST "/api/admin/accounts/$($ringIds.two)/freeze" @{ reason = "Again" }
+    Assert-Equal $result.StatusCode 409 "Freezing twice is refused"
+
+    $result = Send-RingPayment "one" "two" "h" "16000"
+    Assert-Equal $result.StatusCode 423 "Payment to a frozen account refused"
+    Assert-Equal $result.Data.code "PAYEE_FROZEN" "PAYEE_FROZEN code returned"
+
+    $script:deviceId = "dev-two-$runId"
+    $result = Send-RingPayment "two" "one" "i" "17000"
+    Assert-Equal $result.StatusCode 423 "Frozen account cannot send"
+    Assert-Equal $result.Data.code "ACCOUNT_FROZEN" "ACCOUNT_FROZEN code returned"
+
+    $result = Invoke-ApiRequest GET "/api/accounts/me"
+    Assert-True ([bool]$result.Data.frozen) "Account reports it is frozen"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/accounts/$($ringIds.two)/unfreeze" @{ reason = "Cleared after review" }
+    Assert-Equal $result.StatusCode 200 "Administrator unfreezes the account"
+    $result = Invoke-ApiRequest POST "/api/admin/accounts/987654321098765/freeze" @{ reason = "x" }
+    Assert-Equal $result.StatusCode 404 "Unknown account cannot be frozen"
+
+    # verify-merchant still routes correctly next to /accounts/{id}/{action}.
+    $result = Invoke-ApiRequest POST "/api/admin/accounts/$($ringIds.one)/verify-merchant"
+    Assert-Equal $result.StatusCode 200 "Verify-merchant route still works"
+
+    $script:deviceId = $null
 
     $script:authToken = $payerToken
     $result = Invoke-ApiRequest GET "/api/admin/ledger/reconcile"
@@ -1148,6 +1247,73 @@ try {
     $script:authToken = $ringTokens.two
     $result = Invoke-ApiRequest GET "/api/accounts/lookup?upiId=$($ringUpis.three)"
     Assert-Equal $result.Data.lookalikeOf $ringUpis.one "Verified merchants survive API restart"
+
+
+    # Milestone 33: fraud complaint with lien and refund. Run after the
+    # restart check because a full refund reverses a payment, which the
+    # analytics drops when it is rebuilt.
+    $script:authToken = $ringTokens.one
+    $result = Invoke-ApiRequest GET "/api/accounts/me"
+    $oneBalanceBefore = [long]$result.Data.account.balancePaise
+
+    $result = Invoke-ApiRequest POST "/api/complaints" @{ transactionId = $ringTxnA }
+    Assert-Equal $result.StatusCode 400 "Complaint needs a description"
+
+    $script:authToken = $ringTokens.two
+    $result = Invoke-ApiRequest POST "/api/complaints" @{ transactionId = $ringTxnA; description = "Not mine" }
+    Assert-Equal $result.StatusCode 403 "Only the sender can report a payment"
+    $result = Invoke-ApiRequest POST "/api/complaints" @{ transactionId = $heldTxnE; description = "Held one" }
+    Assert-Equal $result.StatusCode 422 "A payment that never completed cannot be reported"
+
+    $script:authToken = $ringTokens.one
+    $result = Invoke-ApiRequest POST "/api/complaints" @{
+        transactionId = $ringTxnA
+        description   = "Caller said he was from the bank and asked me to pay"
+    }
+    Assert-Equal $result.StatusCode 201 "Customer reports a payment as fraud"
+    $complaintId = [string]$result.Data.complaint.complaintId
+    Assert-Equal $result.Data.complaint.lienPaise "10000" "Lien placed on the receiver"
+
+    $result = Invoke-ApiRequest POST "/api/complaints" @{ transactionId = $ringTxnA; description = "Again" }
+    Assert-Equal $result.StatusCode 409 "A payment can be reported only once"
+
+    $script:authToken = $ringTokens.two
+    $result = Invoke-ApiRequest GET "/api/accounts/me"
+    Assert-Equal $result.Data.lienPaise "10000" "Receiver sees the lien"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest GET "/api/admin/complaints"
+    Assert-Equal $result.StatusCode 200 "Administrator lists open complaints"
+    $listed = @($result.Data.complaints | Where-Object { $_.complaintId -eq $complaintId })
+    Assert-Equal $listed.Count 1 "Complaint is in the open list"
+
+    $result = Invoke-ApiRequest POST "/api/admin/complaints/$complaintId/refund"
+    Assert-Equal $result.StatusCode 400 "Refund needs a note"
+    $result = Invoke-ApiRequest POST "/api/admin/complaints/$complaintId/refund" @{ note = "Confirmed impersonation scam" }
+    Assert-Equal $result.StatusCode 200 "Administrator refunds the complaint"
+    Assert-Equal $result.Data.complaint.status "refunded" "Complaint marked refunded"
+    $result = Invoke-ApiRequest POST "/api/admin/complaints/$complaintId/reject" @{ note = "x" }
+    Assert-Equal $result.StatusCode 409 "Resolved complaint cannot be resolved again"
+
+    $script:authToken = $ringTokens.one
+    $result = Invoke-ApiRequest GET "/api/accounts/me"
+    Assert-Equal ([long]$result.Data.account.balancePaise) ($oneBalanceBefore + 10000) "Victim receives the refund"
+    $result = Invoke-ApiRequest GET "/api/complaints/mine"
+    Assert-Equal @($result.Data.complaints)[0].status "refunded" "Customer sees the refund"
+
+    $script:authToken = $ringTokens.two
+    $result = Invoke-ApiRequest GET "/api/admin/audit"
+    Assert-Equal $result.StatusCode 403 "Customer cannot read the audit log"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest GET "/api/admin/audit?limit=200"
+    Assert-Equal $result.StatusCode 200 "Administrator reads the audit log"
+    $actions = @($result.Data.entries | ForEach-Object { $_.action })
+    foreach ($action in @("payment.approved", "payment.rejected", "payment.cancelled",
+                          "account.frozen", "account.unfrozen", "complaint.filed",
+                          "complaint.refunded", "account.blacklisted")) {
+        Assert-True ($actions -contains $action) "Audit log records $action"
+    }
 
     $script:authToken = $adminToken
     $result = Invoke-ApiRequest GET "/api/admin/ledger/reconcile"

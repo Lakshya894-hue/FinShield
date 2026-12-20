@@ -1,5 +1,5 @@
-// Milestone 31-32: payment and fraud-network persistence tests against a
-// real database.
+// Milestone 31-33: payment, fraud-network and fraud-operations persistence
+// tests against a real database.
 // Uses FINSHIELD_DB_NAME (set to finshield_auth_test_db by CTest).
 
 #include "finshield/database/database.hpp"
@@ -463,6 +463,267 @@ void testVerifiedMerchants() {
           "A missing account cannot be verified.");
 }
 
+
+// ---------------- Fraud operations (Milestone 33) ----------------
+
+void testApproveHeldPayment() {
+    Database database(config());
+    const std::string tag = runTag();
+    const auto alice = createAccount(database, "apA" + tag + "@test", 10'000);
+    const auto bob = createAccount(database, "apB" + tag + "@test", 0);
+
+    const auto payment = makePayment(alice.accountId, bob.accountId, 3'000, TxnStatus::Pending);
+    check(database.executePayment(payment, {}) == PaymentStatus::HeldForReview, "Payment held.");
+
+    const auto queue = database.loadHeldPayments(500);
+    check(std::any_of(queue.begin(), queue.end(), [&](const HeldPayment& held) {
+              return held.transaction.id == payment.id && held.senderUpiId == alice.upiId;
+          }),
+          "Held payment appears in the review queue.");
+
+    Transaction decided;
+    check(database.decideHeldPayment(payment.id, ReviewDecision::Approved, std::nullopt,
+                                     "Customer confirmed by phone", std::nullopt, decided) ==
+              ReviewResult::Done,
+          "Approval succeeds.");
+    check(decided.status == TxnStatus::Success, "Approved payment is successful.");
+    check(balanceOf(database, alice.accountId) == 7'000, "Approval debits the sender.");
+    check(balanceOf(database, bob.accountId) == 3'000, "Approval credits the receiver.");
+
+    check(database.decideHeldPayment(payment.id, ReviewDecision::Rejected, std::nullopt,
+                                     "", std::nullopt, decided) == ReviewResult::NotPending,
+          "A decided payment cannot be decided again.");
+
+    const auto history = database.loadAccountTransactions(alice.accountId, 5);
+    check(!history.empty() && history[0].reviewDecision == std::optional<std::string>("approved"),
+          "History shows the review decision.");
+
+    check(database.decideHeldPayment(987654321012345ULL, ReviewDecision::Approved, std::nullopt,
+                                     "", std::nullopt, decided) == ReviewResult::NotFound,
+          "Unknown payment is not found.");
+}
+
+void testApprovalNeedsFunds() {
+    Database database(config());
+    const std::string tag = runTag();
+    const auto alice = createAccount(database, "afA" + tag + "@test", 5'000);
+    const auto bob = createAccount(database, "afB" + tag + "@test", 0);
+    const auto carol = createAccount(database, "afC" + tag + "@test", 0);
+
+    const auto held = makePayment(alice.accountId, bob.accountId, 4'000, TxnStatus::Pending);
+    check(database.executePayment(held, {}) == PaymentStatus::HeldForReview, "Payment held.");
+
+    // Alice spends the money while the payment waits.
+    check(database.executePayment(
+              makePayment(alice.accountId, carol.accountId, 3'000, TxnStatus::Success), {}) ==
+              PaymentStatus::Completed,
+          "Other payment completes.");
+
+    Transaction decided;
+    check(database.decideHeldPayment(held.id, ReviewDecision::Approved, std::nullopt, "",
+                                     std::nullopt, decided) == ReviewResult::InsufficientFunds,
+          "Approval is refused when the sender can no longer pay.");
+    check(balanceOf(database, bob.accountId) == 0, "Nothing moved.");
+}
+
+void testRejectAndCancel() {
+    Database database(config());
+    const std::string tag = runTag();
+    const auto alice = createAccount(database, "rcA" + tag + "@test", 10'000);
+    const auto bob = createAccount(database, "rcB" + tag + "@test", 0);
+
+    const auto first = makePayment(alice.accountId, bob.accountId, 1'000, TxnStatus::Pending);
+    const auto second = makePayment(alice.accountId, bob.accountId, 2'000, TxnStatus::Pending);
+    database.executePayment(first, {});
+    database.executePayment(second, {});
+
+    Transaction decided;
+    check(database.decideHeldPayment(first.id, ReviewDecision::Rejected, std::nullopt,
+                                     "Mule pattern", std::nullopt, decided) == ReviewResult::Done &&
+              decided.status == TxnStatus::Failed,
+          "Rejection marks the payment failed.");
+
+    check(database.decideHeldPayment(second.id, ReviewDecision::Cancelled, std::nullopt, "",
+                                     bob.accountId, decided) == ReviewResult::NotOwner,
+          "Only the sender can cancel.");
+    check(database.decideHeldPayment(second.id, ReviewDecision::Cancelled, std::nullopt, "",
+                                     alice.accountId, decided) == ReviewResult::Done,
+          "Sender cancels their held payment.");
+
+    check(balanceOf(database, alice.accountId) == 10'000, "No money moved.");
+
+    const auto usage = database.loadPaymentUsage(alice.accountId);
+    check(usage.countLast24Hours == 0, "Rejected and cancelled payments do not use limits.");
+}
+
+void testExpiry() {
+    Database database(config());
+    const std::string tag = runTag();
+    const auto alice = createAccount(database, "exA" + tag + "@test", 10'000);
+    const auto bob = createAccount(database, "exB" + tag + "@test", 0);
+
+    auto old = makePayment(alice.accountId, bob.accountId, 1'000, TxnStatus::Pending);
+    old.timestamp -= std::chrono::hours(25);
+    const auto fresh = makePayment(alice.accountId, bob.accountId, 1'500, TxnStatus::Pending);
+    database.executePayment(old, {});
+    database.executePayment(fresh, {});
+
+    const auto expired = database.expireHeldPayments(24);
+    check(std::any_of(expired.begin(), expired.end(),
+                      [&](const Transaction& item) { return item.id == old.id; }),
+          "Payment held for over 24 hours expires.");
+    check(std::none_of(expired.begin(), expired.end(),
+                       [&](const Transaction& item) { return item.id == fresh.id; }),
+          "Recent held payment does not expire.");
+
+    const auto stored = database.findTransactionById(old.id);
+    check(stored.has_value() && stored->status == TxnStatus::Failed, "Expired payment is failed.");
+}
+
+void testFreeze() {
+    Database database(config());
+    const std::string tag = runTag();
+    const auto alice = createAccount(database, "fzA" + tag + "@test", 10'000);
+    const auto bob = createAccount(database, "fzB" + tag + "@test", 10'000);
+
+    const auto held = makePayment(alice.accountId, bob.accountId, 1'000, TxnStatus::Pending);
+    database.executePayment(held, {});
+
+    check(database.freezeAccount(alice.accountId, "Suspected mule", std::nullopt) ==
+              FreezeResult::Done,
+          "Account frozen.");
+    check(database.freezeAccount(alice.accountId, "Again", std::nullopt) == FreezeResult::NoChange,
+          "Freezing twice changes nothing.");
+    check(database.freezeAccount(987654321098765ULL, "x", std::nullopt) == FreezeResult::NotFound,
+          "Unknown account cannot be frozen.");
+
+    const auto controls = database.loadAccountControls(alice.accountId);
+    check(controls.frozen && controls.freezeReason == "Suspected mule", "Freeze is stored.");
+
+    check(database.executePayment(
+              makePayment(alice.accountId, bob.accountId, 100, TxnStatus::Success), {}) ==
+              PaymentStatus::SenderFrozen,
+          "Frozen account cannot send.");
+    check(database.executePayment(
+              makePayment(bob.accountId, alice.accountId, 100, TxnStatus::Success), {}) ==
+              PaymentStatus::ReceiverFrozen,
+          "Frozen account cannot receive.");
+
+    Transaction decided;
+    check(database.decideHeldPayment(held.id, ReviewDecision::Approved, std::nullopt, "",
+                                     std::nullopt, decided) == ReviewResult::SenderFrozen,
+          "Held payment from a frozen account cannot be approved.");
+
+    check(database.unfreezeAccount(alice.accountId, "Cleared", std::nullopt) == FreezeResult::Done,
+          "Account unfrozen.");
+    check(database.unfreezeAccount(alice.accountId, "", std::nullopt) == FreezeResult::NoChange,
+          "Unfreezing twice changes nothing.");
+    check(database.executePayment(
+              makePayment(alice.accountId, bob.accountId, 100, TxnStatus::Success), {}) ==
+              PaymentStatus::Completed,
+          "Unfrozen account can send again.");
+}
+
+void testComplaintRefund() {
+    Database database(config());
+    const std::string tag = runTag();
+    const auto victim = createAccount(database, "cvV" + tag + "@test", 10'000);
+    const auto fraudster = createAccount(database, "cvF" + tag + "@test", 0);
+    const auto other = createAccount(database, "cvO" + tag + "@test", 0);
+
+    const auto payment = makePayment(victim.accountId, fraudster.accountId, 5'000, TxnStatus::Success);
+    database.executePayment(payment, {});
+
+    FraudComplaint complaint;
+    check(database.fileComplaint(payment.id, std::nullopt, fraudster.accountId, "Scam", 30,
+                                 complaint) == ComplaintResult::NotOwner,
+          "Only the sender can report a payment.");
+    check(database.fileComplaint(payment.id, std::nullopt, victim.accountId,
+                                 "Caller posing as bank asked me to pay", 30, complaint) ==
+              ComplaintResult::Filed,
+          "Victim files a complaint.");
+    check(complaint.status == "open" && complaint.lien == 5'000, "Full amount placed under lien.");
+    check(database.loadAccountControls(fraudster.accountId).lien == 5'000, "Lien on receiver.");
+    check(database.fileComplaint(payment.id, std::nullopt, victim.accountId, "Again", 30,
+                                 complaint) == ComplaintResult::AlreadyReported,
+          "A payment can be reported once.");
+
+    check(database.executePayment(
+              makePayment(fraudster.accountId, other.accountId, 1'000, TxnStatus::Success), {}) ==
+              PaymentStatus::InsufficientFunds,
+          "Money under lien cannot be moved on.");
+
+    check(database.resolveComplaint(complaint.complaintId, true, std::nullopt, "Confirmed fraud",
+                                    complaint) == ComplaintDecisionResult::Done,
+          "Complaint refunded.");
+    check(complaint.status == "refunded" && complaint.refunded == 5'000, "Refund recorded.");
+    check(balanceOf(database, victim.accountId) == 10'000, "Victim got the money back.");
+    check(balanceOf(database, fraudster.accountId) == 0, "Money taken from the receiver.");
+    check(database.loadAccountControls(fraudster.accountId).lien == 0, "Lien cleared.");
+
+    const auto stored = database.findTransactionById(payment.id);
+    check(stored.has_value() && stored->status == TxnStatus::Reversed,
+          "Fully refunded payment is reversed.");
+
+    check(database.resolveComplaint(complaint.complaintId, false, std::nullopt, "", complaint) ==
+              ComplaintDecisionResult::NotOpen,
+          "A resolved complaint cannot be resolved again.");
+
+    const auto mine = database.loadComplaints(false, victim.accountId, 10);
+    check(mine.size() == 1 && mine[0].receiverUpiId == fraudster.upiId,
+          "Sender sees their complaint.");
+}
+
+void testComplaintPartialLienAndReject() {
+    Database database(config());
+    const std::string tag = runTag();
+    const auto victim = createAccount(database, "cpV" + tag + "@test", 10'000);
+    const auto mule = createAccount(database, "cpM" + tag + "@test", 0);
+    const auto next = createAccount(database, "cpN" + tag + "@test", 0);
+
+    const auto payment = makePayment(victim.accountId, mule.accountId, 5'000, TxnStatus::Success);
+    database.executePayment(payment, {});
+    // The mule forwards most of it before the victim reports.
+    database.executePayment(makePayment(mule.accountId, next.accountId, 4'000, TxnStatus::Success), {});
+
+    FraudComplaint complaint;
+    check(database.fileComplaint(payment.id, std::nullopt, victim.accountId, "Fake refund call",
+                                 30, complaint) == ComplaintResult::Filed,
+          "Complaint filed.");
+    check(complaint.lien == 1'000, "Only the money still there can be held.");
+
+    const auto held = makePayment(victim.accountId, mule.accountId, 100, TxnStatus::Pending);
+    database.executePayment(held, {});
+    FraudComplaint ignored;
+    check(database.fileComplaint(held.id, std::nullopt, victim.accountId, "x", 30, ignored) ==
+              ComplaintResult::NotCompleted,
+          "A held payment cannot be reported.");
+
+    check(database.resolveComplaint(complaint.complaintId, false, std::nullopt, "Genuine purchase",
+                                    complaint) == ComplaintDecisionResult::Done &&
+              complaint.status == "rejected",
+          "Complaint rejected.");
+    check(database.loadAccountControls(mule.accountId).lien == 0, "Lien released.");
+    check(balanceOf(database, mule.accountId) == 1'000, "Rejected complaint moves no money.");
+}
+
+void testAuditAndDashboard() {
+    Database database(config());
+    const std::string tag = runTag();
+
+    database.recordAudit(std::nullopt, "test.action", "test", tag, "Audit test entry");
+
+    const auto log = database.loadAuditLog(50);
+    check(std::any_of(log.begin(), log.end(), [&](const AuditEntry& entry) {
+              return entry.action == "test.action" && entry.targetId == tag;
+          }),
+          "Audit entry is listed.");
+
+    const auto dashboard = database.loadFraudDashboard();
+    check(dashboard.hourly.size() == 24, "Dashboard has 24 hourly buckets.");
+    check(dashboard.paymentsLast24Hours > 0, "Dashboard counts recent payments.");
+}
+
 void testLedgerBalances() {
     Database database(config());
 
@@ -490,6 +751,14 @@ int main() {
         {"UPI PIN lockout", testPinLockout},
         {"Account devices", testAccountDevices},
         {"Verified merchants", testVerifiedMerchants},
+        {"Approve a held payment", testApproveHeldPayment},
+        {"Approval needs funds", testApprovalNeedsFunds},
+        {"Reject and cancel", testRejectAndCancel},
+        {"Held payments expire", testExpiry},
+        {"Account freeze", testFreeze},
+        {"Fraud complaint refund", testComplaintRefund},
+        {"Partial lien and rejected complaint", testComplaintPartialLienAndReject},
+        {"Audit log and dashboard", testAuditAndDashboard},
         {"Ledger balances", testLedgerBalances}
     };
 

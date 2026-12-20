@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -2255,6 +2256,9 @@ PaymentStatus Database::executePayment(
         // (A->B and B->A) cannot deadlock.
         Paise senderBalance = 0;
         Paise receiverBalance = 0;
+        Paise senderLien = 0;
+        bool senderFrozen = false;
+        bool receiverFrozen = false;
         int lockedRows = 0;
 
         {
@@ -2262,7 +2266,8 @@ PaymentStatus Database::executePayment(
 
             prepareStatement(
                 statement.get(),
-                "SELECT account_id, upi_id, full_name, balance_paise "
+                "SELECT account_id, upi_id, full_name, balance_paise, "
+                "lien_paise, frozen_at IS NOT NULL "
                 "FROM accounts WHERE account_id IN (?, ?) "
                 "ORDER BY account_id FOR UPDATE",
                 "account lock"
@@ -2289,9 +2294,11 @@ PaymentStatus Database::executePayment(
             unsigned long upiLength = 0;
             unsigned long nameLength = 0;
             long long balance = 0;
-            my_bool isNull[4]{};
+            long long lien = 0;
+            long long frozen = 0;
+            my_bool isNull[6]{};
 
-            MYSQL_BIND results[4]{};
+            MYSQL_BIND results[6]{};
             bindUnsigned(results[0], accountId);
             results[0].is_null = &isNull[0];
             results[1].buffer_type = MYSQL_TYPE_STRING;
@@ -2306,6 +2313,10 @@ PaymentStatus Database::executePayment(
             results[2].is_null = &isNull[2];
             bindSigned(results[3], balance);
             results[3].is_null = &isNull[3];
+            bindSigned(results[4], lien);
+            results[4].is_null = &isNull[4];
+            bindSigned(results[5], frozen);
+            results[5].is_null = &isNull[5];
 
             if (mysql_stmt_bind_result(statement.get(), results) != 0 ||
                 mysql_stmt_store_result(statement.get()) != 0) {
@@ -2325,9 +2336,12 @@ PaymentStatus Database::executePayment(
 
                 if (accountId == transaction.senderId) {
                     senderBalance = static_cast<Paise>(balance);
+                    senderLien = static_cast<Paise>(lien);
+                    senderFrozen = frozen != 0;
                 }
                 else if (accountId == transaction.receiverId) {
                     receiverBalance = static_cast<Paise>(balance);
+                    receiverFrozen = frozen != 0;
                 }
 
                 ++lockedRows;
@@ -2338,9 +2352,21 @@ PaymentStatus Database::executePayment(
             throw std::invalid_argument("Payment account was not found.");
         }
 
+        // Frozen accounts can neither send nor receive (Milestone 33).
+        if (senderFrozen) {
+            mysql_rollback(connection_);
+            return PaymentStatus::SenderFrozen;
+        }
+
+        if (receiverFrozen) {
+            mysql_rollback(connection_);
+            return PaymentStatus::ReceiverFrozen;
+        }
+
         // Funds are checked for every payment, including ones that will be
         // held: a held payment must still be payable when it is approved.
-        if (senderBalance < transaction.amount) {
+        // Money under a lien cannot be spent.
+        if (senderBalance - senderLien < transaction.amount) {
             mysql_rollback(connection_);
             return PaymentStatus::InsufficientFunds;
         }
@@ -2441,7 +2467,9 @@ std::vector<AccountTransaction> Database::loadAccountTransactions(
     // UNION ALL lets each half use its own index (sender / receiver).
     prepareStatement(
         statement.get(),
-        "SELECT * FROM ("
+        "SELECT h.transaction_id, h.outgoing, h.counterparty, h.amount_paise, "
+        "       h.status, h.occurred_at, r.decision, c.status FROM ("
+        " SELECT * FROM ("
         "  SELECT t.transaction_id, 1 AS outgoing, t.receiver_id AS counterparty, "
         "         t.amount_paise, t.status, t.occurred_at "
         "  FROM transactions t WHERE t.sender_id = ? "
@@ -2449,8 +2477,12 @@ std::vector<AccountTransaction> Database::loadAccountTransactions(
         "  SELECT t.transaction_id, 0 AS outgoing, t.sender_id AS counterparty, "
         "         t.amount_paise, t.status, t.occurred_at "
         "  FROM transactions t WHERE t.receiver_id = ? "
-        ") history "
-        "ORDER BY occurred_at DESC, transaction_id DESC LIMIT ?",
+        " ) history "
+        " ORDER BY occurred_at DESC, transaction_id DESC LIMIT ?"
+        ") h "
+        "LEFT JOIN payment_reviews r ON r.transaction_id = h.transaction_id "
+        "LEFT JOIN fraud_complaints c ON c.transaction_id = h.transaction_id "
+        "ORDER BY h.occurred_at DESC, h.transaction_id DESC",
         "account history"
     );
 
@@ -2478,8 +2510,13 @@ std::vector<AccountTransaction> Database::loadAccountTransactions(
     char statusBuffer[16]{};
     unsigned long statusLength = 0;
     MYSQL_TIME occurredAt{};
+    char decisionBuffer[16]{};
+    unsigned long decisionLength = 0;
+    char complaintBuffer[16]{};
+    unsigned long complaintLength = 0;
+    my_bool extraNull[2]{};
 
-    MYSQL_BIND results[6]{};
+    MYSQL_BIND results[8]{};
     bindUnsigned(results[0], transactionId);
     bindSigned(results[1], outgoing);
     bindUnsigned(results[2], counterparty);
@@ -2491,6 +2528,16 @@ std::vector<AccountTransaction> Database::loadAccountTransactions(
     results[5].buffer_type = MYSQL_TYPE_DATETIME;
     results[5].buffer = &occurredAt;
     results[5].buffer_length = sizeof(MYSQL_TIME);
+    results[6].buffer_type = MYSQL_TYPE_STRING;
+    results[6].buffer = decisionBuffer;
+    results[6].buffer_length = sizeof(decisionBuffer);
+    results[6].length = &decisionLength;
+    results[6].is_null = &extraNull[0];
+    results[7].buffer_type = MYSQL_TYPE_STRING;
+    results[7].buffer = complaintBuffer;
+    results[7].buffer_length = sizeof(complaintBuffer);
+    results[7].length = &complaintLength;
+    results[7].is_null = &extraNull[1];
 
     if (mysql_stmt_bind_result(statement.get(), results) != 0 ||
         mysql_stmt_store_result(statement.get()) != 0) {
@@ -2517,6 +2564,13 @@ std::vector<AccountTransaction> Database::loadAccountTransactions(
         item.amount = static_cast<Paise>(amount);
         item.status = statusFromString(std::string(statusBuffer, statusLength));
         item.occurredAt = fromMysqlDateTime(occurredAt);
+
+        if (!extraNull[0] && decisionLength < sizeof(decisionBuffer)) {
+            item.reviewDecision = std::string(decisionBuffer, decisionLength);
+        }
+        if (!extraNull[1] && complaintLength < sizeof(complaintBuffer)) {
+            item.complaintStatus = std::string(complaintBuffer, complaintLength);
+        }
 
         history.push_back(std::move(item));
     }
@@ -3003,6 +3057,1160 @@ std::vector<std::string> Database::loadVerifiedMerchantUpiIds() const {
     }
 
     return merchants;
+}
+
+// =====================================================
+// Fraud operations (Milestone 33)
+// =====================================================
+
+namespace {
+
+// Text-protocol helpers. SQL passed to queryRows contains only numbers the
+// code formats itself (IDs, limits, hours) and fixed enum words, never
+// user text; user text always goes through executeWrite's prepared
+// statements.
+
+using Row = std::vector<std::optional<std::string>>;
+
+std::vector<Row> queryRows(MYSQL* connection, const std::string& sql) {
+    if (mysql_real_query(connection, sql.data(),
+            static_cast<unsigned long>(sql.size())) != 0) {
+        throw std::runtime_error(
+            std::string("Query failed: ") + mysql_error(connection)
+        );
+    }
+
+    MYSQL_RES* result = mysql_store_result(connection);
+    if (result == nullptr) {
+        if (mysql_field_count(connection) == 0) {
+            return {};
+        }
+        throw std::runtime_error(
+            std::string("Reading query result failed: ") + mysql_error(connection)
+        );
+    }
+
+    const unsigned int columns = mysql_num_fields(result);
+    std::vector<Row> rows;
+
+    while (MYSQL_ROW values = mysql_fetch_row(result)) {
+        const unsigned long* lengths = mysql_fetch_lengths(result);
+        Row row;
+        row.reserve(columns);
+        for (unsigned int column = 0; column < columns; ++column) {
+            if (values[column] == nullptr) {
+                row.emplace_back(std::nullopt);
+            }
+            else {
+                row.emplace_back(std::string(values[column], lengths[column]));
+            }
+        }
+        rows.push_back(std::move(row));
+    }
+
+    mysql_free_result(result);
+    return rows;
+}
+
+std::uint64_t asUnsigned(const std::optional<std::string>& value) {
+    if (!value.has_value() || value->empty()) {
+        return 0;
+    }
+    return std::stoull(*value);
+}
+
+long long asSigned(const std::optional<std::string>& value) {
+    if (!value.has_value() || value->empty()) {
+        return 0;
+    }
+    return std::stoll(*value);
+}
+
+std::string asText(const std::optional<std::string>& value) {
+    return value.value_or("");
+}
+
+// "YYYY-MM-DD HH:MM:SS[.fff]" (UTC) to a Timestamp.
+Timestamp asTime(const std::optional<std::string>& value) {
+    if (!value.has_value()) {
+        throw std::runtime_error("Unexpected NULL time.");
+    }
+
+    MYSQL_TIME parsed{};
+    unsigned int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    unsigned long fraction = 0;
+    char fractionText[8]{};
+
+    const int fields = std::sscanf(
+        value->c_str(), "%u-%u-%u %u:%u:%u.%6[0-9]",
+        &year, &month, &day, &hour, &minute, &second, fractionText
+    );
+
+    if (fields < 6) {
+        throw std::runtime_error("Invalid time value: " + *value);
+    }
+
+    if (fields == 7) {
+        std::string digits(fractionText);
+        digits.resize(6, '0');
+        fraction = std::stoul(digits);
+    }
+
+    parsed.year = year;
+    parsed.month = month;
+    parsed.day = day;
+    parsed.hour = hour;
+    parsed.minute = minute;
+    parsed.second = second;
+    parsed.second_part = fraction;
+    parsed.time_type = MYSQL_TIMESTAMP_DATETIME;
+
+    return fromMysqlDateTime(parsed);
+}
+
+std::optional<Timestamp> asOptionalTime(const std::optional<std::string>& value) {
+    if (!value.has_value()) {
+        return std::nullopt;
+    }
+    return asTime(value);
+}
+
+struct Param {
+    enum class Kind { Unsigned, Signed, Text, Null };
+
+    Kind kind = Kind::Null;
+    unsigned long long unsignedValue = 0;
+    long long signedValue = 0;
+    std::string text;
+
+    static Param of(unsigned long long value) {
+        Param param;
+        param.kind = Kind::Unsigned;
+        param.unsignedValue = value;
+        return param;
+    }
+
+    static Param ofSigned(long long value) {
+        Param param;
+        param.kind = Kind::Signed;
+        param.signedValue = value;
+        return param;
+    }
+
+    static Param of(const std::string& value) {
+        Param param;
+        param.kind = Kind::Text;
+        param.text = value;
+        return param;
+    }
+
+    // Empty text and missing IDs become SQL NULL.
+    static Param textOrNull(const std::string& value) {
+        return value.empty() ? Param{} : of(value);
+    }
+
+    static Param of(std::optional<std::uint64_t> value) {
+        return value.has_value() ? of(static_cast<unsigned long long>(*value)) : Param{};
+    }
+};
+
+struct WriteResult {
+    unsigned long long affectedRows = 0;
+    unsigned long long insertId = 0;
+};
+
+WriteResult executeWrite(
+    MYSQL* connection,
+    const char* sql,
+    std::vector<Param> params,
+    const char* what
+) {
+    StatementGuard statement(connection);
+    prepareStatement(statement.get(), sql, what);
+
+    std::vector<MYSQL_BIND> binds(params.size());
+    std::vector<unsigned long> lengths(params.size());
+
+    for (std::size_t index = 0; index < params.size(); ++index) {
+        Param& param = params[index];
+        switch (param.kind) {
+            case Param::Kind::Unsigned:
+                bindUnsigned(binds[index], param.unsignedValue);
+                break;
+            case Param::Kind::Signed:
+                bindSigned(binds[index], param.signedValue);
+                break;
+            case Param::Kind::Text:
+                bindString(binds[index], param.text, lengths[index]);
+                break;
+            case Param::Kind::Null:
+                binds[index].buffer_type = MYSQL_TYPE_NULL;
+                break;
+        }
+    }
+
+    if (!binds.empty() &&
+        mysql_stmt_bind_param(statement.get(), binds.data()) != 0) {
+        checkStatement(statement.get(), std::string("Binding ") + what + " failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), std::string("Executing ") + what + " failed");
+    }
+
+    WriteResult result;
+    result.affectedRows = mysql_stmt_affected_rows(statement.get());
+    result.insertId = mysql_stmt_insert_id(statement.get());
+    return result;
+}
+
+void insertAudit(
+    MYSQL* connection,
+    std::optional<std::uint64_t> actorUserId,
+    const std::string& action,
+    const std::string& targetType,
+    const std::string& targetId,
+    const std::string& details
+) {
+    executeWrite(
+        connection,
+        "INSERT INTO admin_audit_log "
+        "(actor_user_id, action, target_type, target_id, details, created_at) "
+        "VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(3))",
+        {
+            Param::of(actorUserId),
+            Param::of(action),
+            Param::of(targetType),
+            Param::of(targetId),
+            Param::textOrNull(details.substr(0, 500))
+        },
+        "audit entry"
+    );
+}
+
+Timestamp nowMilliseconds() {
+    return std::chrono::time_point_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now()
+    );
+}
+
+// Lock two accounts in account-number order (same order as payments, so
+// they cannot deadlock). Returns balance, lien and frozen per account.
+struct LockedAccount {
+    Paise balance = 0;
+    Paise lien = 0;
+    bool frozen = false;
+};
+
+std::pair<LockedAccount, LockedAccount> lockAccountPair(
+    MYSQL* connection,
+    AccountId first,
+    AccountId second
+) {
+    const auto rows = queryRows(
+        connection,
+        "SELECT account_id, balance_paise, lien_paise, frozen_at IS NOT NULL "
+        "FROM accounts WHERE account_id IN (" + std::to_string(first) + ", " +
+        std::to_string(second) + ") ORDER BY account_id FOR UPDATE"
+    );
+
+    std::optional<LockedAccount> firstAccount;
+    std::optional<LockedAccount> secondAccount;
+
+    for (const auto& row : rows) {
+        LockedAccount account;
+        account.balance = static_cast<Paise>(asSigned(row[1]));
+        account.lien = static_cast<Paise>(asSigned(row[2]));
+        account.frozen = asSigned(row[3]) != 0;
+
+        const auto id = static_cast<AccountId>(asUnsigned(row[0]));
+        if (id == first) {
+            firstAccount = account;
+        }
+        if (id == second) {
+            secondAccount = account;
+        }
+    }
+
+    if (!firstAccount || !secondAccount) {
+        throw std::runtime_error("Payment account was not found.");
+    }
+
+    return {*firstAccount, *secondAccount};
+}
+
+const char* decisionCode(ReviewDecision decision) {
+    switch (decision) {
+        case ReviewDecision::Approved:  return "approved";
+        case ReviewDecision::Rejected:  return "rejected";
+        case ReviewDecision::Expired:   return "expired";
+        case ReviewDecision::Cancelled: return "cancelled";
+    }
+    return "rejected";
+}
+
+// Rolls back unless commit() was called.
+class TransactionScope {
+public:
+    explicit TransactionScope(MYSQL* connection) : connection_(connection) {
+        runSimpleQuery(connection_, "START TRANSACTION");
+    }
+
+    ~TransactionScope() {
+        if (!committed_) {
+            mysql_rollback(connection_);
+        }
+    }
+
+    TransactionScope(const TransactionScope&) = delete;
+    TransactionScope& operator=(const TransactionScope&) = delete;
+
+    void commit() {
+        commitOrThrow(connection_);
+        committed_ = true;
+    }
+
+private:
+    MYSQL* connection_;
+    bool committed_ = false;
+};
+
+const char* complaintColumns =
+    "SELECT c.complaint_id, c.transaction_id, t.sender_id, t.receiver_id, "
+    "s.upi_id, r.upi_id, r.full_name, t.amount_paise, c.description, c.status, "
+    "c.lien_paise, c.refunded_paise, c.created_at, c.resolved_at, c.resolution_note "
+    "FROM fraud_complaints c "
+    "JOIN transactions t ON t.transaction_id = c.transaction_id "
+    "JOIN accounts s ON s.account_id = t.sender_id "
+    "JOIN accounts r ON r.account_id = t.receiver_id ";
+
+FraudComplaint complaintFromRow(const Row& row) {
+    FraudComplaint complaint;
+    complaint.complaintId = asUnsigned(row[0]);
+    complaint.transactionId = static_cast<TxnId>(asUnsigned(row[1]));
+    complaint.senderAccountId = static_cast<AccountId>(asUnsigned(row[2]));
+    complaint.receiverAccountId = static_cast<AccountId>(asUnsigned(row[3]));
+    complaint.senderUpiId = asText(row[4]);
+    complaint.receiverUpiId = asText(row[5]);
+    complaint.receiverName = asText(row[6]);
+    complaint.amount = static_cast<Paise>(asSigned(row[7]));
+    complaint.description = asText(row[8]);
+    complaint.status = asText(row[9]);
+    complaint.lien = static_cast<Paise>(asSigned(row[10]));
+    complaint.refunded = static_cast<Paise>(asSigned(row[11]));
+    complaint.createdAt = asTime(row[12]);
+    complaint.resolvedAt = asOptionalTime(row[13]);
+    complaint.resolutionNote = asText(row[14]);
+    return complaint;
+}
+
+std::optional<FraudComplaint> loadComplaintById(MYSQL* connection, std::uint64_t id) {
+    const auto rows = queryRows(
+        connection,
+        std::string(complaintColumns) + "WHERE c.complaint_id = " + std::to_string(id)
+    );
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+    return complaintFromRow(rows.front());
+}
+
+} // namespace
+
+std::optional<Transaction> Database::findTransactionById(TxnId transactionId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    const auto rows = queryRows(
+        connection_,
+        "SELECT transaction_id, sender_id, receiver_id, amount_paise, status, "
+        "occurred_at, idempotency_key FROM transactions WHERE transaction_id = " +
+        std::to_string(transactionId)
+    );
+
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+
+    const Row& row = rows.front();
+    Transaction transaction;
+    transaction.id = static_cast<TxnId>(asUnsigned(row[0]));
+    transaction.senderId = static_cast<AccountId>(asUnsigned(row[1]));
+    transaction.receiverId = static_cast<AccountId>(asUnsigned(row[2]));
+    transaction.amount = static_cast<Paise>(asSigned(row[3]));
+    transaction.status = statusFromString(asText(row[4]));
+    transaction.timestamp = asTime(row[5]);
+    transaction.idempotencyKey = asText(row[6]);
+    return transaction;
+}
+
+std::vector<HeldPayment> Database::loadHeldPayments(std::size_t limit) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (limit == 0 || limit > 500) {
+        throw std::invalid_argument("Limit must be 1-500.");
+    }
+
+    // Highest risk first, then oldest first: the order an analyst works in.
+    const auto rows = queryRows(
+        connection_,
+        "SELECT t.transaction_id, t.sender_id, t.receiver_id, t.amount_paise, "
+        "t.occurred_at, s.upi_id, s.full_name, r.upi_id, r.full_name, "
+        "COALESCE(a.risk_score, 0), COALESCE(a.risk_level, 'low') "
+        "FROM transactions t "
+        "JOIN accounts s ON s.account_id = t.sender_id "
+        "JOIN accounts r ON r.account_id = t.receiver_id "
+        "LEFT JOIN fraud_assessments a ON a.transaction_id = t.transaction_id "
+        "WHERE t.status = 'pending' "
+        "ORDER BY COALESCE(a.risk_score, 0) DESC, t.occurred_at ASC, t.transaction_id ASC "
+        "LIMIT " + std::to_string(limit)
+    );
+
+    std::vector<HeldPayment> held;
+    std::string ids;
+
+    for (const auto& row : rows) {
+        HeldPayment payment;
+        payment.transaction.id = static_cast<TxnId>(asUnsigned(row[0]));
+        payment.transaction.senderId = static_cast<AccountId>(asUnsigned(row[1]));
+        payment.transaction.receiverId = static_cast<AccountId>(asUnsigned(row[2]));
+        payment.transaction.amount = static_cast<Paise>(asSigned(row[3]));
+        payment.transaction.timestamp = asTime(row[4]);
+        payment.transaction.status = TxnStatus::Pending;
+        payment.senderUpiId = asText(row[5]);
+        payment.senderName = asText(row[6]);
+        payment.receiverUpiId = asText(row[7]);
+        payment.receiverName = asText(row[8]);
+        payment.riskScore = static_cast<int>(asSigned(row[9]));
+        payment.riskLevel = asText(row[10]);
+
+        ids += (ids.empty() ? "" : ", ") + std::to_string(payment.transaction.id);
+        held.push_back(std::move(payment));
+    }
+
+    if (ids.empty()) {
+        return held;
+    }
+
+    const auto hits = queryRows(
+        connection_,
+        "SELECT transaction_id, rule_code, risk_points, description "
+        "FROM fraud_rule_hits WHERE transaction_id IN (" + ids + ") "
+        "ORDER BY risk_points DESC, rule_code ASC"
+    );
+
+    for (const auto& hit : hits) {
+        const auto id = static_cast<TxnId>(asUnsigned(hit[0]));
+        for (auto& payment : held) {
+            if (payment.transaction.id == id) {
+                payment.rules.push_back({
+                    asText(hit[1]),
+                    static_cast<int>(asSigned(hit[2])),
+                    asText(hit[3])
+                });
+                break;
+            }
+        }
+    }
+
+    return held;
+}
+
+ReviewResult Database::decideHeldPayment(
+    TxnId transactionId,
+    ReviewDecision decision,
+    std::optional<std::uint64_t> actorUserId,
+    const std::string& note,
+    std::optional<AccountId> requiredSender,
+    Transaction& decided
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (transactionId == 0 || note.size() > 500) {
+        throw std::invalid_argument("Invalid transaction ID or note (at most 500 bytes).");
+    }
+
+    TransactionScope scope(connection_);
+
+    const auto rows = queryRows(
+        connection_,
+        "SELECT sender_id, receiver_id, amount_paise, status, occurred_at, "
+        "idempotency_key FROM transactions WHERE transaction_id = " +
+        std::to_string(transactionId) + " FOR UPDATE"
+    );
+
+    if (rows.empty()) {
+        return ReviewResult::NotFound;
+    }
+
+    Transaction transaction;
+    transaction.id = transactionId;
+    transaction.senderId = static_cast<AccountId>(asUnsigned(rows[0][0]));
+    transaction.receiverId = static_cast<AccountId>(asUnsigned(rows[0][1]));
+    transaction.amount = static_cast<Paise>(asSigned(rows[0][2]));
+    transaction.status = statusFromString(asText(rows[0][3]));
+    transaction.timestamp = asTime(rows[0][4]);
+    transaction.idempotencyKey = asText(rows[0][5]);
+
+    if (requiredSender.has_value() && transaction.senderId != *requiredSender) {
+        return ReviewResult::NotOwner;
+    }
+
+    if (transaction.status != TxnStatus::Pending) {
+        return ReviewResult::NotPending;
+    }
+
+    if (decision == ReviewDecision::Approved) {
+        const auto locked =
+            lockAccountPair(connection_, transaction.senderId, transaction.receiverId);
+        const LockedAccount& sender = locked.first;
+        const LockedAccount& receiver = locked.second;
+
+        if (sender.frozen) {
+            return ReviewResult::SenderFrozen;
+        }
+        if (receiver.frozen) {
+            return ReviewResult::ReceiverFrozen;
+        }
+        if (sender.balance - sender.lien < transaction.amount) {
+            return ReviewResult::InsufficientFunds;
+        }
+        if (receiver.balance > std::numeric_limits<Paise>::max() - transaction.amount) {
+            throw std::overflow_error("Receiver balance would overflow.");
+        }
+
+        const Timestamp now = nowMilliseconds();
+
+        adjustBalance(connection_, transaction.senderId, -transaction.amount);
+        adjustBalance(connection_, transaction.receiverId, transaction.amount);
+
+        insertLedgerEntry(
+            connection_, transaction.senderId, transaction.id, "payment", "debit",
+            transaction.amount, sender.balance - transaction.amount, now
+        );
+        insertLedgerEntry(
+            connection_, transaction.receiverId, transaction.id, "payment", "credit",
+            transaction.amount, receiver.balance + transaction.amount, now
+        );
+
+        transaction.status = TxnStatus::Success;
+    }
+    else {
+        transaction.status = TxnStatus::Failed;
+    }
+
+    executeWrite(
+        connection_,
+        "UPDATE transactions SET status = ? WHERE transaction_id = ?",
+        {Param::of(statusToString(transaction.status)), Param::of(static_cast<unsigned long long>(transactionId))},
+        "transaction status"
+    );
+
+    executeWrite(
+        connection_,
+        "INSERT INTO payment_reviews "
+        "(transaction_id, decision, decided_by_user_id, note, decided_at) "
+        "VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3))",
+        {
+            Param::of(static_cast<unsigned long long>(transactionId)),
+            Param::of(std::string(decisionCode(decision))),
+            Param::of(actorUserId),
+            Param::textOrNull(note)
+        },
+        "payment review"
+    );
+
+    insertAudit(
+        connection_, actorUserId,
+        std::string("payment.") + decisionCode(decision),
+        "transaction", std::to_string(transactionId), note
+    );
+
+    scope.commit();
+    decided = transaction;
+    return ReviewResult::Done;
+}
+
+std::vector<Transaction> Database::expireHeldPayments(unsigned int maxAgeHours) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (maxAgeHours == 0) {
+        throw std::invalid_argument("Expiry age must be positive.");
+    }
+
+    const auto rows = queryRows(
+        connection_,
+        "SELECT transaction_id FROM transactions WHERE status = 'pending' "
+        "AND occurred_at < UTC_TIMESTAMP(3) - INTERVAL " + std::to_string(maxAgeHours) +
+        " HOUR ORDER BY occurred_at LIMIT 500"
+    );
+
+    const std::string note =
+        "Not reviewed within " + std::to_string(maxAgeHours) + " hours.";
+
+    std::vector<Transaction> expired;
+
+    for (const auto& row : rows) {
+        Transaction decided;
+        if (decideHeldPayment(
+                static_cast<TxnId>(asUnsigned(row[0])), ReviewDecision::Expired,
+                std::nullopt, note, std::nullopt, decided) == ReviewResult::Done) {
+            expired.push_back(decided);
+        }
+    }
+
+    return expired;
+}
+
+AccountControls Database::loadAccountControls(AccountId accountId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    const auto rows = queryRows(
+        connection_,
+        "SELECT frozen_at, freeze_reason, lien_paise FROM accounts WHERE account_id = " +
+        std::to_string(accountId)
+    );
+
+    if (rows.empty()) {
+        throw std::invalid_argument("Payment account was not found.");
+    }
+
+    AccountControls controls;
+    controls.frozenAt = asOptionalTime(rows[0][0]);
+    controls.frozen = controls.frozenAt.has_value();
+    controls.freezeReason = asText(rows[0][1]);
+    controls.lien = static_cast<Paise>(asSigned(rows[0][2]));
+    return controls;
+}
+
+FreezeResult Database::freezeAccount(
+    AccountId accountId,
+    const std::string& reason,
+    std::optional<std::uint64_t> actorUserId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (accountId == 0 || reason.empty() || reason.size() > 255) {
+        throw std::invalid_argument("A reason of 1-255 bytes is required.");
+    }
+
+    TransactionScope scope(connection_);
+
+    const auto rows = queryRows(
+        connection_,
+        "SELECT frozen_at IS NOT NULL FROM accounts WHERE account_id = " +
+        std::to_string(accountId) + " FOR UPDATE"
+    );
+
+    if (rows.empty()) {
+        return FreezeResult::NotFound;
+    }
+    if (asSigned(rows[0][0]) != 0) {
+        return FreezeResult::NoChange;
+    }
+
+    executeWrite(
+        connection_,
+        "UPDATE accounts SET frozen_at = UTC_TIMESTAMP(3), freeze_reason = ? "
+        "WHERE account_id = ?",
+        {Param::of(reason), Param::of(static_cast<unsigned long long>(accountId))},
+        "account freeze"
+    );
+
+    insertAudit(connection_, actorUserId, "account.frozen", "account",
+                std::to_string(accountId), reason);
+
+    scope.commit();
+    return FreezeResult::Done;
+}
+
+FreezeResult Database::unfreezeAccount(
+    AccountId accountId,
+    const std::string& note,
+    std::optional<std::uint64_t> actorUserId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (accountId == 0 || note.size() > 500) {
+        throw std::invalid_argument("Invalid account ID or note.");
+    }
+
+    TransactionScope scope(connection_);
+
+    const auto rows = queryRows(
+        connection_,
+        "SELECT frozen_at IS NOT NULL FROM accounts WHERE account_id = " +
+        std::to_string(accountId) + " FOR UPDATE"
+    );
+
+    if (rows.empty()) {
+        return FreezeResult::NotFound;
+    }
+    if (asSigned(rows[0][0]) == 0) {
+        return FreezeResult::NoChange;
+    }
+
+    executeWrite(
+        connection_,
+        "UPDATE accounts SET frozen_at = NULL, freeze_reason = NULL WHERE account_id = ?",
+        {Param::of(static_cast<unsigned long long>(accountId))},
+        "account unfreeze"
+    );
+
+    insertAudit(connection_, actorUserId, "account.unfrozen", "account",
+                std::to_string(accountId), note);
+
+    scope.commit();
+    return FreezeResult::Done;
+}
+
+ComplaintResult Database::fileComplaint(
+    TxnId transactionId,
+    std::optional<std::uint64_t> reporterUserId,
+    AccountId reporterAccountId,
+    const std::string& description,
+    unsigned int maxAgeDays,
+    FraudComplaint& filed
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (transactionId == 0 || reporterAccountId == 0 ||
+        description.empty() || description.size() > 1000 || maxAgeDays == 0) {
+        throw std::invalid_argument("A description of 1-1000 bytes is required.");
+    }
+
+    TransactionScope scope(connection_);
+
+    const auto rows = queryRows(
+        connection_,
+        "SELECT sender_id, receiver_id, amount_paise, status, "
+        "occurred_at < UTC_TIMESTAMP(3) - INTERVAL " + std::to_string(maxAgeDays) +
+        " DAY FROM transactions WHERE transaction_id = " +
+        std::to_string(transactionId) + " FOR UPDATE"
+    );
+
+    if (rows.empty()) {
+        return ComplaintResult::NotFound;
+    }
+
+    const auto senderId = static_cast<AccountId>(asUnsigned(rows[0][0]));
+    const auto receiverId = static_cast<AccountId>(asUnsigned(rows[0][1]));
+    const auto amount = static_cast<Paise>(asSigned(rows[0][2]));
+
+    if (senderId != reporterAccountId) {
+        return ComplaintResult::NotOwner;
+    }
+    if (asText(rows[0][3]) != "success") {
+        return ComplaintResult::NotCompleted;
+    }
+    if (asSigned(rows[0][4]) != 0) {
+        return ComplaintResult::TooOld;
+    }
+
+    if (!queryRows(connection_,
+            "SELECT complaint_id FROM fraud_complaints WHERE transaction_id = " +
+            std::to_string(transactionId)).empty()) {
+        return ComplaintResult::AlreadyReported;
+    }
+
+    // Put a lien on the receiver's money straight away, before it can be
+    // moved on: up to the payment amount, out of what is still available.
+    const auto receiverRows = queryRows(
+        connection_,
+        "SELECT balance_paise, lien_paise FROM accounts WHERE account_id = " +
+        std::to_string(receiverId) + " FOR UPDATE"
+    );
+
+    if (receiverRows.empty()) {
+        throw std::runtime_error("Receiver account was not found.");
+    }
+
+    const Paise available =
+        static_cast<Paise>(asSigned(receiverRows[0][0])) -
+        static_cast<Paise>(asSigned(receiverRows[0][1]));
+    const Paise lien = std::max<Paise>(0, std::min(amount, available));
+
+    if (lien > 0) {
+        executeWrite(
+            connection_,
+            "UPDATE accounts SET lien_paise = lien_paise + ? WHERE account_id = ?",
+            {Param::ofSigned(lien), Param::of(static_cast<unsigned long long>(receiverId))},
+            "lien"
+        );
+    }
+
+    const auto inserted = executeWrite(
+        connection_,
+        "INSERT INTO fraud_complaints "
+        "(transaction_id, reporter_user_id, description, status, lien_paise, created_at) "
+        "VALUES (?, ?, ?, 'open', ?, UTC_TIMESTAMP(3))",
+        {
+            Param::of(static_cast<unsigned long long>(transactionId)),
+            Param::of(reporterUserId),
+            Param::of(description),
+            Param::ofSigned(lien)
+        },
+        "fraud complaint"
+    );
+
+    insertAudit(
+        connection_, reporterUserId, "complaint.filed", "complaint",
+        std::to_string(inserted.insertId),
+        "Transaction " + std::to_string(transactionId) + "; lien " +
+            std::to_string(lien) + " paise on account " + std::to_string(receiverId)
+    );
+
+    const auto complaint = loadComplaintById(connection_, inserted.insertId);
+    scope.commit();
+
+    if (!complaint.has_value()) {
+        throw std::runtime_error("Saved complaint could not be read back.");
+    }
+
+    filed = *complaint;
+    return ComplaintResult::Filed;
+}
+
+ComplaintDecisionResult Database::resolveComplaint(
+    std::uint64_t complaintId,
+    bool refund,
+    std::optional<std::uint64_t> actorUserId,
+    const std::string& note,
+    FraudComplaint& resolved
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (complaintId == 0 || note.size() > 500) {
+        throw std::invalid_argument("Invalid complaint ID or note (at most 500 bytes).");
+    }
+
+    TransactionScope scope(connection_);
+
+    const auto rows = queryRows(
+        connection_,
+        "SELECT c.transaction_id, c.status, c.lien_paise, t.sender_id, "
+        "t.receiver_id, t.amount_paise FROM fraud_complaints c "
+        "JOIN transactions t ON t.transaction_id = c.transaction_id "
+        "WHERE c.complaint_id = " + std::to_string(complaintId) + " FOR UPDATE"
+    );
+
+    if (rows.empty()) {
+        return ComplaintDecisionResult::NotFound;
+    }
+    if (asText(rows[0][1]) != "open") {
+        return ComplaintDecisionResult::NotOpen;
+    }
+
+    const auto transactionId = static_cast<TxnId>(asUnsigned(rows[0][0]));
+    const auto lien = static_cast<Paise>(asSigned(rows[0][2]));
+    const auto senderId = static_cast<AccountId>(asUnsigned(rows[0][3]));
+    const auto receiverId = static_cast<AccountId>(asUnsigned(rows[0][4]));
+    const auto amount = static_cast<Paise>(asSigned(rows[0][5]));
+
+    const auto locked = lockAccountPair(connection_, senderId, receiverId);
+    const LockedAccount& sender = locked.first;
+    const LockedAccount& receiver = locked.second;
+
+    if (refund && lien > 0) {
+        // One statement changes both balance and lien, so the
+        // lien <= balance check holds at every step.
+        executeWrite(
+            connection_,
+            "UPDATE accounts SET balance_paise = balance_paise - ?, "
+            "lien_paise = lien_paise - ? WHERE account_id = ?",
+            {Param::ofSigned(lien), Param::ofSigned(lien),
+             Param::of(static_cast<unsigned long long>(receiverId))},
+            "refund debit"
+        );
+        adjustBalance(connection_, senderId, lien);
+
+        const char* ledgerSql =
+            "INSERT INTO ledger_entries "
+            "(account_id, transaction_id, entry_type, direction, amount_paise, "
+            "balance_after_paise, created_at, complaint_id) "
+            "VALUES (?, NULL, 'refund', ?, ?, ?, UTC_TIMESTAMP(3), ?)";
+
+        executeWrite(connection_, ledgerSql, {
+            Param::of(static_cast<unsigned long long>(receiverId)),
+            Param::of(std::string("debit")),
+            Param::ofSigned(lien),
+            Param::ofSigned(receiver.balance - lien),
+            Param::of(static_cast<unsigned long long>(complaintId))
+        }, "refund ledger debit");
+
+        executeWrite(connection_, ledgerSql, {
+            Param::of(static_cast<unsigned long long>(senderId)),
+            Param::of(std::string("credit")),
+            Param::ofSigned(lien),
+            Param::ofSigned(sender.balance + lien),
+            Param::of(static_cast<unsigned long long>(complaintId))
+        }, "refund ledger credit");
+
+        // A full refund reverses the original payment.
+        if (lien == amount) {
+            executeWrite(
+                connection_,
+                "UPDATE transactions SET status = 'reversed' WHERE transaction_id = ?",
+                {Param::of(static_cast<unsigned long long>(transactionId))},
+                "payment reversal"
+            );
+        }
+    }
+    else if (lien > 0) {
+        executeWrite(
+            connection_,
+            "UPDATE accounts SET lien_paise = lien_paise - ? WHERE account_id = ?",
+            {Param::ofSigned(lien), Param::of(static_cast<unsigned long long>(receiverId))},
+            "lien release"
+        );
+    }
+
+    executeWrite(
+        connection_,
+        "UPDATE fraud_complaints SET status = ?, refunded_paise = ?, "
+        "resolved_at = UTC_TIMESTAMP(3), resolved_by_user_id = ?, resolution_note = ? "
+        "WHERE complaint_id = ?",
+        {
+            Param::of(std::string(refund ? "refunded" : "rejected")),
+            Param::ofSigned(refund ? lien : 0),
+            Param::of(actorUserId),
+            Param::textOrNull(note),
+            Param::of(static_cast<unsigned long long>(complaintId))
+        },
+        "complaint resolution"
+    );
+
+    insertAudit(
+        connection_, actorUserId,
+        refund ? "complaint.refunded" : "complaint.rejected",
+        "complaint", std::to_string(complaintId),
+        (refund ? "Refunded " + std::to_string(lien) + " paise. " : std::string("Lien released. ")) + note
+    );
+
+    const auto complaint = loadComplaintById(connection_, complaintId);
+    scope.commit();
+
+    if (!complaint.has_value()) {
+        throw std::runtime_error("Resolved complaint could not be read back.");
+    }
+
+    resolved = *complaint;
+    return ComplaintDecisionResult::Done;
+}
+
+std::vector<FraudComplaint> Database::loadComplaints(
+    bool onlyOpen,
+    std::optional<AccountId> senderAccountId,
+    std::size_t limit
+) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (limit == 0 || limit > 500) {
+        throw std::invalid_argument("Limit must be 1-500.");
+    }
+
+    std::string sql = complaintColumns;
+    std::string where;
+
+    if (onlyOpen) {
+        where += "c.status = 'open'";
+    }
+    if (senderAccountId.has_value()) {
+        where += (where.empty() ? "" : " AND ") +
+            std::string("t.sender_id = ") + std::to_string(*senderAccountId);
+    }
+    if (!where.empty()) {
+        sql += "WHERE " + where + " ";
+    }
+
+    sql += "ORDER BY c.created_at DESC, c.complaint_id DESC LIMIT " + std::to_string(limit);
+
+    std::vector<FraudComplaint> complaints;
+    for (const auto& row : queryRows(connection_, sql)) {
+        complaints.push_back(complaintFromRow(row));
+    }
+    return complaints;
+}
+
+void Database::recordAudit(
+    std::optional<std::uint64_t> actorUserId,
+    const std::string& action,
+    const std::string& targetType,
+    const std::string& targetId,
+    const std::string& details
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (action.empty() || action.size() > 64 ||
+        targetType.empty() || targetType.size() > 32 ||
+        targetId.empty() || targetId.size() > 64) {
+        throw std::invalid_argument("Invalid audit entry.");
+    }
+
+    insertAudit(connection_, actorUserId, action, targetType, targetId, details);
+}
+
+std::vector<AuditEntry> Database::loadAuditLog(std::size_t limit) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (limit == 0 || limit > 500) {
+        throw std::invalid_argument("Limit must be 1-500.");
+    }
+
+    const auto rows = queryRows(
+        connection_,
+        "SELECT l.audit_id, l.actor_user_id, u.username, l.action, l.target_type, "
+        "l.target_id, l.details, l.created_at FROM admin_audit_log l "
+        "LEFT JOIN users u ON u.user_id = l.actor_user_id "
+        "ORDER BY l.audit_id DESC LIMIT " + std::to_string(limit)
+    );
+
+    std::vector<AuditEntry> entries;
+    for (const auto& row : rows) {
+        AuditEntry entry;
+        entry.auditId = asUnsigned(row[0]);
+        if (row[1].has_value()) {
+            entry.actorUserId = asUnsigned(row[1]);
+        }
+        entry.actorName = asText(row[2]);
+        entry.action = asText(row[3]);
+        entry.targetType = asText(row[4]);
+        entry.targetId = asText(row[5]);
+        entry.details = asText(row[6]);
+        entry.createdAt = asTime(row[7]);
+        entries.push_back(std::move(entry));
+    }
+    return entries;
+}
+
+FraudDashboard Database::loadFraudDashboard() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    FraudDashboard dashboard;
+
+    auto pairs = [&](const std::string& sql) {
+        std::vector<std::pair<std::string, std::uint64_t>> result;
+        for (const auto& row : queryRows(connection_, sql)) {
+            result.emplace_back(asText(row[0]), asUnsigned(row[1]));
+        }
+        return result;
+    };
+
+    {
+        const auto rows = queryRows(connection_,
+            "SELECT COUNT(*), CAST(COALESCE(SUM(amount_paise), 0) AS SIGNED) "
+            "FROM transactions WHERE status = 'pending'");
+        dashboard.pendingCount = asUnsigned(rows[0][0]);
+        dashboard.pendingAmount = static_cast<Paise>(asSigned(rows[0][1]));
+    }
+
+    {
+        const auto rows = queryRows(connection_,
+            "SELECT COUNT(*), CAST(COALESCE(SUM(a.recommended_action IN "
+            "('manual_review', 'hold_for_review')), 0) AS SIGNED) "
+            "FROM transactions t LEFT JOIN fraud_assessments a "
+            "ON a.transaction_id = t.transaction_id "
+            "WHERE t.occurred_at >= UTC_TIMESTAMP(3) - INTERVAL 1 DAY");
+        dashboard.paymentsLast24Hours = asUnsigned(rows[0][0]);
+        dashboard.heldLast24Hours = asUnsigned(rows[0][1]);
+    }
+
+    dashboard.riskLevelsLast24Hours = pairs(
+        "SELECT a.risk_level, COUNT(*) FROM fraud_assessments a "
+        "JOIN transactions t ON t.transaction_id = a.transaction_id "
+        "WHERE t.occurred_at >= UTC_TIMESTAMP(3) - INTERVAL 1 DAY "
+        "GROUP BY a.risk_level ORDER BY FIELD(a.risk_level, 'low', 'medium', 'high', 'critical')");
+
+    dashboard.decisionsLast24Hours = pairs(
+        "SELECT decision, COUNT(*) FROM payment_reviews "
+        "WHERE decided_at >= UTC_TIMESTAMP(3) - INTERVAL 1 DAY "
+        "GROUP BY decision ORDER BY decision");
+
+    dashboard.topRulesLast7Days = pairs(
+        "SELECT h.rule_code, COUNT(*) FROM fraud_rule_hits h "
+        "JOIN transactions t ON t.transaction_id = h.transaction_id "
+        "WHERE t.occurred_at >= UTC_TIMESTAMP(3) - INTERVAL 7 DAY "
+        "GROUP BY h.rule_code ORDER BY COUNT(*) DESC, h.rule_code LIMIT 11");
+
+    {
+        // Hour buckets for the last 24 hours (missing hours are zero).
+        const auto rows = queryRows(connection_,
+            "SELECT DATE_FORMAT(t.occurred_at, '%Y-%m-%d %H:00:00'), COUNT(*), "
+            "CAST(COALESCE(SUM(a.recommended_action IN "
+            "('manual_review', 'hold_for_review')), 0) AS SIGNED) "
+            "FROM transactions t LEFT JOIN fraud_assessments a "
+            "ON a.transaction_id = t.transaction_id "
+            "WHERE t.occurred_at >= DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 23 HOUR, '%Y-%m-%d %H:00:00') "
+            "GROUP BY 1 ORDER BY 1");
+
+        const auto now = std::chrono::floor<std::chrono::hours>(nowMilliseconds());
+        for (int offset = 23; offset >= 0; --offset) {
+            FraudDashboard::HourBucket bucket;
+            bucket.hourStart = std::chrono::time_point_cast<std::chrono::milliseconds>(
+                now - std::chrono::hours(offset));
+            dashboard.hourly.push_back(bucket);
+        }
+
+        for (const auto& row : rows) {
+            const Timestamp hour = asTime(row[0]);
+            for (auto& bucket : dashboard.hourly) {
+                if (bucket.hourStart == hour) {
+                    bucket.payments = asUnsigned(row[1]);
+                    bucket.held = asUnsigned(row[2]);
+                }
+            }
+        }
+    }
+
+    dashboard.openComplaints = asUnsigned(queryRows(connection_,
+        "SELECT COUNT(*) FROM fraud_complaints WHERE status = 'open'")[0][0]);
+
+    dashboard.totalLien = static_cast<Paise>(asSigned(queryRows(connection_,
+        "SELECT CAST(COALESCE(SUM(lien_paise), 0) AS SIGNED) FROM accounts")[0][0]));
+
+    dashboard.refundedLast30Days = static_cast<Paise>(asSigned(queryRows(connection_,
+        "SELECT CAST(COALESCE(SUM(refunded_paise), 0) AS SIGNED) FROM fraud_complaints "
+        "WHERE status = 'refunded' AND resolved_at >= UTC_TIMESTAMP(3) - INTERVAL 30 DAY")[0][0]));
+
+    for (const auto& row : queryRows(connection_,
+            "SELECT account_id, upi_id, full_name, freeze_reason, frozen_at "
+            "FROM accounts WHERE frozen_at IS NOT NULL "
+            "ORDER BY frozen_at DESC LIMIT 50")) {
+        FrozenAccount account;
+        account.accountId = static_cast<AccountId>(asUnsigned(row[0]));
+        account.upiId = asText(row[1]);
+        account.fullName = asText(row[2]);
+        account.reason = asText(row[3]);
+        account.frozenAt = asTime(row[4]);
+        dashboard.frozenAccounts.push_back(std::move(account));
+    }
+
+    return dashboard;
 }
 
 } // END finshield::database

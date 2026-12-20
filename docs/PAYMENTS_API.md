@@ -17,6 +17,8 @@ Payments move real (simulated) money between accounts. Every completed payment d
 
 Money is always in paise, sent and returned as strings so JavaScript never loses precision.
 
+Milestone 33: a frozen account gets HTTP 423 (`ACCOUNT_FROZEN` when sending, `PAYEE_FROZEN` when paying a frozen account), money under a fraud-complaint lien cannot be spent, and held payments can be approved, rejected, cancelled or expire. See `docs/FRAUD_MONITORING_API.md`.
+
 Account creation and payments accept an optional `X-Device-Id` header (8–64 letters, digits, `-` or `_`; anything else gets HTTP 400). It feeds the shared-device fraud rule; see `docs/FRAUD_NETWORK_AND_SCAM_API.md`.
 
 ## Create an account
@@ -149,6 +151,7 @@ foreach ($db in "finshield_db", "finshield_api_test_db", "finshield_auth_test_db
     Get-Content database/migrations/003_payment_ledger.sql | mysql -u root -p $db
     Get-Content database/migrations/004_upi_pin.sql | mysql -u root -p $db
     Get-Content database/migrations/005_fraud_network.sql | mysql -u root -p $db
+    Get-Content database/migrations/006_fraud_operations.sql | mysql -u root -p $db
 }
 ```
 

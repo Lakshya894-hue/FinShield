@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <chrono>
 #include <cctype>
 #include <cstdint>
@@ -382,6 +383,56 @@ constexpr Paise newAccountDailyLimit = 500'000;
 constexpr unsigned int pinMaxAttempts = 3;
 constexpr unsigned int pinLockHours = 24;
 
+// Fraud operations (Milestone 33).
+// A held payment nobody reviews is declined after 24 hours, so money is
+// never stuck indefinitely (FINSHIELD_REVIEW_EXPIRY_HOURS overrides it).
+constexpr unsigned int defaultReviewExpiryHours = 24;
+// Customers can report a completed payment as fraud for 30 days.
+constexpr unsigned int complaintWindowDays = 30;
+
+unsigned int reviewExpiryHours() {
+    const char* text = std::getenv("FINSHIELD_REVIEW_EXPIRY_HOURS");
+    std::uint64_t hours = 0;
+    if (text != nullptr && parseUnsignedText(text, hours) && hours >= 1 && hours <= 720) {
+        return static_cast<unsigned int>(hours);
+    }
+    return defaultReviewExpiryHours;
+}
+
+// Optional JSON body for actions such as approve: an empty body is {}.
+// Returns false if the body is present but not a JSON object.
+bool loadOptionalBody(const crow::request& request, crow::json::rvalue& body) {
+    if (request.body.empty()) {
+        body = crow::json::load("{}");
+        return true;
+    }
+    body = crow::json::load(request.body);
+    return body && body.t() == crow::json::type::Object;
+}
+
+// Optional string field. Returns false only if it is present but is not
+// a string or is longer than maximumBytes.
+bool readOptionalString(
+    const crow::json::rvalue& object,
+    const char* fieldName,
+    std::string& result,
+    std::size_t maximumBytes
+) {
+    result.clear();
+    if (!object.has(fieldName)) {
+        return true;
+    }
+    if (object[fieldName].t() != crow::json::type::String) {
+        return false;
+    }
+    result = static_cast<std::string>(object[fieldName]);
+    return result.size() <= maximumBytes;
+}
+
+std::string epochMsText(finshield::Timestamp at) {
+    return std::to_string(at.time_since_epoch().count());
+}
+
 crow::response errorWithCode(
     int status,
     const std::string& code,
@@ -728,6 +779,8 @@ int main() {
 
     const finshield::scam::ScamDetector scamDetector;
 
+    std::cout << "Held payments expire after " << reviewExpiryHours() << " hours.\n\n";
+
     // ==========================================
     // Recover analytics from MySQL at startup
     // ==========================================
@@ -860,6 +913,82 @@ int main() {
         return identity;
     };
 
+    // ---------------- Fraud operations (Milestone 33) ----------------
+
+    const unsigned int expiryHours = reviewExpiryHours();
+
+    // After a held payment is decided, update the in-memory fraud engine
+    // and, for an approval, the analytics.
+    auto applyDecision = [&](const Transaction& decided) {
+        const bool settled = decided.status == TxnStatus::Success;
+        fraudEngine.resolveHeld(decided, settled);
+        if (settled) {
+            std::lock_guard<std::mutex> analyticsLock(analyticsMutex);
+            analytics.ingest(decided);
+        }
+    };
+
+    // Decline payments held longer than expiryHours. Runs at startup and
+    // whenever the review queue, dashboard or a customer's history is read.
+    auto sweepExpiredReviews = [&]() {
+        std::vector<Transaction> expired;
+        {
+            std::lock_guard<std::mutex> databaseLock(databaseMutex);
+            expired = database->expireHeldPayments(expiryHours);
+        }
+        for (const auto& transaction : expired) {
+            applyDecision(transaction);
+        }
+        return expired.size();
+    };
+
+    auto reviewFailure = [](finshield::database::ReviewResult result) {
+        using finshield::database::ReviewResult;
+        switch (result) {
+            case ReviewResult::NotFound:
+                return errorResponse(404, "Payment was not found.");
+            case ReviewResult::NotPending:
+                return errorWithCode(409, "ALREADY_DECIDED",
+                    "This payment is no longer waiting for review.");
+            case ReviewResult::NotOwner:
+                return errorResponse(403, "You can only cancel your own payments.");
+            case ReviewResult::InsufficientFunds:
+                return errorWithCode(422, "INSUFFICIENT_FUNDS",
+                    "The sender no longer has enough available balance for this payment.");
+            case ReviewResult::SenderFrozen:
+                return errorWithCode(423, "ACCOUNT_FROZEN", "The sender's account is frozen.");
+            case ReviewResult::ReceiverFrozen:
+                return errorWithCode(423, "PAYEE_FROZEN", "The receiver's account is frozen.");
+            case ReviewResult::Done:
+                break;
+        }
+        return errorResponse(500, "Unexpected review result.");
+    };
+
+    auto complaintJson = [](const finshield::database::FraudComplaint& complaint) {
+        crow::json::wvalue json;
+        json["complaintId"] = std::to_string(complaint.complaintId);
+        json["transactionId"] = std::to_string(complaint.transactionId);
+        json["senderAccountId"] = std::to_string(complaint.senderAccountId);
+        json["receiverAccountId"] = std::to_string(complaint.receiverAccountId);
+        json["senderUpiId"] = complaint.senderUpiId;
+        json["receiverUpiId"] = complaint.receiverUpiId;
+        json["receiverName"] = complaint.receiverName;
+        json["amountPaise"] = std::to_string(complaint.amount);
+        json["description"] = complaint.description;
+        json["status"] = complaint.status;
+        json["lienPaise"] = std::to_string(complaint.lien);
+        json["refundedPaise"] = std::to_string(complaint.refunded);
+        json["createdAtEpochMs"] = epochMsText(complaint.createdAt);
+        if (complaint.resolvedAt.has_value()) {
+            json["resolvedAtEpochMs"] = epochMsText(*complaint.resolvedAt);
+        }
+        if (!complaint.resolutionNote.empty()) {
+            json["resolutionNote"] = complaint.resolutionNote;
+        }
+        return json;
+    };
+
     // Locked-PIN response with the time the lock ends.
     auto pinLockedResponse = [](finshield::Timestamp lockedUntil) {
         crow::json::wvalue body;
@@ -933,6 +1062,15 @@ int main() {
 
         return std::nullopt;
     };
+
+    try {
+        const auto expired = sweepExpiredReviews();
+        std::cout << "Expired held payments: " << expired << "\n\n";
+    }
+    catch (const std::exception& exception) {
+        std::cerr << "Held payment expiry failed: " << exception.what() << '\n';
+        return 1;
+    }
 
     crow::App<crow::CORSHandler> app;
     auto& cors = app.get_middleware<crow::CORSHandler>();
@@ -1207,6 +1345,12 @@ int main() {
                 return errorResponse(409, "Payment account is already linked to another user.");
             }
 
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                database->recordAudit(identity->userId, "account.linked", "account",
+                    std::to_string(accountId), "Linked to user " + std::to_string(userId));
+            }
+
             crow::json::wvalue response;
             response["message"] = "Payment account linked successfully.";
             response["userId"] = std::to_string(userId);
@@ -1318,6 +1462,12 @@ int main() {
             // Saved first, then applied, so a restart never loses an entry.
             fraudEngine.addToBlacklist(static_cast<AccountId>(accountId));
 
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                database->recordAudit(identity->userId, "account.blacklisted", "account",
+                    std::to_string(accountId), reason);
+            }
+
             crow::json::wvalue response;
             response["message"] = "Account added to the fraud blacklist.";
             response["accountId"] = std::to_string(accountId);
@@ -1360,14 +1510,24 @@ int main() {
 
             finshield::database::PinState pin;
             finshield::database::PaymentUsage usage;
+            finshield::database::AccountControls controls;
             {
                 std::lock_guard<std::mutex> databaseLock(databaseMutex);
                 pin = database->loadPinState(account->accountId);
                 usage = database->loadPaymentUsage(account->accountId);
+                controls = database->loadAccountControls(account->accountId);
             }
 
             crow::json::wvalue response;
             response["account"] = accountJson(*account, true);
+
+            // Milestone 33: freeze and lien.
+            response["frozen"] = controls.frozen;
+            if (controls.frozen) {
+                response["freezeReason"] = controls.freezeReason;
+            }
+            response["lienPaise"] = std::to_string(controls.lien);
+            response["availablePaise"] = std::to_string(account->balance - controls.lien);
             response["pinSet"] = pin.isSet();
             response["pinLocked"] = pin.lockedUntil.has_value();
             if (pin.lockedUntil.has_value()) {
@@ -1789,7 +1949,7 @@ int main() {
 
             if (paymentStatus == PaymentStatus::InsufficientFunds) {
                 return errorWithCode(422, "INSUFFICIENT_FUNDS",
-                    "Insufficient balance for this payment.");
+                    "Insufficient available balance for this payment.");
             }
 
             if (paymentStatus == PaymentStatus::DailyAmountLimitExceeded) {
@@ -1805,6 +1965,16 @@ int main() {
             if (paymentStatus == PaymentStatus::NewAccountLimitExceeded) {
                 return errorWithCode(422, "NEW_ACCOUNT_LIMIT",
                     "New accounts can send up to Rs 5,000 in their first 24 hours.");
+            }
+
+            if (paymentStatus == PaymentStatus::SenderFrozen) {
+                return errorWithCode(423, "ACCOUNT_FROZEN",
+                    "Your account is frozen. Contact support to review it.");
+            }
+
+            if (paymentStatus == PaymentStatus::ReceiverFrozen) {
+                return errorWithCode(423, "PAYEE_FROZEN",
+                    "This payee's account is frozen and cannot receive money.");
             }
 
             if (paymentStatus == finshield::database::PaymentStatus::Duplicate) {
@@ -1881,7 +2051,8 @@ int main() {
     ([&](const crow::request& request,
          const std::string& accountIdText) -> crow::response {
         crow::response failure;
-        if (!requireAdmin(request, failure).has_value()) {
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
             return failure;
         }
 
@@ -1908,6 +2079,12 @@ int main() {
             }
 
             const bool added = fraudEngine.addVerifiedMerchant(account->upiId);
+
+            if (added) {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                database->recordAudit(admin->userId, "merchant.verified", "account",
+                    std::to_string(account->accountId), account->upiId);
+            }
 
             crow::json::wvalue response;
             response["message"] = added
@@ -2131,6 +2308,635 @@ int main() {
     });
 
     // =====================================================
+    // Milestone 33: Admin - Fraud Monitoring Dashboard
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/fraud/dashboard")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireAdmin(request, failure).has_value()) {
+            return failure;
+        }
+
+        try {
+            sweepExpiredReviews();
+
+            finshield::database::FraudDashboard dashboard;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                dashboard = database->loadFraudDashboard();
+            }
+
+            auto pairList = [](const auto& pairs, const char* labelName) {
+                crow::json::wvalue::list list;
+                for (const auto& [label, count] : pairs) {
+                    crow::json::wvalue item;
+                    item[labelName] = label;
+                    item["count"] = count;
+                    list.emplace_back(std::move(item));
+                }
+                return list;
+            };
+
+            crow::json::wvalue::list hourly;
+            for (const auto& bucket : dashboard.hourly) {
+                crow::json::wvalue item;
+                item["hourStartEpochMs"] = epochMsText(bucket.hourStart);
+                item["payments"] = bucket.payments;
+                item["held"] = bucket.held;
+                hourly.emplace_back(std::move(item));
+            }
+
+            crow::json::wvalue::list frozen;
+            for (const auto& account : dashboard.frozenAccounts) {
+                crow::json::wvalue item;
+                item["accountId"] = std::to_string(account.accountId);
+                item["upiId"] = account.upiId;
+                item["fullName"] = account.fullName;
+                item["reason"] = account.reason;
+                item["frozenAtEpochMs"] = epochMsText(account.frozenAt);
+                frozen.emplace_back(std::move(item));
+            }
+
+            crow::json::wvalue response;
+            response["pendingReviews"] = dashboard.pendingCount;
+            response["pendingAmountPaise"] = std::to_string(dashboard.pendingAmount);
+            response["paymentsLast24Hours"] = dashboard.paymentsLast24Hours;
+            response["heldLast24Hours"] = dashboard.heldLast24Hours;
+            response["riskLevelsLast24Hours"] = pairList(dashboard.riskLevelsLast24Hours, "riskLevel");
+            response["decisionsLast24Hours"] = pairList(dashboard.decisionsLast24Hours, "decision");
+            response["topRulesLast7Days"] = pairList(dashboard.topRulesLast7Days, "rule");
+            response["hourly"] = std::move(hourly);
+            response["openComplaints"] = dashboard.openComplaints;
+            response["totalLienPaise"] = std::to_string(dashboard.totalLien);
+            response["refundedLast30DaysPaise"] = std::to_string(dashboard.refundedLast30Days);
+            response["frozenAccounts"] = std::move(frozen);
+            response["fraudRings"] = fraudEngine.fraudRings().size();
+            response["reviewExpiryHours"] = expiryHours;
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Dashboard could not be loaded.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 33: Admin - Review Queue of Held Payments
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/reviews")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireAdmin(request, failure).has_value()) {
+            return failure;
+        }
+
+        std::uint64_t limit = 50;
+        if (const char* limitText = request.url_params.get("limit")) {
+            if (!parseUnsignedText(limitText, limit) || limit == 0 || limit > 200) {
+                return errorResponse(400, "limit must be between 1 and 200.");
+            }
+        }
+
+        try {
+            sweepExpiredReviews();
+
+            std::vector<finshield::database::HeldPayment> held;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                held = database->loadHeldPayments(static_cast<std::size_t>(limit));
+            }
+
+            const auto expiryWindow = std::chrono::hours(expiryHours);
+
+            crow::json::wvalue::list items;
+            for (const auto& payment : held) {
+                crow::json::wvalue item;
+                item["transactionId"] = std::to_string(payment.transaction.id);
+                item["senderAccountId"] = std::to_string(payment.transaction.senderId);
+                item["receiverAccountId"] = std::to_string(payment.transaction.receiverId);
+                item["senderUpiId"] = payment.senderUpiId;
+                item["senderName"] = payment.senderName;
+                item["receiverUpiId"] = payment.receiverUpiId;
+                item["receiverName"] = payment.receiverName;
+                item["amountPaise"] = std::to_string(payment.transaction.amount);
+                item["heldAtEpochMs"] = epochMsText(payment.transaction.timestamp);
+                item["expiresAtEpochMs"] = epochMsText(
+                    payment.transaction.timestamp +
+                    std::chrono::duration_cast<std::chrono::milliseconds>(expiryWindow));
+                item["riskScore"] = payment.riskScore;
+                item["riskLevel"] = payment.riskLevel;
+
+                crow::json::wvalue::list rules;
+                for (const auto& rule : payment.rules) {
+                    crow::json::wvalue ruleJson;
+                    ruleJson["rule"] = rule.ruleCode;
+                    ruleJson["riskPoints"] = rule.riskPoints;
+                    ruleJson["description"] = rule.description;
+                    rules.emplace_back(std::move(ruleJson));
+                }
+                item["rules"] = std::move(rules);
+                items.emplace_back(std::move(item));
+            }
+
+            crow::json::wvalue response;
+            response["count"] = held.size();
+            response["reviewExpiryHours"] = expiryHours;
+            response["payments"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Review queue could not be loaded.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 33: Admin - Approve or Reject a Held Payment
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/reviews/<string>/<string>")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request,
+         const std::string& transactionIdText,
+         const std::string& action) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+
+        if (action != "approve" && action != "reject") {
+            return errorResponse(404, "Unknown review action. Use approve or reject.");
+        }
+
+        std::uint64_t transactionId = 0;
+        if (!parseUnsignedText(transactionIdText, transactionId) || transactionId == 0) {
+            return errorResponse(400, "Transaction ID must be a positive integer.");
+        }
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        crow::json::rvalue body;
+        std::string note;
+        if (!loadOptionalBody(request, body) || !readOptionalString(body, "note", note, 500)) {
+            return errorResponse(400, "note must be a string of at most 500 bytes.");
+        }
+
+        // A rejection must say why: the customer and later reviewers see it.
+        if (action == "reject" && note.empty()) {
+            return errorResponse(400, "A note explaining the rejection is required.");
+        }
+
+        try {
+            using finshield::database::ReviewDecision;
+            using finshield::database::ReviewResult;
+
+            Transaction decided;
+            ReviewResult result;
+            {
+                std::lock_guard<std::mutex> pipelineLock(fraudPipelineMutex);
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    result = database->decideHeldPayment(
+                        static_cast<TxnId>(transactionId),
+                        action == "approve" ? ReviewDecision::Approved : ReviewDecision::Rejected,
+                        admin->userId, note, std::nullopt, decided);
+                }
+
+                if (result == ReviewResult::Done) {
+                    applyDecision(decided);
+                }
+            }
+
+            if (result != ReviewResult::Done) {
+                return reviewFailure(result);
+            }
+
+            crow::json::wvalue response;
+            response["message"] = action == "approve"
+                ? "Payment approved. The money has moved."
+                : "Payment rejected. No money moved.";
+            response["transactionId"] = std::to_string(decided.id);
+            response["transactionStatus"] = statusName(decided.status);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Review decision could not be saved.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 33: Customer - Cancel My Held Payment
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/payments/<string>/cancel")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request,
+         const std::string& transactionIdText) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (!identity->accountId.has_value()) {
+            return errorResponse(403, "No payment account is linked to this profile.");
+        }
+
+        std::uint64_t transactionId = 0;
+        if (!parseUnsignedText(transactionIdText, transactionId) || transactionId == 0) {
+            return errorResponse(400, "Transaction ID must be a positive integer.");
+        }
+
+        try {
+            using finshield::database::ReviewResult;
+
+            Transaction decided;
+            ReviewResult result;
+            {
+                std::lock_guard<std::mutex> pipelineLock(fraudPipelineMutex);
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    result = database->decideHeldPayment(
+                        static_cast<TxnId>(transactionId),
+                        finshield::database::ReviewDecision::Cancelled,
+                        identity->userId, "Cancelled by the sender.",
+                        *identity->accountId, decided);
+                }
+
+                if (result == ReviewResult::Done) {
+                    applyDecision(decided);
+                }
+            }
+
+            if (result != ReviewResult::Done) {
+                return reviewFailure(result);
+            }
+
+            crow::json::wvalue response;
+            response["message"] = "Payment cancelled. No money moved.";
+            response["transactionId"] = std::to_string(decided.id);
+            response["transactionStatus"] = statusName(decided.status);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Payment could not be cancelled.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 33: Customer - Report a Payment as Fraud
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/complaints")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (!identity->accountId.has_value()) {
+            return errorResponse(403, "No payment account is linked to this profile.");
+        }
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        std::uint64_t transactionId = 0;
+        std::string description;
+        if (!readUnsignedField(body, "transactionId", transactionId) || transactionId == 0 ||
+            !readStringField(body, "description", description, 1000)) {
+            return errorResponse(400,
+                "transactionId and a description of 1-1000 bytes are required.");
+        }
+
+        try {
+            using finshield::database::ComplaintResult;
+
+            finshield::database::FraudComplaint complaint;
+            ComplaintResult result;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                result = database->fileComplaint(
+                    static_cast<TxnId>(transactionId), identity->userId,
+                    *identity->accountId, description, complaintWindowDays, complaint);
+            }
+
+            switch (result) {
+                case ComplaintResult::NotFound:
+                    return errorResponse(404, "Payment was not found.");
+                case ComplaintResult::NotOwner:
+                    return errorResponse(403, "You can only report payments you sent.");
+                case ComplaintResult::NotCompleted:
+                    return errorWithCode(422, "NOT_COMPLETED",
+                        "Only completed payments can be reported. Held payments can be cancelled.");
+                case ComplaintResult::TooOld:
+                    return errorWithCode(422, "TOO_OLD",
+                        "Payments can be reported within 30 days.");
+                case ComplaintResult::AlreadyReported:
+                    return errorWithCode(409, "ALREADY_REPORTED",
+                        "This payment has already been reported.");
+                case ComplaintResult::Filed:
+                    break;
+            }
+
+            crow::json::wvalue response;
+            response["message"] = complaint.lien > 0
+                ? "Complaint registered. The money still in the receiver's account has been put on hold."
+                : "Complaint registered. The receiver has already moved the money, so nothing could be put on hold.";
+            response["complaint"] = complaintJson(complaint);
+            return crow::response(201, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Complaint could not be registered.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/complaints/mine")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (!identity->accountId.has_value()) {
+            return errorResponse(404, "No payment account is linked to this profile yet.");
+        }
+
+        try {
+            std::vector<finshield::database::FraudComplaint> complaints;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                complaints = database->loadComplaints(false, *identity->accountId, 50);
+            }
+
+            crow::json::wvalue::list items;
+            for (const auto& complaint : complaints) {
+                items.emplace_back(complaintJson(complaint));
+            }
+
+            crow::json::wvalue response;
+            response["complaints"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Complaints could not be loaded.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 33: Admin - Fraud Complaints
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/complaints")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireAdmin(request, failure).has_value()) {
+            return failure;
+        }
+
+        bool onlyOpen = true;
+        if (const char* status = request.url_params.get("status")) {
+            const std::string value(status);
+            if (value == "all") {
+                onlyOpen = false;
+            }
+            else if (value != "open") {
+                return errorResponse(400, "status must be open or all.");
+            }
+        }
+
+        try {
+            std::vector<finshield::database::FraudComplaint> complaints;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                complaints = database->loadComplaints(onlyOpen, std::nullopt, 100);
+            }
+
+            crow::json::wvalue::list items;
+            for (const auto& complaint : complaints) {
+                items.emplace_back(complaintJson(complaint));
+            }
+
+            crow::json::wvalue response;
+            response["count"] = complaints.size();
+            response["complaints"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Complaints could not be loaded.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/complaints/<string>/<string>")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request,
+         const std::string& complaintIdText,
+         const std::string& action) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+
+        if (action != "refund" && action != "reject") {
+            return errorResponse(404, "Unknown complaint action. Use refund or reject.");
+        }
+
+        std::uint64_t complaintId = 0;
+        if (!parseUnsignedText(complaintIdText, complaintId) || complaintId == 0) {
+            return errorResponse(400, "Complaint ID must be a positive integer.");
+        }
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        crow::json::rvalue body;
+        std::string note;
+        if (!loadOptionalBody(request, body) || !readOptionalString(body, "note", note, 500) ||
+            note.empty()) {
+            return errorResponse(400, "A note of 1-500 bytes explaining the decision is required.");
+        }
+
+        try {
+            using finshield::database::ComplaintDecisionResult;
+
+            finshield::database::FraudComplaint complaint;
+            ComplaintDecisionResult result;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                result = database->resolveComplaint(
+                    complaintId, action == "refund", admin->userId, note, complaint);
+            }
+
+            if (result == ComplaintDecisionResult::NotFound) {
+                return errorResponse(404, "Complaint was not found.");
+            }
+            if (result == ComplaintDecisionResult::NotOpen) {
+                return errorWithCode(409, "ALREADY_RESOLVED", "This complaint is already resolved.");
+            }
+
+            crow::json::wvalue response;
+            response["message"] = action == "refund"
+                ? "Refund sent to the customer from the money on hold."
+                : "Complaint rejected. The hold on the receiver's money is released.";
+            response["complaint"] = complaintJson(complaint);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Complaint could not be resolved.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 33: Admin - Freeze / Unfreeze an Account
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/accounts/<string>/<string>")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request,
+         const std::string& accountIdText,
+         const std::string& action) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+
+        if (action != "freeze" && action != "unfreeze") {
+            return errorResponse(404, "Unknown account action. Use freeze or unfreeze.");
+        }
+
+        std::uint64_t accountId = 0;
+        if (!parseUnsignedText(accountIdText, accountId) || accountId == 0) {
+            return errorResponse(400, "Account ID must be a positive integer.");
+        }
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        crow::json::rvalue body;
+        std::string reason;
+        if (!loadOptionalBody(request, body) || !readOptionalString(body, "reason", reason, 255)) {
+            return errorResponse(400, "reason must be a string of at most 255 bytes.");
+        }
+
+        if (action == "freeze" && reason.empty()) {
+            return errorResponse(400, "A reason is required to freeze an account.");
+        }
+
+        try {
+            using finshield::database::FreezeResult;
+
+            FreezeResult result;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                result = action == "freeze"
+                    ? database->freezeAccount(static_cast<AccountId>(accountId), reason, admin->userId)
+                    : database->unfreezeAccount(static_cast<AccountId>(accountId), reason, admin->userId);
+            }
+
+            if (result == FreezeResult::NotFound) {
+                return errorResponse(404, "Payment account was not found.");
+            }
+            if (result == FreezeResult::NoChange) {
+                return errorResponse(409, action == "freeze"
+                    ? "Account is already frozen."
+                    : "Account is not frozen.");
+            }
+
+            crow::json::wvalue response;
+            response["message"] = action == "freeze"
+                ? "Account frozen. It can no longer send or receive money."
+                : "Account unfrozen.";
+            response["accountId"] = std::to_string(accountId);
+            response["frozen"] = action == "freeze";
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Account could not be updated.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 33: Admin - Audit Log
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/audit")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireAdmin(request, failure).has_value()) {
+            return failure;
+        }
+
+        std::uint64_t limit = 50;
+        if (const char* limitText = request.url_params.get("limit")) {
+            if (!parseUnsignedText(limitText, limit) || limit == 0 || limit > 200) {
+                return errorResponse(400, "limit must be between 1 and 200.");
+            }
+        }
+
+        try {
+            std::vector<finshield::database::AuditEntry> entries;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                entries = database->loadAuditLog(static_cast<std::size_t>(limit));
+            }
+
+            crow::json::wvalue::list items;
+            for (const auto& entry : entries) {
+                crow::json::wvalue item;
+                item["auditId"] = std::to_string(entry.auditId);
+                if (entry.actorUserId.has_value()) {
+                    item["actorUserId"] = std::to_string(*entry.actorUserId);
+                }
+                item["actor"] = entry.actorUserId.has_value()
+                    ? (entry.actorName.empty() ? "user " + std::to_string(*entry.actorUserId)
+                                               : entry.actorName)
+                    : std::string("system");
+                item["action"] = entry.action;
+                item["targetType"] = entry.targetType;
+                item["targetId"] = entry.targetId;
+                item["details"] = entry.details;
+                item["createdAtEpochMs"] = epochMsText(entry.createdAt);
+                items.emplace_back(std::move(item));
+            }
+
+            crow::json::wvalue response;
+            response["entries"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Audit log could not be loaded.");
+        }
+    });
+
+    // =====================================================
     // Payments: My Transaction History
     // =====================================================
 
@@ -2154,6 +2960,8 @@ int main() {
         }
 
         try {
+            sweepExpiredReviews();
+
             std::vector<finshield::database::AccountTransaction> history;
             {
                 std::lock_guard<std::mutex> databaseLock(databaseMutex);
@@ -2174,6 +2982,12 @@ int main() {
                 json["occurredAtEpochMs"] = std::to_string(
                     item.occurredAt.time_since_epoch().count()
                 );
+                if (item.reviewDecision.has_value()) {
+                    json["reviewDecision"] = *item.reviewDecision;
+                }
+                if (item.complaintStatus.has_value()) {
+                    json["complaintStatus"] = *item.complaintStatus;
+                }
                 items.emplace_back(std::move(json));
             }
 

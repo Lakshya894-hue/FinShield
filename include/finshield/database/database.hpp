@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace finshield::database {
@@ -75,7 +76,11 @@ enum class PaymentStatus {
     // Rolling 24-hour payment count limit reached; nothing saved.
     DailyCountLimitExceeded,
     // Account is under 24 hours old and its lower cap would be exceeded.
-    NewAccountLimitExceeded
+    NewAccountLimitExceeded,
+    // Sender's account is frozen (Milestone 33); nothing saved.
+    SenderFrozen,
+    // Receiver's account is frozen; nothing saved.
+    ReceiverFrozen
 };
 
 // Sending limits checked inside the payment's database transaction.
@@ -113,6 +118,146 @@ struct AccountTransaction {
     Paise amount = 0;
     TxnStatus status = TxnStatus::Pending;
     Timestamp occurredAt{};
+
+    // Milestone 33: decision on a held payment ("approved", "rejected",
+    // "expired", "cancelled") and the status of a fraud complaint
+    // ("open", "refunded", "rejected"), if any.
+    std::optional<std::string> reviewDecision;
+    std::optional<std::string> complaintStatus;
+};
+
+// =====================================================
+// Fraud operations (Milestone 33)
+// =====================================================
+
+enum class ReviewDecision {
+    Approved,
+    Rejected,
+    Expired,
+    Cancelled
+};
+
+enum class ReviewResult {
+    Done,
+    NotFound,
+    // Already approved, rejected, cancelled or expired.
+    NotPending,
+    // A customer tried to cancel someone else's payment.
+    NotOwner,
+    // Approval only: the sender can no longer cover the payment.
+    InsufficientFunds,
+    SenderFrozen,
+    ReceiverFrozen
+};
+
+struct RuleHitRecord {
+    std::string ruleCode;
+    int riskPoints = 0;
+    std::string description;
+};
+
+// A payment the fraud engine held, waiting for a decision.
+struct HeldPayment {
+    Transaction transaction;
+    std::string senderUpiId;
+    std::string senderName;
+    std::string receiverUpiId;
+    std::string receiverName;
+    int riskScore = 0;
+    std::string riskLevel;
+    std::vector<RuleHitRecord> rules;
+};
+
+// Freeze and lien state of one account.
+struct AccountControls {
+    bool frozen = false;
+    std::string freezeReason;
+    std::optional<Timestamp> frozenAt;
+    Paise lien = 0;
+};
+
+enum class FreezeResult {
+    Done,
+    NotFound,
+    // Freezing a frozen account, or unfreezing an active one.
+    NoChange
+};
+
+enum class ComplaintResult {
+    Filed,
+    NotFound,
+    // Only the sender of a payment can report it.
+    NotOwner,
+    // Only completed payments can be reported.
+    NotCompleted,
+    TooOld,
+    AlreadyReported
+};
+
+enum class ComplaintDecisionResult {
+    Done,
+    NotFound,
+    NotOpen
+};
+
+struct FraudComplaint {
+    std::uint64_t complaintId = 0;
+    TxnId transactionId{};
+    AccountId senderAccountId{};
+    AccountId receiverAccountId{};
+    std::string senderUpiId;
+    std::string receiverUpiId;
+    std::string receiverName;
+    Paise amount = 0;
+    std::string description;
+    std::string status;
+    Paise lien = 0;
+    Paise refunded = 0;
+    Timestamp createdAt{};
+    std::optional<Timestamp> resolvedAt;
+    std::string resolutionNote;
+};
+
+struct AuditEntry {
+    std::uint64_t auditId = 0;
+    std::optional<std::uint64_t> actorUserId;
+    std::string actorName;
+    std::string action;
+    std::string targetType;
+    std::string targetId;
+    std::string details;
+    Timestamp createdAt{};
+};
+
+struct FrozenAccount {
+    AccountId accountId{};
+    std::string upiId;
+    std::string fullName;
+    std::string reason;
+    Timestamp frozenAt{};
+};
+
+// Numbers for the fraud monitoring dashboard.
+struct FraudDashboard {
+    std::uint64_t pendingCount = 0;
+    Paise pendingAmount = 0;
+    std::uint64_t paymentsLast24Hours = 0;
+    std::uint64_t heldLast24Hours = 0;
+    // (label, count) pairs.
+    std::vector<std::pair<std::string, std::uint64_t>> riskLevelsLast24Hours;
+    std::vector<std::pair<std::string, std::uint64_t>> decisionsLast24Hours;
+    std::vector<std::pair<std::string, std::uint64_t>> topRulesLast7Days;
+    // 24 hourly buckets, oldest first: (hour start, payments, held).
+    struct HourBucket {
+        Timestamp hourStart{};
+        std::uint64_t payments = 0;
+        std::uint64_t held = 0;
+    };
+    std::vector<HourBucket> hourly;
+    std::uint64_t openComplaints = 0;
+    Paise totalLien = 0;
+    Paise refundedLast30Days = 0;
+    std::vector<FrozenAccount> frozenAccounts;
 };
 
 // An account whose balance does not match its ledger.
@@ -250,6 +395,87 @@ public:
 
     // UPI IDs of all verified merchants.
     std::vector<std::string> loadVerifiedMerchantUpiIds() const;
+
+    // ---------------- Fraud operations (Milestone 33) ----------------
+
+    std::optional<Transaction> findTransactionById(TxnId transactionId) const;
+
+    // Held payments, highest risk first, then oldest first.
+    std::vector<HeldPayment> loadHeldPayments(std::size_t limit) const;
+
+    // Decide a held payment. Approving moves the money and writes the
+    // ledger; any other decision marks it failed. Everything, including
+    // the audit entry, happens in one database transaction.
+    // requiredSender: if set, the payment must have been sent by this
+    // account (a customer cancelling their own payment).
+    // decided: receives the transaction with its new status.
+    ReviewResult decideHeldPayment(
+        TxnId transactionId,
+        ReviewDecision decision,
+        std::optional<std::uint64_t> actorUserId,
+        const std::string& note,
+        std::optional<AccountId> requiredSender,
+        Transaction& decided
+    );
+
+    // Expire payments held for longer than maxAgeHours. Returns them.
+    std::vector<Transaction> expireHeldPayments(unsigned int maxAgeHours);
+
+    AccountControls loadAccountControls(AccountId accountId) const;
+
+    FreezeResult freezeAccount(
+        AccountId accountId,
+        const std::string& reason,
+        std::optional<std::uint64_t> actorUserId
+    );
+
+    FreezeResult unfreezeAccount(
+        AccountId accountId,
+        const std::string& note,
+        std::optional<std::uint64_t> actorUserId
+    );
+
+    // A sender reports a completed payment as fraud. A lien for up to the
+    // payment amount is put on the receiver's available balance at once.
+    ComplaintResult fileComplaint(
+        TxnId transactionId,
+        std::optional<std::uint64_t> reporterUserId,
+        AccountId reporterAccountId,
+        const std::string& description,
+        unsigned int maxAgeDays,
+        FraudComplaint& filed
+    );
+
+    // refund = true: move the lien back to the sender (ledger "refund"
+    // entries). refund = false: release the lien.
+    ComplaintDecisionResult resolveComplaint(
+        std::uint64_t complaintId,
+        bool refund,
+        std::optional<std::uint64_t> actorUserId,
+        const std::string& note,
+        FraudComplaint& resolved
+    );
+
+    // onlyOpen: open complaints only. senderAccountId: one sender's only.
+    std::vector<FraudComplaint> loadComplaints(
+        bool onlyOpen,
+        std::optional<AccountId> senderAccountId,
+        std::size_t limit
+    ) const;
+
+    // Record an administrator action outside the operations above
+    // (blacklist, verified merchant, account link).
+    void recordAudit(
+        std::optional<std::uint64_t> actorUserId,
+        const std::string& action,
+        const std::string& targetType,
+        const std::string& targetId,
+        const std::string& details
+    );
+
+    std::vector<AuditEntry> loadAuditLog(std::size_t limit) const;
+
+    FraudDashboard loadFraudDashboard() const;
 
 private:
 
