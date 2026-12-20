@@ -637,6 +637,161 @@ public:
         return count;
     }
 
+    // Tarjan's strongly connected components, O(V + E).
+    //
+    // In a directed graph, an SCC is a group in which every vertex can
+    // reach every other one: for money transfers, a group passing money
+    // round in circles. Implemented with an explicit stack instead of
+    // recursion so large graphs cannot overflow the call stack.
+    //
+    // For an undirected graph every connected component is returned.
+    std::vector<std::vector<Key>> stronglyConnectedComponents() const {
+
+        const std::size_t count = vertices.size();
+        constexpr std::size_t unvisited =
+            std::numeric_limits<std::size_t>::max();
+
+        std::vector<std::size_t> discovery(count, unvisited);
+        std::vector<std::size_t> lowLink(count, 0);
+        std::vector<bool> onStack(count, false);
+        std::vector<std::size_t> componentStack;
+
+        // Call frames: (vertex, index of the next edge to explore).
+        std::vector<std::pair<std::size_t, std::size_t>> frames;
+
+        std::vector<std::vector<Key>> components;
+        std::size_t nextIndex = 0;
+
+        for (std::size_t start = 0; start < count; ++start) {
+
+            if (discovery[start] != unvisited) {
+                continue;
+            }
+
+            frames.push_back({start, 0});
+            discovery[start] = lowLink[start] = nextIndex++;
+            componentStack.push_back(start);
+            onStack[start] = true;
+
+            while (!frames.empty()) {
+
+                auto& [vertex, edgePosition] = frames.back();
+                const auto& edges = vertices[vertex].edges;
+
+                if (edgePosition < edges.size()) {
+
+                    const std::size_t next = edges[edgePosition].destination;
+                    ++edgePosition;
+
+                    if (discovery[next] == unvisited) {
+                        // Descend into an unvisited neighbour.
+                        discovery[next] = lowLink[next] = nextIndex++;
+                        componentStack.push_back(next);
+                        onStack[next] = true;
+                        frames.push_back({next, 0});
+                    }
+                    else if (onStack[next]) {
+                        lowLink[vertex] =
+                            std::min(lowLink[vertex], discovery[next]);
+                    }
+
+                    continue;
+                }
+
+                // All edges explored: if this vertex is a root,
+                // pop its whole component off the stack.
+                const std::size_t finished = vertex;
+
+                if (lowLink[finished] == discovery[finished]) {
+                    std::vector<Key> component;
+                    std::size_t member = 0;
+
+                    do {
+                        member = componentStack.back();
+                        componentStack.pop_back();
+                        onStack[member] = false;
+                        component.push_back(vertices[member].key);
+                    } while (member != finished);
+
+                    components.push_back(std::move(component));
+                }
+
+                frames.pop_back();
+
+                // Pass the low-link up to the caller frame.
+                if (!frames.empty()) {
+                    const std::size_t parent = frames.back().first;
+                    lowLink[parent] =
+                        std::min(lowLink[parent], lowLink[finished]);
+                }
+            }
+        }
+
+        return components;
+    }
+
+    // Does the graph contain a cycle?
+    // Directed: an SCC with two or more vertices, or a self-loop.
+    // Undirected: an edge that reaches an already-visited vertex other
+    // than the one it came from.
+    bool hasCycle() const {
+
+        if (isDirected) {
+            for (std::size_t i = 0; i < vertices.size(); ++i) {
+                for (const Edge& edge : vertices[i].edges) {
+                    if (edge.destination == i) {
+                        return true;
+                    }
+                }
+            }
+
+            for (const auto& component : stronglyConnectedComponents()) {
+                if (component.size() > 1) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        std::vector<bool> visited(vertices.size(), false);
+
+        for (std::size_t start = 0; start < vertices.size(); ++start) {
+
+            if (visited[start]) {
+                continue;
+            }
+
+            // (vertex, parent) pairs; the root's parent is itself.
+            std::vector<std::pair<std::size_t, std::size_t>> pending;
+            pending.push_back({start, start});
+            visited[start] = true;
+
+            while (!pending.empty()) {
+
+                const auto [current, parent] = pending.back();
+                pending.pop_back();
+
+                for (const Edge& edge : vertices[current].edges) {
+
+                    if (edge.destination == current) {
+                        return true;
+                    }
+
+                    if (!visited[edge.destination]) {
+                        visited[edge.destination] = true;
+                        pending.push_back({edge.destination, current});
+                    }
+                    else if (edge.destination != parent) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
     // Check whether graph is empty.
     bool empty() const noexcept {
         return vertices.empty();

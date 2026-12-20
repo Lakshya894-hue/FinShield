@@ -49,6 +49,10 @@ The fan-out count is an estimate. In a 20,000-trial check at the default precisi
 
 Scores add up and are capped at 100. A blacklisted account alone scores 70, which is Critical, so the payment is held.
 
+### Network rules (Milestone 32)
+
+Four more rules look at how accounts are connected: Fraud Ring (35), Pass-Through Account (30), Shared Device (20) and Lookalike Payee (30). They are described in `docs/FRAUD_NETWORK_AND_SCAM_API.md`.
+
 ## Fraud blacklist (administrators only)
 
 `POST /api/admin/blacklist` adds an account:

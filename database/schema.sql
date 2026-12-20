@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS accounts (
     pin_failed_attempts TINYINT UNSIGNED NOT NULL DEFAULT 0,
     pin_locked_until DATETIME(3) NULL,
 
+    -- Verified merchant: payees that imitate it are flagged (Milestone 32).
+    is_verified_merchant TINYINT(1) NOT NULL DEFAULT 0,
+
     created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
         ON UPDATE CURRENT_TIMESTAMP(3),
@@ -257,4 +260,30 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
 
     CONSTRAINT chk_ledger_balance CHECK (balance_after_paise >= 0)
 
+) ENGINE=InnoDB;
+
+
+-- =========================================
+-- ACCOUNT DEVICES (Milestone 32)
+-- =========================================
+
+-- Devices each account has used. Accounts sharing a device are grouped
+-- by the fraud engine (union-find) to spot mule-account farms.
+CREATE TABLE IF NOT EXISTS account_devices (
+    account_id BIGINT UNSIGNED NOT NULL,
+
+    -- Random ID the app stores on the device (not a hardware identifier).
+    device_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+
+    first_seen DATETIME(3) NOT NULL,
+    last_seen DATETIME(3) NOT NULL,
+
+    PRIMARY KEY (account_id, device_id),
+
+    KEY idx_account_devices_device (device_id),
+
+    CONSTRAINT fk_account_devices_account
+        FOREIGN KEY (account_id)
+        REFERENCES accounts(account_id)
+        ON DELETE CASCADE
 ) ENGINE=InnoDB;

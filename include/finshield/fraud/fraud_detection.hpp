@@ -6,6 +6,7 @@
 #include "finshield/dsa/hash_set.hpp"
 #include "finshield/dsa/hyperloglog.hpp"
 #include "finshield/dsa/sliding_window.hpp"
+#include "finshield/fraud/fraud_network.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -29,7 +30,12 @@ enum class FraudRule {
     UnusualSpending,
     SuspiciousRecipient,
     BlacklistedAccount,
-    ReceiverFanOut
+    ReceiverFanOut,
+    // Milestone 32: network rules
+    FraudRing,
+    PassThrough,
+    SharedDevice,
+    LookalikePayee
 };
 
 // Overall risk classification.
@@ -84,6 +90,14 @@ struct FraudDetectionConfig {
     int blacklistRiskPoints = 70;
     int fanOutRiskPoints = 25;
 
+    // Milestone 32: network rules.
+    int fraudRingRiskPoints = 35;
+    int passThroughRiskPoints = 30;
+    int sharedDeviceRiskPoints = 20;
+    int lookalikePayeeRiskPoints = 30;
+
+    NetworkConfig network;
+
     // Memory limits for the in-memory detection history.
     std::size_t maxRecentTransactions = 10'000;
     std::size_t maxAmountSamplesPerSender = 500;
@@ -118,6 +132,19 @@ struct FraudAssessment {
     }
 };
 
+// Extra facts about a payment that the transaction itself does not carry.
+struct AssessmentContext {
+    // Receiver's UPI ID, for the lookalike-payee rule. Empty if unknown.
+    std::string receiverUpiId;
+};
+
+// Everything the network knows about one account (for investigators).
+struct AccountNetworkReport {
+    std::vector<AccountId> ring;
+    std::vector<AccountId> deviceCluster;
+    std::vector<std::vector<TransferHop>> muleChains;
+};
+
 // Stateful, rule-based transaction fraud detection engine.
 //
 // Data structures used:
@@ -140,7 +167,8 @@ public:
     // Analyse a transaction against previously recorded activity.
     // This function does not modify the engine's history.
     FraudAssessment assess(
-        const Transaction& transaction
+        const Transaction& transaction,
+        const AssessmentContext& context = {}
     ) const;
 
     // Record a transaction after it has been successfully persisted.
@@ -157,6 +185,21 @@ public:
     bool isBlacklisted(AccountId accountId) const;
 
     std::size_t blacklistSize() const;
+
+    // ---------------- Milestone 32: network ----------------
+
+    void recordDevice(AccountId accountId, const std::string& deviceId);
+
+    // Returns false if the UPI ID was already verified.
+    bool addVerifiedMerchant(const std::string& upiId);
+
+    bool isVerifiedMerchant(const std::string& upiId) const;
+
+    std::optional<std::string> lookalikeMerchant(const std::string& upiId) const;
+
+    std::vector<std::vector<AccountId>> fraudRings() const;
+
+    AccountNetworkReport networkReport(AccountId accountId) const;
 
 private:
 
@@ -233,6 +276,9 @@ private:
     // the hash set confirms a possible match so there are no false positives.
     BloomFilter<AccountId> blacklistFilter_;
     HashSet<AccountId> blacklist_;
+
+    // Rings, mule chains, device clusters and lookalike merchants.
+    FraudNetwork network_;
 
     // Protect shared detection history when API requests run concurrently.
     mutable std::mutex mutex_;

@@ -95,7 +95,8 @@ FraudDetectionEngine::FraudDetectionEngine(
       blacklistFilter_(
           config_.expectedBlacklistSize,
           config_.blacklistFalsePositiveRate
-      ) {}
+      ),
+      network_(config_.network) {}
 
 
 // =====================================================
@@ -170,7 +171,11 @@ void FraudDetectionEngine::validateConfig(
         config.unusualSpendingRiskPoints,
         config.suspiciousRecipientRiskPoints,
         config.blacklistRiskPoints,
-        config.fanOutRiskPoints
+        config.fanOutRiskPoints,
+        config.fraudRingRiskPoints,
+        config.passThroughRiskPoints,
+        config.sharedDeviceRiskPoints,
+        config.lookalikePayeeRiskPoints
     };
 
     for (const int points : riskPoints) {
@@ -290,7 +295,8 @@ void FraudDetectionEngine::addRuleHit(
 // =====================================================
 
 FraudAssessment FraudDetectionEngine::assess(
-    const Transaction& transaction
+    const Transaction& transaction,
+    const AssessmentContext& context
 ) const {
 
     validateTransaction(transaction);
@@ -534,6 +540,101 @@ FraudAssessment FraudDetectionEngine::assess(
 
 
     // =================================================
+    // RULE 8: FRAUD RING (Tarjan SCC)
+    // =================================================
+
+    // Either party already belongs to a group that passes money round in
+    // a circle, or this payment would close such a circle.
+    {
+        const auto senderRing = network_.ringOf(transaction.senderId);
+        const auto receiverRing = network_.ringOf(transaction.receiverId);
+        const auto closedLoop = network_.closesRing(
+            transaction.senderId, transaction.receiverId
+        );
+
+        if (!senderRing.empty() || !receiverRing.empty() || closedLoop) {
+            std::string description;
+
+            if (closedLoop) {
+                description = "This payment closes a loop of " +
+                    std::to_string(*closedLoop) +
+                    " accounts passing money in a circle.";
+            }
+            else {
+                const auto& ring = !senderRing.empty() ? senderRing : receiverRing;
+                description =
+                    std::string(!senderRing.empty() ? "The sender" : "The receiver") +
+                    " belongs to a ring of " + std::to_string(ring.size()) +
+                    " accounts passing money in a circle.";
+            }
+
+            addRuleHit(
+                assessment,
+                FraudRule::FraudRing,
+                config_.fraudRingRiskPoints,
+                description
+            );
+        }
+    }
+
+
+    // =================================================
+    // RULE 9: PASS-THROUGH (MULE) ACCOUNT
+    // =================================================
+
+    if (const auto signal = network_.passThrough(transaction)) {
+        addRuleHit(
+            assessment,
+            FraudRule::PassThrough,
+            config_.passThroughRiskPoints,
+            "The sender is forwarding most of the money it received in the "
+            "last " + std::to_string(config_.network.passThroughWindow.count()) +
+            " minutes, a typical money-mule pattern."
+        );
+    }
+
+
+    // =================================================
+    // RULE 10: SHARED DEVICE (DisjointSetUnion)
+    // =================================================
+
+    {
+        const std::size_t clusterSize =
+            network_.deviceClusterSize(transaction.senderId);
+
+        if (clusterSize >= config_.network.sharedDeviceAccountLimit) {
+            addRuleHit(
+                assessment,
+                FraudRule::SharedDevice,
+                config_.sharedDeviceRiskPoints,
+                "The sender's device is linked to " +
+                    std::to_string(clusterSize) +
+                    " accounts; mule operators run many accounts on one phone."
+            );
+        }
+    }
+
+
+    // =================================================
+    // RULE 11: LOOKALIKE PAYEE (BK-tree)
+    // =================================================
+
+    if (!context.receiverUpiId.empty()) {
+        if (const auto imitated =
+                network_.lookalikeMerchant(context.receiverUpiId)) {
+            addRuleHit(
+                assessment,
+                FraudRule::LookalikePayee,
+                config_.lookalikePayeeRiskPoints,
+                "Payee " + context.receiverUpiId +
+                    " looks like the verified merchant " + *imitated +
+                    " but is a different account."
+            );
+        }
+    }
+
+
+    // =================================================
     // FINAL RISK ASSESSMENT
     // =================================================
 
@@ -582,6 +683,8 @@ bool FraudDetectionEngine::record(
 
     // Store transaction activity for future detection rules.
     recentTransactions_.push_back(transaction);
+
+    network_.recordTransaction(transaction);
 
     while (recentTransactions_.size() >
            config_.maxRecentTransactions) {
@@ -684,6 +787,53 @@ std::size_t FraudDetectionEngine::blacklistSize() const {
 // Human-Readable Rule Names
 // =====================================================
 
+// =====================================================
+// Network (Milestone 32)
+// =====================================================
+
+void FraudDetectionEngine::recordDevice(
+    AccountId accountId,
+    const std::string& deviceId
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    network_.recordDevice(accountId, deviceId);
+}
+
+bool FraudDetectionEngine::addVerifiedMerchant(const std::string& upiId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return network_.addVerifiedMerchant(upiId);
+}
+
+bool FraudDetectionEngine::isVerifiedMerchant(const std::string& upiId) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return network_.isVerifiedMerchant(upiId);
+}
+
+std::optional<std::string> FraudDetectionEngine::lookalikeMerchant(
+    const std::string& upiId
+) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return network_.lookalikeMerchant(upiId);
+}
+
+std::vector<std::vector<AccountId>> FraudDetectionEngine::fraudRings() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return network_.rings();
+}
+
+AccountNetworkReport FraudDetectionEngine::networkReport(
+    AccountId accountId
+) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    AccountNetworkReport report;
+    report.ring = network_.ringOf(accountId);
+    report.deviceCluster = network_.deviceCluster(accountId);
+    report.muleChains = network_.muleChainsFrom(accountId);
+    return report;
+}
+
+
 const char* toString(FraudRule rule) noexcept {
 
     switch (rule) {
@@ -708,6 +858,18 @@ const char* toString(FraudRule rule) noexcept {
 
         case FraudRule::ReceiverFanOut:
             return "Receiver Fan-Out";
+
+        case FraudRule::FraudRing:
+            return "Fraud Ring";
+
+        case FraudRule::PassThrough:
+            return "Pass-Through Account";
+
+        case FraudRule::SharedDevice:
+            return "Shared Device";
+
+        case FraudRule::LookalikePayee:
+            return "Lookalike Payee";
     }
 
     return "Unknown Rule";

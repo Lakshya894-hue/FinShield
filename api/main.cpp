@@ -4,6 +4,7 @@
 #include "finshield/database/database.hpp"
 #include "finshield/dsa/lru_cache.hpp"
 #include "finshield/fraud/fraud_detection.hpp"
+#include "finshield/scam/scam_detector.hpp"
 #include "crow/middlewares/cors.h"
 
 #include <crow.h>
@@ -484,6 +485,40 @@ bool validFullName(const std::string& name) {
            std::isspace(static_cast<unsigned char>(name.back())) == 0;
 }
 
+// Device ID sent by the app in X-Device-Id: 8-64 of A-Z a-z 0-9 - _.
+bool validDeviceId(const std::string& deviceId) {
+    if (deviceId.size() < 8 || deviceId.size() > 64) {
+        return false;
+    }
+    for (unsigned char character : deviceId) {
+        if (!std::isalnum(character) && character != '-' && character != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Read the optional X-Device-Id header. Returns false if it is present
+// but malformed; an absent header leaves deviceId empty.
+bool readDeviceId(const crow::request& request, std::string& deviceId) {
+    deviceId = request.get_header_value("X-Device-Id");
+    return deviceId.empty() || validDeviceId(deviceId);
+}
+
+// Convert a byte offset in UTF-8 text to a UTF-16 offset, which is how
+// JavaScript strings count characters (for highlighting in the browser).
+std::size_t utf16Offset(const std::string& text, std::size_t byteOffset) {
+    std::size_t units = 0;
+    for (std::size_t index = 0; index < byteOffset && index < text.size(); ++index) {
+        const auto byte = static_cast<unsigned char>(text[index]);
+        if ((byte & 0xC0) == 0x80) {
+            continue;  // continuation byte
+        }
+        units += byte >= 0xF0 ? 2 : 1;  // 4-byte sequences are surrogate pairs
+    }
+    return units;
+}
+
 // Idempotency key: 8-128 of A-Z a-z 0-9 - _ (a UUID fits).
 bool validIdempotencyKey(const std::string& key) {
     if (key.size() < 8 || key.size() > 128) {
@@ -666,6 +701,34 @@ int main() {
     }
 
     // ==========================================
+    // Recover devices and verified merchants (Milestone 32)
+    // ==========================================
+
+    try {
+        std::cout << "Recovering fraud network...\n";
+
+        const auto devices = database->loadAccountDevices();
+        for (const auto& device : devices) {
+            fraudEngine.recordDevice(device.accountId, device.deviceId);
+        }
+
+        const auto merchants = database->loadVerifiedMerchantUpiIds();
+        for (const auto& upiId : merchants) {
+            fraudEngine.addVerifiedMerchant(upiId);
+        }
+
+        std::cout << "Account devices: " << devices.size() << '\n';
+        std::cout << "Verified merchants: " << merchants.size() << "\n\n";
+    }
+    catch (const std::exception& exception) {
+        std::cerr << "Fraud network recovery failed: "
+                  << exception.what() << '\n';
+        return 1;
+    }
+
+    const finshield::scam::ScamDetector scamDetector;
+
+    // ==========================================
     // Recover analytics from MySQL at startup
     // ==========================================
 
@@ -771,6 +834,32 @@ int main() {
         }
     };
 
+    // Save that an account used a device, then tell the fraud engine.
+    // Saved first so a restart never loses a device link.
+    auto rememberDevice = [&](AccountId accountId, const std::string& deviceId) {
+        if (deviceId.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> databaseLock(databaseMutex);
+            database->recordAccountDevice(accountId, deviceId);
+        }
+        fraudEngine.recordDevice(accountId, deviceId);
+    };
+
+    // Authenticate an administrator; on failure, fill `failure`.
+    auto requireAdmin = [&](const crow::request& request,
+                            crow::response& failure)
+        -> std::optional<finshield::auth::SessionIdentity> {
+        auto identity = requireIdentity(request, failure);
+        if (identity.has_value() &&
+            identity->role != finshield::auth::UserRole::Admin) {
+            failure = errorResponse(403, "Administrator privileges are required.");
+            return std::nullopt;
+        }
+        return identity;
+    };
+
     // Locked-PIN response with the time the lock ends.
     auto pinLockedResponse = [](finshield::Timestamp lockedUntil) {
         crow::json::wvalue body;
@@ -855,7 +944,7 @@ int main() {
         crow::HTTPMethod::Post,
         crow::HTTPMethod::Options
     )
-    .headers("Content-Type", "Authorization")
+    .headers("Content-Type", "Authorization", "X-Device-Id")
     .max_age(600);
 
     // =====================================================
@@ -1343,6 +1432,11 @@ int main() {
             return errorResponse(422, "UPI ID must look like name@bank (3-50 characters before @, letters after).");
         }
 
+        std::string deviceId;
+        if (!readDeviceId(request, deviceId)) {
+            return errorResponse(400, "X-Device-Id must be 8-64 letters, digits, hyphens or underscores.");
+        }
+
         if (!validFullName(fullName)) {
             return errorResponse(422, "Full name must be 2-120 characters.");
         }
@@ -1364,6 +1458,8 @@ int main() {
             if (result == finshield::database::CreateAccountResult::UserAlreadyLinked) {
                 return errorResponse(409, "A payment account is already linked to this profile.");
             }
+
+            rememberDevice(created.accountId, deviceId);
 
             crow::json::wvalue response;
             response["message"] =
@@ -1504,6 +1600,12 @@ int main() {
             crow::json::wvalue response;
             response["upiId"] = account->upiId;
             response["fullName"] = account->fullName;
+
+            // Milestone 32: warn when a payee imitates a verified merchant.
+            response["verifiedMerchant"] = fraudEngine.isVerifiedMerchant(account->upiId);
+            if (const auto original = fraudEngine.lookalikeMerchant(account->upiId)) {
+                response["lookalikeOf"] = *original;
+            }
             return crow::response(200, std::move(response));
         }
         catch (const std::exception&) {
@@ -1582,6 +1684,11 @@ int main() {
             return errorResponse(422, "Amount exceeds the UPI per-transaction limit of Rs 1,00,000.");
         }
 
+        std::string deviceId;
+        if (!readDeviceId(request, deviceId)) {
+            return errorResponse(400, "X-Device-Id must be 8-64 letters, digits, hyphens or underscores.");
+        }
+
         try {
             const auto receiver = resolveUpiId(receiverUpiId);
             if (!receiver.has_value()) {
@@ -1625,6 +1732,10 @@ int main() {
                 return std::move(*pinFailure);
             }
 
+            // The device is linked before the fraud check so the
+            // shared-device rule sees this payment's device.
+            rememberDevice(senderId, deviceId);
+
             std::lock_guard<std::mutex> pipelineLock(fraudPipelineMutex);
 
             {
@@ -1650,7 +1761,10 @@ int main() {
                     std::chrono::system_clock::now()
                 );
 
-            const auto assessment = fraudEngine.assess(transaction);
+            finshield::fraud::AssessmentContext context;
+            context.receiverUpiId = receiver->upiId;
+
+            const auto assessment = fraudEngine.assess(transaction, context);
 
             const bool requiresReview =
                 assessment.recommendedAction ==
@@ -1755,6 +1869,264 @@ int main() {
         }
         catch (const std::exception&) {
             return errorResponse(500, "Payment could not be completed.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 32: Admin - Mark an Account as a Verified Merchant
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/accounts/<string>/verify-merchant")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request,
+         const std::string& accountIdText) -> crow::response {
+        crow::response failure;
+        if (!requireAdmin(request, failure).has_value()) {
+            return failure;
+        }
+
+        std::uint64_t accountId = 0;
+        if (!parseUnsignedText(accountIdText, accountId) || accountId == 0) {
+            return errorResponse(400, "Account ID must be a positive integer.");
+        }
+
+        try {
+            std::optional<finshield::database::PaymentAccount> account;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                if (database->setVerifiedMerchant(static_cast<AccountId>(accountId), true)) {
+                    account = database->findAccountById(static_cast<AccountId>(accountId));
+                }
+            }
+
+            if (!account.has_value()) {
+                return errorResponse(404, "Payment account was not found.");
+            }
+
+            if (account->upiId.empty()) {
+                return errorResponse(422, "Only accounts with a UPI ID can be verified merchants.");
+            }
+
+            const bool added = fraudEngine.addVerifiedMerchant(account->upiId);
+
+            crow::json::wvalue response;
+            response["message"] = added
+                ? "Account marked as a verified merchant. Payees imitating it will be flagged."
+                : "Account was already a verified merchant.";
+            response["accountId"] = std::to_string(account->accountId);
+            response["upiId"] = account->upiId;
+            return crow::response(added ? 201 : 200, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Merchant could not be verified.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 32: Admin - Fraud Rings (Tarjan SCC)
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/fraud/rings")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireAdmin(request, failure).has_value()) {
+            return failure;
+        }
+
+        try {
+            const auto rings = fraudEngine.fraudRings();
+
+            crow::json::wvalue::list ringList;
+            for (const auto& ring : rings) {
+                crow::json::wvalue::list members;
+                for (const AccountId member : ring) {
+                    members.emplace_back(std::to_string(member));
+                }
+
+                crow::json::wvalue item;
+                item["size"] = ring.size();
+                item["accountIds"] = std::move(members);
+                ringList.emplace_back(std::move(item));
+            }
+
+            crow::json::wvalue response;
+            response["count"] = rings.size();
+            response["rings"] = std::move(ringList);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Fraud rings could not be computed.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 32: Admin - One Account's Fraud Network
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/admin/fraud/accounts/<string>/network")
+    ([&](const crow::request& request,
+         const std::string& accountIdText) -> crow::response {
+        crow::response failure;
+        if (!requireAdmin(request, failure).has_value()) {
+            return failure;
+        }
+
+        std::uint64_t accountId = 0;
+        if (!parseUnsignedText(accountIdText, accountId) || accountId == 0) {
+            return errorResponse(400, "Account ID must be a positive integer.");
+        }
+
+        try {
+            const auto report = fraudEngine.networkReport(static_cast<AccountId>(accountId));
+
+            auto idList = [](const std::vector<AccountId>& ids) {
+                crow::json::wvalue::list list;
+                for (const AccountId id : ids) {
+                    list.emplace_back(std::to_string(id));
+                }
+                return list;
+            };
+
+            crow::json::wvalue::list chains;
+            for (const auto& chain : report.muleChains) {
+                crow::json::wvalue::list hops;
+                for (const auto& hop : chain) {
+                    crow::json::wvalue item;
+                    item["transactionId"] = std::to_string(hop.transactionId);
+                    item["fromAccountId"] = std::to_string(hop.from);
+                    item["toAccountId"] = std::to_string(hop.to);
+                    item["amountPaise"] = std::to_string(hop.amount);
+                    item["atEpochMs"] = std::to_string(hop.at.time_since_epoch().count());
+                    hops.emplace_back(std::move(item));
+                }
+                chains.emplace_back(std::move(hops));
+            }
+
+            crow::json::wvalue response;
+            response["accountId"] = std::to_string(accountId);
+            response["inFraudRing"] = !report.ring.empty();
+            response["ring"] = idList(report.ring);
+            response["deviceCluster"] = idList(report.deviceCluster);
+            response["muleChains"] = std::move(chains);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Account network could not be computed.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 32: Scam Message Checker
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/scam/check-message")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireIdentity(request, failure).has_value()) {
+            return failure;
+        }
+
+        if (request.body.size() > 16384) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        std::string message;
+        if (!readStringField(body, "message", message, 2000)) {
+            return errorResponse(400, "message must be a non-empty string of at most 2000 bytes.");
+        }
+
+        try {
+            const auto report = scamDetector.analyze(message);
+
+            crow::json::wvalue::list phrases;
+            for (const auto& phrase : report.phrases) {
+                crow::json::wvalue item;
+                item["phrase"] = phrase.phrase;
+                item["category"] = finshield::scam::toCode(phrase.category);
+                item["categoryName"] = finshield::scam::toString(phrase.category);
+                const auto start = utf16Offset(message, phrase.start);
+                item["start"] = start;
+                item["length"] = utf16Offset(message, phrase.start + phrase.length) - start;
+                phrases.emplace_back(std::move(item));
+            }
+
+            int linkedRisk = 0;
+
+            crow::json::wvalue::list links;
+            for (const auto& link : report.links) {
+                crow::json::wvalue item;
+                item["url"] = link.url;
+                item["host"] = link.host;
+                const auto start = utf16Offset(message, link.start);
+                item["start"] = start;
+                item["length"] = utf16Offset(message, link.start + link.length) - start;
+                item["riskPoints"] = link.riskPoints;
+
+                crow::json::wvalue::list reasons;
+                for (const auto& reason : link.reasons) {
+                    reasons.emplace_back(reason);
+                }
+                item["reasons"] = std::move(reasons);
+                links.emplace_back(std::move(item));
+            }
+
+            // UPI IDs in the message are checked against verified merchants.
+            crow::json::wvalue::list upiIds;
+            for (const auto& mention : report.upiIds) {
+                crow::json::wvalue item;
+                item["upiId"] = mention.upiId;
+                const auto start = utf16Offset(message, mention.start);
+                item["start"] = start;
+                item["length"] = utf16Offset(message, mention.start + mention.length) - start;
+                item["verifiedMerchant"] = fraudEngine.isVerifiedMerchant(mention.upiId);
+                if (const auto original = fraudEngine.lookalikeMerchant(mention.upiId)) {
+                    item["lookalikeOf"] = *original;
+                    linkedRisk += 30;
+                }
+                upiIds.emplace_back(std::move(item));
+            }
+
+            const int score = std::min(report.riskScore + linkedRisk, 100);
+            const auto verdict =
+                score >= 50 ? finshield::scam::Verdict::LikelyScam
+                : score >= 20 ? finshield::scam::Verdict::Suspicious
+                              : finshield::scam::Verdict::Safe;
+
+            crow::json::wvalue::list advice;
+            for (const auto& tip : report.advice) {
+                advice.emplace_back(tip);
+            }
+            if (linkedRisk > 0) {
+                advice.emplace_back(
+                    "A UPI ID in this message imitates a verified merchant. "
+                    "Check the name shown before paying."
+                );
+            }
+
+            crow::json::wvalue response;
+            response["riskScore"] = score;
+            response["verdict"] =
+                verdict == finshield::scam::Verdict::LikelyScam ? "likely_scam"
+                : verdict == finshield::scam::Verdict::Suspicious ? "suspicious"
+                                                                  : "safe";
+            response["verdictName"] = finshield::scam::toString(verdict);
+            response["phrases"] = std::move(phrases);
+            response["links"] = std::move(links);
+            response["upiIds"] = std::move(upiIds);
+            response["advice"] = std::move(advice);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Message could not be checked.");
         }
     });
 

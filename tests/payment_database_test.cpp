@@ -1,8 +1,10 @@
-// Milestone 31: payment persistence tests against a real database.
+// Milestone 31-32: payment and fraud-network persistence tests against a
+// real database.
 // Uses FINSHIELD_DB_NAME (set to finshield_auth_test_db by CTest).
 
 #include "finshield/database/database.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -411,6 +413,56 @@ void testPinLockout() {
           "A correct PIN should clear earlier failures.");
 }
 
+void testAccountDevices() {
+    Database database(config());
+    const std::string tag = runTag();
+    const auto first = createAccount(database, "devA" + tag + "@test", 0);
+    const auto second = createAccount(database, "devB" + tag + "@test", 0);
+    const std::string device = "dev-" + tag;
+
+    check(database.recordAccountDevice(first.accountId, device) == PersistResult::Inserted,
+          "First use of a device is new.");
+    check(database.recordAccountDevice(first.accountId, device) == PersistResult::Duplicate,
+          "Second use of the same device is not new.");
+    check(database.recordAccountDevice(second.accountId, device) == PersistResult::Inserted,
+          "Another account on the same device is new.");
+
+    const auto devices = database.loadAccountDevices();
+    const auto count = std::count_if(devices.begin(), devices.end(),
+        [&](const AccountDevice& entry) { return entry.deviceId == device; });
+    check(count == 2, "Both accounts are linked to the device.");
+
+    bool rejected = false;
+    try {
+        database.recordAccountDevice(first.accountId, std::string(65, 'x'));
+    }
+    catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "Over-long device IDs are rejected.");
+}
+
+void testVerifiedMerchants() {
+    Database database(config());
+    const std::string upiId = "shop" + runTag() + "@test";
+    const auto account = createAccount(database, upiId, 0);
+
+    auto merchants = database.loadVerifiedMerchantUpiIds();
+    check(std::find(merchants.begin(), merchants.end(), upiId) == merchants.end(),
+          "A new account is not a verified merchant.");
+
+    check(database.setVerifiedMerchant(account.accountId, true), "Account can be verified.");
+    check(database.setVerifiedMerchant(account.accountId, true),
+          "Verifying twice still reports the account exists.");
+
+    merchants = database.loadVerifiedMerchantUpiIds();
+    check(std::find(merchants.begin(), merchants.end(), upiId) != merchants.end(),
+          "Verified merchant is loaded.");
+
+    check(!database.setVerifiedMerchant(987654321098765ULL, true),
+          "A missing account cannot be verified.");
+}
+
 void testLedgerBalances() {
     Database database(config());
 
@@ -436,6 +488,8 @@ int main() {
         {"New-account limit", testNewAccountLimit},
         {"Concurrent payments respect daily limit", testConcurrentPaymentsRespectDailyLimit},
         {"UPI PIN lockout", testPinLockout},
+        {"Account devices", testAccountDevices},
+        {"Verified merchants", testVerifiedMerchants},
         {"Ledger balances", testLedgerBalances}
     };
 

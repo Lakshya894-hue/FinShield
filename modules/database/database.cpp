@@ -268,6 +268,18 @@ std::string ruleCodeToString(
 
         case FraudRule::ReceiverFanOut:
             return "receiver_fan_out";
+
+        case FraudRule::FraudRing:
+            return "fraud_ring";
+
+        case FraudRule::PassThrough:
+            return "pass_through";
+
+        case FraudRule::SharedDevice:
+            return "shared_device";
+
+        case FraudRule::LookalikePayee:
+            return "lookalike_payee";
     }
 
     throw std::invalid_argument("Invalid fraud rule.");
@@ -2794,6 +2806,203 @@ void Database::clearPinFailures(AccountId accountId) {
     if (mysql_stmt_execute(statement.get()) != 0) {
         checkStatement(statement.get(), "Clearing PIN failures failed");
     }
+}
+
+// =====================================================
+// Fraud network (Milestone 32)
+// =====================================================
+
+PersistResult Database::recordAccountDevice(
+    AccountId accountId,
+    const std::string& deviceId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (accountId == 0 || deviceId.empty() || deviceId.size() > 64) {
+        throw std::invalid_argument("Account ID and a 1-64 character device ID are required.");
+    }
+
+    StatementGuard statement(connection_);
+
+    prepareStatement(
+        statement.get(),
+        "INSERT INTO account_devices "
+        "(account_id, device_id, first_seen, last_seen) "
+        "VALUES (?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3)) "
+        "ON DUPLICATE KEY UPDATE last_seen = UTC_TIMESTAMP(3)",
+        "device insert"
+    );
+
+    unsigned long long account = accountId;
+    unsigned long deviceLength = 0;
+
+    MYSQL_BIND parameters[2]{};
+    bindUnsigned(parameters[0], account);
+    bindString(parameters[1], deviceId, deviceLength);
+
+    if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+        checkStatement(statement.get(), "Binding device insert failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Saving account device failed");
+    }
+
+    // 1 = new row, 2 = existing row updated, 0 = existing row unchanged.
+    return mysql_stmt_affected_rows(statement.get()) == 1
+        ? PersistResult::Inserted
+        : PersistResult::Duplicate;
+}
+
+std::vector<AccountDevice> Database::loadAccountDevices() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    StatementGuard statement(connection_);
+
+    prepareStatement(
+        statement.get(),
+        "SELECT account_id, device_id FROM account_devices "
+        "ORDER BY first_seen ASC, account_id ASC",
+        "device recovery"
+    );
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Loading account devices failed");
+    }
+
+    unsigned long long account = 0;
+    char deviceBuffer[65]{};
+    unsigned long deviceLength = 0;
+
+    MYSQL_BIND results[2]{};
+    bindUnsigned(results[0], account);
+    results[1].buffer_type = MYSQL_TYPE_STRING;
+    results[1].buffer = deviceBuffer;
+    results[1].buffer_length = sizeof(deviceBuffer);
+    results[1].length = &deviceLength;
+
+    if (mysql_stmt_bind_result(statement.get(), results) != 0 ||
+        mysql_stmt_store_result(statement.get()) != 0) {
+        checkStatement(statement.get(), "Reading account devices failed");
+    }
+
+    std::vector<AccountDevice> devices;
+
+    while (true) {
+        const int fetchResult = mysql_stmt_fetch(statement.get());
+
+        if (fetchResult == MYSQL_NO_DATA) {
+            break;
+        }
+
+        if (fetchResult != 0 || account == 0 ||
+            deviceLength == 0 || deviceLength > 64) {
+            throw std::runtime_error("Invalid account device record.");
+        }
+
+        AccountDevice device;
+        device.accountId = static_cast<AccountId>(account);
+        device.deviceId = std::string(deviceBuffer, deviceLength);
+        devices.push_back(std::move(device));
+    }
+
+    return devices;
+}
+
+bool Database::setVerifiedMerchant(AccountId accountId, bool verified) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (accountId == 0) {
+        throw std::invalid_argument("Account ID must be positive.");
+    }
+
+    StatementGuard statement(connection_);
+
+    prepareStatement(
+        statement.get(),
+        "UPDATE accounts SET is_verified_merchant = ? WHERE account_id = ?",
+        "merchant update"
+    );
+
+    long long flag = verified ? 1 : 0;
+    unsigned long long account = accountId;
+
+    MYSQL_BIND parameters[2]{};
+    bindSigned(parameters[0], flag);
+    bindUnsigned(parameters[1], account);
+
+    if (mysql_stmt_bind_param(statement.get(), parameters) != 0) {
+        checkStatement(statement.get(), "Binding merchant update failed");
+    }
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Saving merchant flag failed");
+    }
+
+    // 0 rows changed also happens when the flag already had this value.
+    if (mysql_stmt_affected_rows(statement.get()) == 0) {
+        return findAccountById(accountId).has_value();
+    }
+
+    return true;
+}
+
+std::vector<std::string> Database::loadVerifiedMerchantUpiIds() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    StatementGuard statement(connection_);
+
+    prepareStatement(
+        statement.get(),
+        "SELECT upi_id FROM accounts "
+        "WHERE is_verified_merchant = 1 AND upi_id IS NOT NULL "
+        "ORDER BY account_id ASC",
+        "merchant recovery"
+    );
+
+    if (mysql_stmt_execute(statement.get()) != 0) {
+        checkStatement(statement.get(), "Loading verified merchants failed");
+    }
+
+    char upiBuffer[101]{};
+    unsigned long upiLength = 0;
+
+    MYSQL_BIND result{};
+    result.buffer_type = MYSQL_TYPE_STRING;
+    result.buffer = upiBuffer;
+    result.buffer_length = sizeof(upiBuffer);
+    result.length = &upiLength;
+
+    if (mysql_stmt_bind_result(statement.get(), &result) != 0 ||
+        mysql_stmt_store_result(statement.get()) != 0) {
+        checkStatement(statement.get(), "Reading verified merchants failed");
+    }
+
+    std::vector<std::string> merchants;
+
+    while (true) {
+        const int fetchResult = mysql_stmt_fetch(statement.get());
+
+        if (fetchResult == MYSQL_NO_DATA) {
+            break;
+        }
+
+        if (fetchResult != 0 || upiLength == 0 || upiLength > 100) {
+            throw std::runtime_error("Invalid verified merchant record.");
+        }
+
+        merchants.emplace_back(upiBuffer, upiLength);
+    }
+
+    return merchants;
 }
 
 } // END finshield::database

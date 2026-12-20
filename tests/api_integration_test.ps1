@@ -11,6 +11,7 @@ $ErrorActionPreference = "Stop"
 $baseUrl = "http://127.0.0.1:8080"
 $script:server = $null
 $script:authToken = $null
+$script:deviceId = $null
 
 # Always use isolated API integration data. This process does not touch finshield_db.
 $env:FINSHIELD_DB_NAME = "finshield_api_test_db"
@@ -74,6 +75,11 @@ function Invoke-ApiRequest {
                 [System.Text.Encoding]::UTF8,
                 "application/json"
             )
+        }
+
+        # Milestone 32: the app's device ID, when a test sets one.
+        if (-not [string]::IsNullOrWhiteSpace($script:deviceId)) {
+            $request.Headers.TryAddWithoutValidation("X-Device-Id", $script:deviceId) | Out-Null
         }
 
         if (-not [string]::IsNullOrWhiteSpace($script:authToken)) {
@@ -888,6 +894,166 @@ try {
     $result = Invoke-ApiRequest GET "/api/accounts/me"
     Assert-True ([bool]$result.Data.pinLocked) "Account reports the PIN lock"
 
+
+    # ------------------------------------------------------------
+    # Milestone 32: fraud rings, shared devices, lookalike payees
+    # and the scam message checker
+    # ------------------------------------------------------------
+    $ringPin = "395184"
+    $ringIds = @{}
+    $ringTokens = @{}
+    $ringUpis = @{
+        one   = "ringshopm$customerTag@finbank"
+        two   = "ringtwo$customerTag@finbank"
+        # Imitates ring one: "rn" reads as "m".
+        three = "ringshoprn$customerTag@finbank"
+    }
+
+    foreach ($name in @("one", "two", "three")) {
+        $ringTokens[$name] = New-TestCustomer "ring$name"
+        $script:authToken = $ringTokens[$name]
+        $script:deviceId = "dev-$name-$runId"
+        $result = Invoke-ApiRequest POST "/api/accounts" @{
+            upiId    = $ringUpis[$name]
+            fullName = "Ring $name"
+        }
+        Assert-Equal $result.StatusCode 201 "Ring account '$name' created"
+        $ringIds[$name] = [string]$result.Data.account.accountId
+
+        $result = Invoke-ApiRequest POST "/api/accounts/me/pin" @{ newPin = $ringPin }
+        Assert-Equal $result.StatusCode 200 "Ring account '$name' sets UPI PIN"
+    }
+
+    $script:deviceId = "bad id!"
+    $result = Invoke-ApiRequest POST "/api/payments" @{
+        receiverUpiId  = $ringUpis.two
+        amountPaise    = "100"
+        idempotencyKey = "baddevice-$runId"
+        upiPin         = $ringPin
+    }
+    Assert-Equal $result.StatusCode 400 "Malformed X-Device-Id rejected"
+
+    # Verified merchants.
+    $result = Invoke-ApiRequest POST "/api/admin/accounts/$($ringIds.one)/verify-merchant"
+    Assert-Equal $result.StatusCode 403 "Customer cannot verify merchants"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/accounts/$($ringIds.one)/verify-merchant"
+    Assert-Equal $result.StatusCode 201 "Administrator verifies a merchant"
+    Assert-Equal $result.Data.upiId $ringUpis.one "Verified merchant UPI ID"
+
+    $result = Invoke-ApiRequest POST "/api/admin/accounts/$($ringIds.one)/verify-merchant"
+    Assert-Equal $result.StatusCode 200 "Verifying twice is harmless"
+
+    $result = Invoke-ApiRequest POST "/api/admin/accounts/987654321098765/verify-merchant"
+    Assert-Equal $result.StatusCode 404 "Unknown account cannot be verified"
+
+    $script:authToken = $ringTokens.two
+    $result = Invoke-ApiRequest GET "/api/accounts/lookup?upiId=$($ringUpis.three)"
+    Assert-Equal $result.StatusCode 200 "Lookalike payee lookup"
+    Assert-Equal $result.Data.lookalikeOf $ringUpis.one "Lookup warns the payee imitates a verified merchant"
+    Assert-True (-not [bool]$result.Data.verifiedMerchant) "Lookalike payee is not verified"
+
+    $result = Invoke-ApiRequest GET "/api/accounts/lookup?upiId=$($ringUpis.one)"
+    Assert-True ([bool]$result.Data.verifiedMerchant) "Verified merchant shown as verified"
+    Assert-True ($null -eq $result.Data.lookalikeOf) "Verified merchant is not a lookalike"
+
+    # one -> two -> three -> one: a fraud ring.
+    function Send-RingPayment {
+        param([string]$From, [string]$To, [string]$Key, [string]$Amount = "10000")
+        $script:authToken = $ringTokens[$From]
+        return Invoke-ApiRequest POST "/api/payments" @{
+            receiverUpiId  = $ringUpis[$To]
+            amountPaise    = $Amount
+            idempotencyKey = "ring-$runId-$Key"
+            upiPin         = $ringPin
+        }
+    }
+
+    $script:deviceId = "dev-one-$runId"
+    $result = Send-RingPayment "one" "two" "a"
+    Assert-Equal $result.StatusCode 201 "Ring payment one -> two completes"
+    Assert-Equal @($result.Data.triggeredRules).Count 0 "First ring payment raises no rules"
+
+    $script:deviceId = "dev-two-$runId"
+    $result = Send-RingPayment "two" "three" "b"
+    Assert-Equal $result.StatusCode 201 "Payment to lookalike payee completes (monitored)"
+    $hits = @($result.Data.triggeredRules | Where-Object { $_.rule -eq "Lookalike Payee" })
+    Assert-Equal $hits.Count 1 "Lookalike Payee rule returned"
+
+    $script:deviceId = "dev-three-$runId"
+    $result = Send-RingPayment "three" "one" "c"
+    Assert-Equal $result.StatusCode 201 "Ring-closing payment completes (monitored)"
+    $hits = @($result.Data.triggeredRules | Where-Object { $_.rule -eq "Fraud Ring" })
+    Assert-Equal $hits.Count 1 "Fraud Ring rule returned"
+
+    $script:authToken = $ringTokens.one
+    $result = Invoke-ApiRequest GET "/api/admin/fraud/rings"
+    Assert-Equal $result.StatusCode 403 "Customer cannot list fraud rings"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest GET "/api/admin/fraud/rings"
+    Assert-Equal $result.StatusCode 200 "Administrator lists fraud rings"
+    $ourRing = @($result.Data.rings | Where-Object { $_.accountIds -contains $ringIds.one })
+    Assert-Equal $ourRing.Count 1 "Ring found by Tarjan SCC"
+    Assert-Equal ([int]$ourRing[0].size) 3 "Ring has three accounts"
+
+    # Three accounts on one phone: the third payment is held.
+    # (New amounts, so the Repeated Payment rule does not fire.)
+    $script:deviceId = "farm-$runId"
+    $result = Send-RingPayment "one" "two" "d" "12000"
+    Assert-Equal $result.StatusCode 201 "First account on shared device pays"
+    $result = Send-RingPayment "two" "three" "e" "13000"
+    Assert-Equal $result.StatusCode 202 "Ring member paying a lookalike payee is held"
+    $hits = @($result.Data.triggeredRules | Where-Object { $_.rule -eq "Shared Device" })
+    Assert-Equal $hits.Count 0 "Two accounts on one device is not flagged"
+    $result = Send-RingPayment "three" "one" "f" "14000"
+    Assert-Equal $result.StatusCode 202 "Third account on shared device in a ring is held"
+    $hits = @($result.Data.triggeredRules | Where-Object { $_.rule -eq "Shared Device" })
+    Assert-Equal $hits.Count 1 "Shared Device rule returned"
+
+    # Completed ring payments: a, b, c and d.
+    $expectedTotal = [string]([long]$expectedTotal + 4)
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest GET "/api/admin/fraud/accounts/$($ringIds.one)/network"
+    Assert-Equal $result.StatusCode 200 "Administrator views account network"
+    Assert-True ([bool]$result.Data.inFraudRing) "Network report: in a fraud ring"
+    Assert-Equal @($result.Data.deviceCluster).Count 3 "Network report: device cluster of three"
+
+    $result = Invoke-ApiRequest GET "/api/admin/fraud/accounts/abc/network"
+    Assert-Equal $result.StatusCode 400 "Invalid account ID rejected"
+
+    # Scam message checker.
+    $script:deviceId = $null
+    $script:authToken = $null
+    $result = Invoke-ApiRequest POST "/api/scam/check-message" @{ message = "hello" }
+    Assert-Equal $result.StatusCode 401 "Unauthenticated scam check rejected"
+
+    $script:authToken = $ringTokens.two
+    $scamText = "Dear customer, your account will be blocked. KYC expired. Update immediately at http://sbi-kyc-update.xyz/login"
+    $result = Invoke-ApiRequest POST "/api/scam/check-message" @{ message = $scamText }
+    Assert-Equal $result.StatusCode 200 "Scam check HTTP status"
+    Assert-Equal $result.Data.verdict "likely_scam" "KYC scam detected"
+    Assert-True (@($result.Data.phrases).Count -ge 3) "Scam phrases returned"
+    $firstPhrase = @($result.Data.phrases)[0]
+    Assert-Equal $scamText.Substring([int]$firstPhrase.start, [int]$firstPhrase.length).ToLower() `
+        $firstPhrase.phrase "Phrase offsets point into the message"
+    Assert-True ([int]@($result.Data.links)[0].riskPoints -ge 35) "Fake bank link flagged"
+
+    $result = Invoke-ApiRequest POST "/api/scam/check-message" @{
+        message = "Your OTP is 482913. Do not share it with anyone."
+    }
+    Assert-Equal $result.Data.verdict "safe" "Genuine OTP message is safe"
+
+    $result = Invoke-ApiRequest POST "/api/scam/check-message" @{
+        message = "Pay the refund fee to $($ringUpis.three)"
+    }
+    Assert-Equal @($result.Data.upiIds)[0].lookalikeOf $ringUpis.one "UPI ID in a message checked for lookalikes"
+
+    $result = Invoke-ApiRequest POST "/api/scam/check-message" @{ message = "" }
+    Assert-Equal $result.StatusCode 400 "Empty message rejected"
+
     $script:authToken = $payerToken
     $result = Invoke-ApiRequest GET "/api/admin/ledger/reconcile"
     Assert-Equal $result.StatusCode 403 "Customer cannot run ledger reconciliation"
@@ -971,6 +1137,17 @@ try {
         upiPin         = $payerPin
     }
     Assert-Equal $result.Data.result "duplicate" "Idempotency key still recognised after restart"
+
+
+    # Milestone 32: devices, merchants and rings are rebuilt at startup.
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest GET "/api/admin/fraud/accounts/$($ringIds.one)/network"
+    Assert-Equal @($result.Data.deviceCluster).Count 3 "Device links survive API restart"
+    Assert-True ([bool]$result.Data.inFraudRing) "Fraud ring rebuilt after API restart"
+
+    $script:authToken = $ringTokens.two
+    $result = Invoke-ApiRequest GET "/api/accounts/lookup?upiId=$($ringUpis.three)"
+    Assert-Equal $result.Data.lookalikeOf $ringUpis.one "Verified merchants survive API restart"
 
     $script:authToken = $adminToken
     $result = Invoke-ApiRequest GET "/api/admin/ledger/reconcile"

@@ -159,6 +159,7 @@ target_link_libraries(finshield
 
 add_library(finshield_fraud STATIC
     modules/fraud/fraud_detection.cpp
+    modules/fraud/fraud_network.cpp
 )
 
 target_include_directories(finshield_fraud
@@ -170,6 +171,28 @@ if(MSVC)
     target_compile_options(finshield_fraud PRIVATE /W4)
 else()
     target_compile_options(finshield_fraud
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+
+# ==============================
+# Scam Message Detection Library (Milestone 32)
+# ==============================
+
+add_library(finshield_scam STATIC
+    modules/scam/scam_detector.cpp
+)
+
+target_include_directories(finshield_scam
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+)
+
+if(MSVC)
+    target_compile_options(finshield_scam PRIVATE /W4)
+else()
+    target_compile_options(finshield_scam
         PRIVATE -Wall -Wextra -Wpedantic
     )
 endif()
@@ -295,6 +318,7 @@ target_link_libraries(finshield_api
     PRIVATE
         finshield_analytics
         finshield_fraud
+        finshield_scam
         finshield_database
         finshield_auth
         Crow::Crow
@@ -927,6 +951,50 @@ endif()
 add_test(
     NAME FraudDetectionTests
     COMMAND fraud_detection_test
+)
+
+# Fraud network tests (Milestone 32)
+add_executable(fraud_network_test
+    tests/fraud_network_test.cpp
+)
+
+target_link_libraries(fraud_network_test
+    PRIVATE finshield_fraud
+)
+
+if(MSVC)
+    target_compile_options(fraud_network_test PRIVATE /W4)
+else()
+    target_compile_options(fraud_network_test
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+add_test(
+    NAME FraudNetworkTests
+    COMMAND fraud_network_test
+)
+
+# Scam message detector tests (Milestone 32)
+add_executable(scam_detector_test
+    tests/scam_detector_test.cpp
+)
+
+target_link_libraries(scam_detector_test
+    PRIVATE finshield_scam
+)
+
+if(MSVC)
+    target_compile_options(scam_detector_test PRIVATE /W4)
+else()
+    target_compile_options(scam_detector_test
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+add_test(
+    NAME ScamDetectorTests
+    COMMAND scam_detector_test
 )
 
     # ==============================

@@ -166,6 +166,11 @@
                 UPI Payments
             </a>
 
+            <a href="#scam-check" class="nav-item">
+                <span class="nav-icon">⚑</span>
+                Scam Check
+            </a>
+
             <a href="#recipient-lookup" class="nav-item">
                 <span class="nav-icon">◎</span>
                 Recipient Analytics
@@ -517,6 +522,48 @@
 
             </article>
 
+        </section>
+
+
+        <!-- Scam Message Checker (Milestone 32) -->
+        <section id="scam-check" class="scam-section">
+            <article class="panel scam-panel">
+
+                <div class="panel-heading">
+                    <div>
+                        <span class="section-eyebrow">SCAM CHECK</span>
+                        <h3>Is this message a scam?</h3>
+                        <p>Paste an SMS, WhatsApp or e-mail message. FinShield looks for scam phrases, fake bank links and lookalike UPI IDs.</p>
+                    </div>
+                </div>
+
+                <form id="scamForm" class="scam-form">
+                    <div class="form-group">
+                        <label for="scamMessage">Message</label>
+                        <textarea id="scamMessage" rows="4" maxlength="2000"
+                                  placeholder="Dear customer, your KYC has expired. Update immediately at ..."></textarea>
+                    </div>
+                    <button type="submit" id="scamCheckButton" class="secondary-button">Check message</button>
+                    <div id="scamFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                </form>
+
+                <div id="scamResult" class="scam-result is-hidden" aria-live="polite">
+                    <strong id="scamVerdict" class="scam-verdict">—</strong>
+                    <p id="scamHighlighted" class="scam-highlighted"></p>
+                    <div class="scam-columns">
+                        <div>
+                            <h4>What we found</h4>
+                            <ul id="scamFindings" class="scam-list"></ul>
+                        </div>
+                        <div>
+                            <h4>What to do</h4>
+                            <ul id="scamAdvice" class="scam-list"></ul>
+                        </div>
+                    </div>
+                    <small>Suspected fraud? Call the national cyber-crime helpline 1930 or report at cybercrime.gov.in.</small>
+                </div>
+
+            </article>
         </section>
 
 

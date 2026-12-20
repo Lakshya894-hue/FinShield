@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -218,6 +219,76 @@ int main() {
 
     CHECK(graph.addVertex(100));
     CHECK(graph.hasVertex(100));
+
+    // Test 23: Strongly connected components (Tarjan)
+    // Ring 1 -> 2 -> 3 -> 1, a tail 3 -> 4 -> 5, and a pair 5 <-> 6.
+    Graph<int, int> transfers(true);
+    for (int i = 1; i <= 7; ++i) {
+        CHECK(transfers.addVertex(i));
+    }
+    CHECK(transfers.addEdge(1, 2, 1));
+    CHECK(transfers.addEdge(2, 3, 1));
+    CHECK(transfers.addEdge(3, 1, 1));
+    CHECK(transfers.addEdge(3, 4, 1));
+    CHECK(transfers.addEdge(4, 5, 1));
+    CHECK(transfers.addEdge(5, 6, 1));
+    CHECK(transfers.addEdge(6, 5, 1));
+
+    auto components = transfers.stronglyConnectedComponents();
+    CHECK(components.size() == 4);  // {1,2,3}, {4}, {5,6}, {7}
+
+    std::vector<std::vector<int>> sorted;
+    for (auto component : components) {
+        std::sort(component.begin(), component.end());
+        sorted.push_back(component);
+    }
+    std::sort(sorted.begin(), sorted.end());
+    CHECK(sorted[0] == std::vector<int>({1, 2, 3}));
+    CHECK(sorted[1] == std::vector<int>({4}));
+    CHECK(sorted[2] == std::vector<int>({5, 6}));
+    CHECK(sorted[3] == std::vector<int>({7}));
+
+    // Test 24: Directed cycle detection
+    CHECK(transfers.hasCycle());
+
+    Graph<int, int> chain(true);
+    for (int i = 1; i <= 4; ++i) {
+        CHECK(chain.addVertex(i));
+    }
+    CHECK(chain.addEdge(1, 2, 1));
+    CHECK(chain.addEdge(2, 3, 1));
+    CHECK(chain.addEdge(1, 3, 1));
+    CHECK(!chain.hasCycle());
+    CHECK(chain.stronglyConnectedComponents().size() == 4);
+
+    CHECK(chain.addEdge(3, 1, 1));
+    CHECK(chain.hasCycle());
+
+    // Test 25: Undirected cycle detection
+    Graph<int, int> tree;
+    for (int i = 1; i <= 4; ++i) {
+        CHECK(tree.addVertex(i));
+    }
+    CHECK(tree.addEdge(1, 2, 1));
+    CHECK(tree.addEdge(2, 3, 1));
+    CHECK(tree.addEdge(2, 4, 1));
+    CHECK(!tree.hasCycle());
+    CHECK(tree.addEdge(3, 4, 1));
+    CHECK(tree.hasCycle());
+
+    // Test 26: A long chain does not overflow the stack (iterative Tarjan)
+    Graph<int, int> longChain(true);
+    const int length = 200000;
+    for (int i = 0; i < length; ++i) {
+        CHECK(longChain.addVertex(i));
+    }
+    for (int i = 0; i + 1 < length; ++i) {
+        CHECK(longChain.addEdge(i, i + 1, 1));
+    }
+    CHECK(longChain.addEdge(length - 1, 0, 1));
+    auto longComponents = longChain.stronglyConnectedComponents();
+    CHECK(longComponents.size() == 1);
+    CHECK(longComponents[0].size() == static_cast<std::size_t>(length));
 
     std::cout << "All Graph tests passed successfully!\n";
 

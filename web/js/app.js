@@ -6,6 +6,7 @@
 
 const API_BASE = "http://127.0.0.1:8080";
 const AUTH_TOKEN_KEY = "finshield.sessionToken";
+const DEVICE_ID_KEY = "finshield.deviceId";
 
 let currentUser = null;
 let dashboardPollingId = null;
@@ -33,6 +34,31 @@ function setText(id, value) {
 // API Client
 // =============================================
 
+// A random ID for this browser, sent as X-Device-Id so the fraud engine
+// can spot many accounts run from one device. It identifies nothing else.
+function deviceId() {
+    let id = null;
+    try {
+        id = localStorage.getItem(DEVICE_ID_KEY);
+    }
+    catch {
+        // Storage can be blocked; a per-page ID still works.
+    }
+
+    if (!id || !/^[A-Za-z0-9_-]{8,64}$/.test(id)) {
+        id = crypto.randomUUID ? crypto.randomUUID()
+            : Array.from(crypto.getRandomValues(new Uint8Array(16)),
+                (b) => b.toString(16).padStart(2, "0")).join("");
+        try {
+            localStorage.setItem(DEVICE_ID_KEY, id);
+        }
+        catch {
+            // ignore
+        }
+    }
+    return id;
+}
+
 async function apiRequest(path, options = {}) {
     const headers = {
         ...(options.body ? {
@@ -40,6 +66,8 @@ async function apiRequest(path, options = {}) {
         } : {}),
         ...options.headers
     };
+
+    headers["X-Device-Id"] = deviceId();
 
     const token = sessionStorage.getItem(AUTH_TOKEN_KEY);
     if (token && !headers.Authorization) {
@@ -1308,7 +1336,15 @@ async function verifyPayee() {
         // QR-swap check: a fraudster can stick their own QR code over a
         // shop's. The name in the link is chosen by whoever made the QR; the
         // registered name comes from FinShield.
-        if (paymentLink && paymentLink.name && paymentLink.upiId === verifiedPayee.upiId &&
+        if (verifiedPayee.lookalikeOf) {
+            // Milestone 32: payee imitates a verified merchant (paytrn@ vs paytm@).
+            chip.textContent =
+                `⚠ ${verifiedPayee.upiId} looks like the verified merchant ` +
+                `${verifiedPayee.lookalikeOf}, but it is a different account ` +
+                `registered to "${verifiedPayee.fullName}". Check the UPI ID letter by letter.`;
+            chip.className = "payee-chip warn";
+        }
+        else if (paymentLink && paymentLink.name && paymentLink.upiId === verifiedPayee.upiId &&
             !sameName(paymentLink.name, verifiedPayee.fullName)) {
             chip.textContent =
                 `⚠ The link says "${paymentLink.name}", but ${verifiedPayee.upiId} is ` +
@@ -1317,7 +1353,8 @@ async function verifyPayee() {
             chip.className = "payee-chip warn";
         }
         else {
-            chip.textContent = `✓ ${verifiedPayee.fullName} (${verifiedPayee.upiId})`;
+            chip.textContent = `✓ ${verifiedPayee.fullName} (${verifiedPayee.upiId})` +
+                (verifiedPayee.verifiedMerchant ? " · Verified merchant" : "");
             chip.className = "payee-chip";
         }
     }
@@ -1556,6 +1593,153 @@ element("paymentForm").addEventListener("submit", sendPayment);
 element("pinToggleButton").addEventListener("click", togglePinForm);
 element("pinForm").addEventListener("submit", savePin);
 element("copyLinkButton").addEventListener("click", copyPaymentLink);
+
+// =============================================
+// Milestone 32: Scam Message Checker
+// =============================================
+
+const VERDICT_STYLES = {
+    safe: "safe",
+    suspicious: "suspicious",
+    likely_scam: "scam"
+};
+
+// Wrap the flagged parts of the message in <mark>, building DOM nodes
+// (never innerHTML) so the message cannot inject markup.
+function renderHighlightedMessage(container, message, data) {
+    const ranges = [
+        ...(data.phrases || []).map((item) => ({
+            start: item.start, length: item.length,
+            kind: "phrase", title: item.categoryName
+        })),
+        ...(data.links || []).map((item) => ({
+            start: item.start, length: item.length,
+            kind: item.riskPoints > 0 ? "link" : "link-ok",
+            title: item.riskPoints > 0 ? item.reasons.join(" ") : "Official website"
+        })),
+        ...(data.upiIds || []).map((item) => ({
+            start: item.start, length: item.length,
+            kind: item.lookalikeOf ? "link" : "upi",
+            title: item.lookalikeOf
+                ? `Imitates verified merchant ${item.lookalikeOf}`
+                : "UPI ID"
+        }))
+    ].sort((first, second) => first.start - second.start || second.length - first.length);
+
+    container.replaceChildren();
+    let position = 0;
+
+    for (const range of ranges) {
+        if (range.start < position) {
+            continue; // overlaps an earlier highlight
+        }
+        if (range.start > position) {
+            container.append(message.slice(position, range.start));
+        }
+        const mark = document.createElement("mark");
+        mark.className = `scam-mark ${range.kind}`;
+        mark.title = range.title;
+        mark.textContent = message.slice(range.start, range.start + range.length);
+        container.append(mark);
+        position = range.start + range.length;
+    }
+
+    container.append(message.slice(position));
+}
+
+function renderScamResult(message, data) {
+    const verdict = element("scamVerdict");
+    verdict.textContent = `${data.verdictName} · risk ${data.riskScore}/100`;
+    verdict.className = `scam-verdict ${VERDICT_STYLES[data.verdict] || "safe"}`;
+
+    renderHighlightedMessage(element("scamHighlighted"), message, data);
+
+    const findings = element("scamFindings");
+    findings.replaceChildren();
+
+    const categories = [...new Set((data.phrases || []).map((item) => item.categoryName))];
+    for (const name of categories) {
+        const item = document.createElement("li");
+        item.textContent = name;
+        findings.append(item);
+    }
+
+    for (const link of data.links || []) {
+        if (link.riskPoints === 0) {
+            continue;
+        }
+        const item = document.createElement("li");
+        const host = document.createElement("strong");
+        host.textContent = link.host;
+        item.append(host, `: ${link.reasons.join(" ")}`);
+        findings.append(item);
+    }
+
+    for (const upi of data.upiIds || []) {
+        if (!upi.lookalikeOf) {
+            continue;
+        }
+        const item = document.createElement("li");
+        const id = document.createElement("strong");
+        id.textContent = upi.upiId;
+        item.append(id, ` imitates the verified merchant ${upi.lookalikeOf}.`);
+        findings.append(item);
+    }
+
+    if (!findings.children.length) {
+        const item = document.createElement("li");
+        item.textContent = "No common scam signs found. Still never share your OTP or UPI PIN.";
+        findings.append(item);
+    }
+
+    const advice = element("scamAdvice");
+    advice.replaceChildren();
+    for (const tip of data.advice || []) {
+        const item = document.createElement("li");
+        item.textContent = tip;
+        advice.append(item);
+    }
+
+    element("scamResult").classList.remove("is-hidden");
+}
+
+async function checkScamMessage(event) {
+    event.preventDefault();
+
+    const message = element("scamMessage").value.trim();
+    const button = element("scamCheckButton");
+
+    setFeedback("scamFeedback");
+
+    if (!message) {
+        setFeedback("scamFeedback", "Paste a message to check.", "error");
+        return;
+    }
+
+    if (new TextEncoder().encode(message).length > 2000) {
+        setFeedback("scamFeedback", "Messages can be at most 2000 bytes.", "error");
+        return;
+    }
+
+    button.disabled = true;
+
+    try {
+        const result = await apiRequest("/api/scam/check-message", {
+            method: "POST",
+            body: JSON.stringify({ message })
+        });
+        renderScamResult(message, result.data);
+    }
+    catch (error) {
+        element("scamResult").classList.add("is-hidden");
+        setFeedback("scamFeedback", error.message, "error");
+    }
+    finally {
+        button.disabled = false;
+    }
+}
+
+element("scamForm").addEventListener("submit", checkScamMessage);
 
 // =============================================
 // Application Startup

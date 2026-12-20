@@ -9,13 +9,15 @@ Payments move real (simulated) money between accounts. Every completed payment d
 | `POST /api/accounts` | signed-in user with no account | Create your UPI account and link it to your profile. Opening balance: ₹10,000 (simulated). |
 | `GET /api/accounts/me` | signed-in user | Your account number, UPI ID, name, balance, PIN status and 24-hour usage. 404 if you have no account yet. |
 | `POST /api/accounts/me/pin` | signed-in user with an account | Set your UPI PIN, or change it (needs the current PIN). |
-| `GET /api/accounts/lookup?upiId=` | signed-in user | The registered name for a UPI ID, shown before paying (like a UPI app). |
+| `GET /api/accounts/lookup?upiId=` | signed-in user | The registered name for a UPI ID, shown before paying (like a UPI app). Also `verifiedMerchant` and, for a payee imitating a verified merchant, `lookalikeOf` (Milestone 32). |
 | `POST /api/payments` | signed-in user with an account | Send money from your own account. |
 | `GET /api/accounts/me/transactions?limit=` | signed-in user | Your last 1–100 payments, sent and received. Default 20. |
 | `POST /api/admin/accounts` | administrator | Create an account (optional `openingBalancePaise`, up to ₹10 crore) without linking it. Link it with `/api/admin/users/{id}/link-account`. |
 | `GET /api/admin/ledger/reconcile` | administrator | Check that every balance equals its ledger credits minus debits. |
 
 Money is always in paise, sent and returned as strings so JavaScript never loses precision.
+
+Account creation and payments accept an optional `X-Device-Id` header (8–64 letters, digits, `-` or `_`; anything else gets HTTP 400). It feeds the shared-device fraud rule; see `docs/FRAUD_NETWORK_AND_SCAM_API.md`.
 
 ## Create an account
 
@@ -146,6 +148,7 @@ Apply each once, in order, to every existing database (development and both test
 foreach ($db in "finshield_db", "finshield_api_test_db", "finshield_auth_test_db") {
     Get-Content database/migrations/003_payment_ledger.sql | mysql -u root -p $db
     Get-Content database/migrations/004_upi_pin.sql | mysql -u root -p $db
+    Get-Content database/migrations/005_fraud_network.sql | mysql -u root -p $db
 }
 ```
 

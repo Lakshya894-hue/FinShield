@@ -2002,3 +2002,148 @@ tbody tr:last-child td {
     background: #f5ad6214;
     color: var(--orange);
 }
+
+/* =============================================
+   Scam Message Checker (Milestone 32)
+   ============================================= */
+
+.scam-section {
+    margin-bottom: 19px;
+}
+
+.scam-form {
+    display: grid;
+    gap: 12px;
+    margin-top: 16px;
+}
+
+.scam-form .secondary-button {
+    justify-self: start;
+    width: auto;
+    padding: 0 22px;
+}
+
+.form-group textarea {
+    width: 100%;
+    min-width: 0;
+    padding: 10px 12px;
+    outline: none;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #0c1422;
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    line-height: 1.5;
+    resize: vertical;
+}
+
+.form-group textarea:focus {
+    border-color: var(--blue);
+    box-shadow: 0 0 0 3px #4685ff19;
+}
+
+.form-group textarea::placeholder {
+    color: #56677e;
+}
+
+.scam-result {
+    display: grid;
+    gap: 14px;
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+}
+
+.scam-result small {
+    color: var(--subtle);
+    font-size: 10px;
+}
+
+.scam-verdict {
+    justify-self: start;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    font-size: 12px;
+}
+
+.scam-verdict.safe {
+    border-color: #3ed6a050;
+    background: #3ed6a014;
+    color: var(--green);
+}
+
+.scam-verdict.suspicious {
+    border-color: #f5ad6250;
+    background: #f5ad6214;
+    color: var(--orange);
+}
+
+.scam-verdict.scam {
+    border-color: #ff707c50;
+    background: #ff707c14;
+    color: var(--red);
+}
+
+.scam-highlighted {
+    margin: 0;
+    padding: 12px;
+    border-radius: 8px;
+    background: #0c1422;
+    color: #d4deef;
+    font-size: 12px;
+    line-height: 1.7;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.scam-mark {
+    padding: 1px 3px;
+    border-radius: 4px;
+    color: inherit;
+    cursor: help;
+}
+
+.scam-mark.phrase {
+    background: #f5ad6233;
+    box-shadow: inset 0 -2px 0 var(--orange);
+}
+
+.scam-mark.link {
+    background: #ff707c33;
+    box-shadow: inset 0 -2px 0 var(--red);
+}
+
+.scam-mark.link-ok,
+.scam-mark.upi {
+    background: #548cff26;
+}
+
+.scam-columns {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+}
+
+.scam-columns h4 {
+    margin: 0 0 8px;
+    font-size: 12px;
+    color: var(--muted);
+}
+
+.scam-list {
+    display: grid;
+    gap: 6px;
+    margin: 0;
+    padding-left: 18px;
+    color: #d4deef;
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+@media (max-width: 900px) {
+    .scam-columns {
+        grid-template-columns: 1fr;
+    }
+}

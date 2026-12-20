@@ -37,6 +37,12 @@ struct BlacklistEntry {
     Timestamp addedAt{};
 };
 
+// A device an account has used (Milestone 32).
+struct AccountDevice {
+    AccountId accountId{};
+    std::string deviceId;
+};
+
 // =====================================================
 // Payments (Milestone 31)
 // =====================================================
@@ -225,6 +231,25 @@ public:
     // Accounts whose stored balance differs from credits minus debits
     // in the ledger. An empty result means the books balance.
     std::vector<LedgerMismatch> reconcileLedger() const;
+
+    // ---------------- Fraud network (Milestone 32) ----------------
+
+    // Remember that an account used a device. Returns Inserted the first
+    // time the pair is seen and Duplicate after that (last_seen is updated).
+    PersistResult recordAccountDevice(
+        AccountId accountId,
+        const std::string& deviceId
+    );
+
+    // Every (account, device) pair, oldest first.
+    std::vector<AccountDevice> loadAccountDevices() const;
+
+    // Mark or unmark an account as a verified merchant.
+    // Returns false if the account does not exist.
+    bool setVerifiedMerchant(AccountId accountId, bool verified);
+
+    // UPI IDs of all verified merchants.
+    std::vector<std::string> loadVerifiedMerchantUpiIds() const;
 
 private:
 
