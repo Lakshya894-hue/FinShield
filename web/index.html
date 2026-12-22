@@ -166,6 +166,11 @@
                 UPI Payments
             </a>
 
+            <a href="#markets" class="nav-item">
+                <span class="nav-icon">▲</span>
+                Stock Market
+            </a>
+
             <a href="#fraud-monitoring" class="nav-item is-hidden" id="fraudNavItem">
                 <span class="nav-icon">◉</span>
                 Fraud Monitoring
@@ -526,6 +531,193 @@
                     <li class="empty-table">No payments yet.</li>
                 </ul>
 
+            </article>
+
+        </section>
+
+
+        <!-- Stock Market (Milestone 34) -->
+        <section id="markets" class="markets-section">
+
+            <div class="fraud-header">
+                <div>
+                    <span class="section-eyebrow">STOCK MARKET · SIMULATED</span>
+                    <h2>Stock Market</h2>
+                    <p>Equity delivery on a simulated NSE-style exchange. Prices are simulated, not live market data.</p>
+                </div>
+                <span id="marketSession" class="market-session">—</span>
+            </div>
+
+            <!-- Indices -->
+            <div id="indexStrip" class="index-strip" aria-label="Market indices"></div>
+
+            <!-- Price alert notifications -->
+            <div id="alertToasts" class="alert-toasts" aria-live="polite"></div>
+
+            <!-- Trading account -->
+            <article class="panel trading-account">
+                <div class="trading-figures">
+                    <div><span class="metric-label">Available to trade</span><strong id="tradeAvailable">—</strong></div>
+                    <div><span class="metric-label">Blocked for orders</span><strong id="tradeBlocked">—</strong></div>
+                    <div><span class="metric-label">Invested</span><strong id="tradeInvested">—</strong></div>
+                    <div><span class="metric-label">Current value</span><strong id="tradeCurrent">—</strong></div>
+                    <div><span class="metric-label">Today's P&amp;L</span><strong id="tradeDayPnl">—</strong></div>
+                    <div><span class="metric-label">Unrealised P&amp;L</span><strong id="tradePnl">—</strong></div>
+                    <div><span class="metric-label">Realised P&amp;L</span><strong id="tradeRealized">—</strong></div>
+                </div>
+                <form id="fundsForm" class="funds-form">
+                    <input id="fundsAmount" type="text" inputmode="decimal" placeholder="Amount (₹)" aria-label="Amount in rupees">
+                    <input id="fundsPin" type="password" inputmode="numeric" maxlength="6" placeholder="UPI PIN" aria-label="UPI PIN" autocomplete="off">
+                    <button type="submit" class="secondary-button approve" data-direction="add">Add funds</button>
+                    <button type="submit" class="secondary-button" data-direction="withdraw">Withdraw</button>
+                </form>
+                <div id="fundsFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+            </article>
+
+            <div class="market-grid">
+
+                <!-- Watchlist -->
+                <article class="panel watchlist-panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">MARKET WATCH</span>
+                        <h3>Instruments</h3>
+                    </div></div>
+                    <div class="watch-tabs" role="tablist">
+                        <button type="button" class="watch-tab active" data-view="all">All</button>
+                        <button type="button" class="watch-tab" data-view="mine">★ Mine</button>
+                        <button type="button" class="watch-tab" data-view="gainers">Gainers</button>
+                        <button type="button" class="watch-tab" data-view="losers">Losers</button>
+                        <button type="button" class="watch-tab" data-view="active">Active</button>
+                    </div>
+                    <div class="watch-filters">
+                        <input id="watchSearch" type="search" placeholder="Search" aria-label="Search stocks">
+                        <select id="sectorFilter" aria-label="Sector"><option value="">All sectors</option></select>
+                    </div>
+                    <table class="market-table watchlist">
+                        <thead><tr><th>Symbol</th><th>LTP</th><th>Change</th></tr></thead>
+                        <tbody id="watchlistBody"></tbody>
+                    </table>
+                </article>
+
+                <!-- Selected instrument -->
+                <article class="panel instrument-panel">
+                    <div class="instrument-head">
+                        <div>
+                            <span class="section-eyebrow" id="instrumentSymbol">—</span>
+                            <h3 id="instrumentName">Select an instrument</h3>
+                        </div>
+                        <div class="instrument-price">
+                            <strong id="instrumentLtp">—</strong>
+                            <span id="instrumentChange">—</span>
+                        </div>
+                    </div>
+                    <div class="instrument-actions">
+                        <button type="button" id="watchToggle" class="link-button">☆ Add to watchlist</button>
+                        <form id="alertForm" class="alert-form">
+                            <span>Alert me when price goes</span>
+                            <select id="alertDirection" aria-label="Direction">
+                                <option value="above">above</option>
+                                <option value="below">below</option>
+                            </select>
+                            <input id="alertPrice" type="text" inputmode="decimal" placeholder="₹" aria-label="Alert price">
+                            <button type="submit" class="secondary-button">Set alert</button>
+                        </form>
+                    </div>
+                    <div id="alertFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                    <p id="instrumentStats" class="instrument-stats">—</p>
+                    <div id="candleChart" class="candle-chart" role="img" aria-label="One-minute price chart"></div>
+
+                    <div class="depth-and-ticket">
+                        <div>
+                            <h4 class="mini-heading">Market depth</h4>
+                            <table class="market-table depth">
+                                <thead><tr><th>Bid qty</th><th>Bid</th><th>Ask</th><th>Ask qty</th></tr></thead>
+                                <tbody id="depthBody"></tbody>
+                            </table>
+                            <p id="depthTotals" class="depth-totals"></p>
+                            <h4 class="mini-heading">Recent trades</h4>
+                            <ul id="tapeList" class="tape-list"></ul>
+                        </div>
+
+                        <form id="orderForm" class="order-ticket">
+                            <div class="side-toggle" role="group" aria-label="Buy or sell">
+                                <button type="button" id="sideBuy" class="side-button buy active">Buy</button>
+                                <button type="button" id="sideSell" class="side-button sell">Sell</button>
+                            </div>
+                            <div class="form-group">
+                                <label for="orderType">Order type</label>
+                                <select id="orderType">
+                                    <option value="limit">Limit</option>
+                                    <option value="market">Market</option>
+                                    <option value="stop_limit">Stop-loss limit (SL)</option>
+                                    <option value="stop_market">Stop-loss market (SL-M)</option>
+                                </select>
+                            </div>
+                            <div class="ticket-row">
+                                <div class="form-group">
+                                    <label for="orderQuantity">Quantity</label>
+                                    <input id="orderQuantity" type="number" min="1" step="1" value="1">
+                                </div>
+                                <div class="form-group" id="limitPriceGroup">
+                                    <label for="orderPrice">Price (₹)</label>
+                                    <input id="orderPrice" type="text" inputmode="decimal">
+                                </div>
+                            </div>
+                            <div class="ticket-row">
+                                <div class="form-group is-hidden" id="triggerGroup">
+                                    <label for="orderTrigger">Trigger (₹)</label>
+                                    <input id="orderTrigger" type="text" inputmode="decimal">
+                                </div>
+                                <div class="form-group">
+                                    <label for="orderValidity">Validity</label>
+                                    <select id="orderValidity">
+                                        <option value="day">DAY</option>
+                                        <option value="ioc">IOC</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <p id="orderEstimate" class="order-estimate">—</p>
+                            <button type="submit" id="orderSubmit" class="primary-button">Buy</button>
+                            <div id="orderFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                        </form>
+                    </div>
+                </article>
+            </div>
+
+            <!-- Portfolio -->
+            <article class="panel">
+                <div class="portfolio-tabs" role="tablist">
+                    <button type="button" class="tab-button active" data-tab="holdingsTab">Holdings</button>
+                    <button type="button" class="tab-button" data-tab="ordersTab">Orders</button>
+                    <button type="button" class="tab-button" data-tab="tradesTab">Trades &amp; charges</button>
+                    <button type="button" class="tab-button" data-tab="alertsTab">Alerts</button>
+                </div>
+                <div id="holdingsTab" class="portfolio-pane">
+                    <div id="allocationBar" class="allocation-bar" aria-label="Allocation by sector"></div>
+                    <ul id="allocationLegend" class="allocation-legend"></ul>
+                    <table class="market-table">
+                        <thead><tr><th>Symbol</th><th>Qty</th><th>Avg price</th><th>LTP</th><th>Current value</th><th>Day's P&amp;L</th><th>P&amp;L</th></tr></thead>
+                        <tbody id="holdingsBody"></tbody>
+                    </table>
+                </div>
+                <div id="ordersTab" class="portfolio-pane is-hidden">
+                    <table class="market-table">
+                        <thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Type</th><th>Qty</th><th>Price</th><th>Status</th><th></th></tr></thead>
+                        <tbody id="ordersBody"></tbody>
+                    </table>
+                </div>
+                <div id="tradesTab" class="portfolio-pane is-hidden">
+                    <table class="market-table">
+                        <thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Qty × Price</th><th>Charges</th><th>Net</th><th>Settles</th></tr></thead>
+                        <tbody id="tradesBody"></tbody>
+                    </table>
+                </div>
+                <div id="alertsTab" class="portfolio-pane is-hidden">
+                    <table class="market-table">
+                        <thead><tr><th>Symbol</th><th>Condition</th><th>Status</th><th>Set</th><th></th></tr></thead>
+                        <tbody id="alertsBody"></tbody>
+                    </table>
+                </div>
             </article>
 
         </section>

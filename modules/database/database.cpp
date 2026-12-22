@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cctype>
+#include <map>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -4211,6 +4213,836 @@ FraudDashboard Database::loadFraudDashboard() const {
     }
 
     return dashboard;
+}
+
+// =====================================================
+// Stock exchange (Milestone 34)
+// =====================================================
+
+namespace {
+
+const char* orderColumns =
+    "SELECT order_id, user_id, client_order_id, symbol, side, order_type, validity, "
+    "quantity, filled_quantity, limit_price_paise, trigger_price_paise, status, "
+    "status_reason, blocked_paise, blocked_quantity, filled_value_paise, "
+    "created_at, updated_at FROM exchange_orders ";
+
+ExchangeOrder orderFromRow(const Row& row) {
+    ExchangeOrder order;
+    order.orderId = asUnsigned(row[0]);
+    if (row[1].has_value()) {
+        order.userId = asUnsigned(row[1]);
+    }
+    order.clientOrderId = asText(row[2]);
+    order.symbol = asText(row[3]);
+    order.side = asText(row[4]);
+    order.orderType = asText(row[5]);
+    order.validity = asText(row[6]);
+    order.quantity = asSigned(row[7]);
+    order.filledQuantity = asSigned(row[8]);
+    if (row[9].has_value()) {
+        order.limitPrice = static_cast<Paise>(asSigned(row[9]));
+    }
+    if (row[10].has_value()) {
+        order.triggerPrice = static_cast<Paise>(asSigned(row[10]));
+    }
+    order.status = asText(row[11]);
+    order.statusReason = asText(row[12]);
+    order.blocked = static_cast<Paise>(asSigned(row[13]));
+    order.blockedQuantity = asSigned(row[14]);
+    order.filledValue = static_cast<Paise>(asSigned(row[15]));
+    order.createdAt = asTime(row[16]);
+    order.updatedAt = asTime(row[17]);
+    return order;
+}
+
+const char* tradeColumns =
+    "SELECT t.trade_id, t.symbol, t.price_paise, t.quantity, t.buy_order_id, "
+    "t.sell_order_id, t.buyer_user_id, t.seller_user_id, t.aggressor, t.executed_at, "
+    "DATE_FORMAT(t.settlement_date, '%Y-%m-%d') ";
+
+ExchangeTrade tradeFromRow(const Row& row) {
+    ExchangeTrade trade;
+    trade.tradeId = asUnsigned(row[0]);
+    trade.symbol = asText(row[1]);
+    trade.price = static_cast<Paise>(asSigned(row[2]));
+    trade.quantity = asSigned(row[3]);
+    trade.buyOrderId = asUnsigned(row[4]);
+    trade.sellOrderId = asUnsigned(row[5]);
+    if (row[6].has_value()) {
+        trade.buyerUserId = asUnsigned(row[6]);
+    }
+    if (row[7].has_value()) {
+        trade.sellerUserId = asUnsigned(row[7]);
+    }
+    trade.aggressor = asText(row[8]);
+    trade.executedAt = asTime(row[9]);
+    trade.settlementDate = asText(row[10]);
+    return trade;
+}
+
+// Timestamp as a UTC DATETIME(3) literal for the text protocol.
+std::string sqlTime(Timestamp at) {
+    const MYSQL_TIME value = toMysqlDateTime(at);
+    char buffer[40];
+    std::snprintf(buffer, sizeof(buffer), "'%04u-%02u-%02u %02u:%02u:%02u.%03lu'",
+                  value.year, value.month, value.day, value.hour, value.minute,
+                  value.second, value.second_part / 1000);
+    return buffer;
+}
+
+bool validSymbol(const std::string& symbol) {
+    if (symbol.empty() || symbol.size() > 16) {
+        return false;
+    }
+    for (const unsigned char character : symbol) {
+        if (!std::isupper(character) && !std::isdigit(character) &&
+            character != '-' && character != '&') {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string quotedSymbol(const std::string& symbol) {
+    if (!validSymbol(symbol)) {
+        throw std::invalid_argument("Invalid symbol.");
+    }
+    return "'" + symbol + "'";
+}
+
+} // namespace
+
+std::vector<Instrument> Database::loadInstruments() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<Instrument> instruments;
+    for (const auto& row : queryRows(connection_,
+            "SELECT symbol, name, previous_close_paise, band_percent, "
+            "DATE_FORMAT(reference_date, '%Y-%m-%d'), sector, "
+            "COALESCE(base_price_paise, previous_close_paise) FROM instruments "
+            "WHERE is_active = 1 ORDER BY symbol")) {
+        Instrument instrument;
+        instrument.symbol = asText(row[0]);
+        instrument.name = asText(row[1]);
+        instrument.previousClose = static_cast<Paise>(asSigned(row[2]));
+        instrument.bandPercent = static_cast<int>(asSigned(row[3]));
+        instrument.referenceDate = asText(row[4]);
+        instrument.sector = asText(row[5]);
+        instrument.basePrice = static_cast<Paise>(asSigned(row[6]));
+        instruments.push_back(std::move(instrument));
+    }
+    return instruments;
+}
+
+void Database::ensureTradingAccount(std::uint64_t userId) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (userId == 0) {
+        throw std::invalid_argument("User ID must be positive.");
+    }
+
+    executeWrite(
+        connection_,
+        "INSERT IGNORE INTO trading_accounts (user_id, cash_paise, blocked_paise, created_at) "
+        "VALUES (?, 0, 0, UTC_TIMESTAMP(3))",
+        {Param::of(static_cast<unsigned long long>(userId))},
+        "trading account"
+    );
+}
+
+std::optional<TradingAccount> Database::loadTradingAccount(std::uint64_t userId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    const auto rows = queryRows(connection_,
+        "SELECT cash_paise, blocked_paise FROM trading_accounts WHERE user_id = " +
+        std::to_string(userId));
+
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+
+    TradingAccount account;
+    account.userId = userId;
+    account.cash = static_cast<Paise>(asSigned(rows[0][0]));
+    account.blocked = static_cast<Paise>(asSigned(rows[0][1]));
+    return account;
+}
+
+TradingTransferResult Database::transferTradingFunds(
+    std::uint64_t userId,
+    AccountId paymentAccountId,
+    Paise amount,
+    bool toTrading
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (userId == 0 || paymentAccountId == 0 || amount <= 0) {
+        throw std::invalid_argument("User, account and a positive amount are required.");
+    }
+
+    TransactionScope scope(connection_);
+
+    // Payment account first, then trading account (same order everywhere).
+    const auto payment = queryRows(connection_,
+        "SELECT balance_paise, lien_paise, frozen_at IS NOT NULL FROM accounts "
+        "WHERE account_id = " + std::to_string(paymentAccountId) + " FOR UPDATE");
+
+    if (payment.empty()) {
+        throw std::invalid_argument("Payment account was not found.");
+    }
+
+    const auto trading = queryRows(connection_,
+        "SELECT cash_paise, blocked_paise FROM trading_accounts WHERE user_id = " +
+        std::to_string(userId) + " FOR UPDATE");
+
+    if (trading.empty()) {
+        throw std::invalid_argument("Trading account was not found.");
+    }
+
+    const Paise balance = static_cast<Paise>(asSigned(payment[0][0]));
+    const Paise lien = static_cast<Paise>(asSigned(payment[0][1]));
+    const bool frozen = asSigned(payment[0][2]) != 0;
+    const Paise cash = static_cast<Paise>(asSigned(trading[0][0]));
+    const Paise blocked = static_cast<Paise>(asSigned(trading[0][1]));
+
+    if (frozen) {
+        return TradingTransferResult::AccountFrozen;
+    }
+
+    if (toTrading ? balance - lien < amount : cash - blocked < amount) {
+        return TradingTransferResult::InsufficientFunds;
+    }
+
+    const Paise newBalance = toTrading ? balance - amount : balance + amount;
+    const Paise newCash = toTrading ? cash + amount : cash - amount;
+
+    executeWrite(connection_,
+        "UPDATE accounts SET balance_paise = ? WHERE account_id = ?",
+        {Param::ofSigned(newBalance), Param::of(static_cast<unsigned long long>(paymentAccountId))},
+        "payment balance");
+
+    executeWrite(connection_,
+        "UPDATE trading_accounts SET cash_paise = ? WHERE user_id = ?",
+        {Param::ofSigned(newCash), Param::of(static_cast<unsigned long long>(userId))},
+        "trading cash");
+
+    executeWrite(connection_,
+        "INSERT INTO ledger_entries "
+        "(account_id, transaction_id, entry_type, direction, amount_paise, "
+        "balance_after_paise, created_at) "
+        "VALUES (?, NULL, 'trading_transfer', ?, ?, ?, UTC_TIMESTAMP(3))",
+        {
+            Param::of(static_cast<unsigned long long>(paymentAccountId)),
+            Param::of(std::string(toTrading ? "debit" : "credit")),
+            Param::ofSigned(amount),
+            Param::ofSigned(newBalance)
+        },
+        "payment ledger transfer");
+
+    executeWrite(connection_,
+        "INSERT INTO trading_ledger "
+        "(user_id, entry_type, direction, amount_paise, balance_after_paise, created_at) "
+        "VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(3))",
+        {
+            Param::of(static_cast<unsigned long long>(userId)),
+            Param::of(std::string(toTrading ? "funds_in" : "funds_out")),
+            Param::of(std::string(toTrading ? "credit" : "debit")),
+            Param::ofSigned(amount),
+            Param::ofSigned(newCash)
+        },
+        "trading ledger transfer");
+
+    scope.commit();
+    return TradingTransferResult::Done;
+}
+
+std::vector<Holding> Database::loadHoldings(std::uint64_t userId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<Holding> holdings;
+    for (const auto& row : queryRows(connection_,
+            "SELECT symbol, quantity, blocked_quantity, cost_paise, realized_pnl_paise "
+            "FROM holdings WHERE user_id = " + std::to_string(userId) +
+            " AND (quantity > 0 OR realized_pnl_paise <> 0) ORDER BY symbol")) {
+        Holding holding;
+        holding.symbol = asText(row[0]);
+        holding.quantity = asSigned(row[1]);
+        holding.blockedQuantity = asSigned(row[2]);
+        holding.cost = static_cast<Paise>(asSigned(row[3]));
+        holding.realizedPnl = static_cast<Paise>(asSigned(row[4]));
+        holdings.push_back(std::move(holding));
+    }
+    return holdings;
+}
+
+std::optional<Holding> Database::loadHolding(std::uint64_t userId, const std::string& symbol) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    const auto rows = queryRows(connection_,
+        "SELECT symbol, quantity, blocked_quantity, cost_paise, realized_pnl_paise "
+        "FROM holdings WHERE user_id = " + std::to_string(userId) +
+        " AND symbol = " + quotedSymbol(symbol));
+
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+
+    Holding holding;
+    holding.symbol = asText(rows[0][0]);
+    holding.quantity = asSigned(rows[0][1]);
+    holding.blockedQuantity = asSigned(rows[0][2]);
+    holding.cost = static_cast<Paise>(asSigned(rows[0][3]));
+    holding.realizedPnl = static_cast<Paise>(asSigned(rows[0][4]));
+    return holding;
+}
+
+void Database::applyExchangeBatch(const ExchangeBatch& batch) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    if (batch.empty()) {
+        return;
+    }
+
+    TransactionScope scope(connection_);
+
+    auto optionalPrice = [](const std::optional<Paise>& price) {
+        return price.has_value() ? Param::ofSigned(*price) : Param{};
+    };
+
+    for (const auto& order : batch.newOrders) {
+        executeWrite(connection_,
+            "INSERT INTO exchange_orders "
+            "(order_id, user_id, client_order_id, symbol, side, order_type, validity, "
+            "quantity, filled_quantity, limit_price_paise, trigger_price_paise, status, "
+            "status_reason, blocked_paise, blocked_quantity, filled_value_paise, "
+            "created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))",
+            {
+                Param::of(static_cast<unsigned long long>(order.orderId)),
+                Param::of(order.userId),
+                Param::textOrNull(order.clientOrderId),
+                Param::of(order.symbol),
+                Param::of(order.side),
+                Param::of(order.orderType),
+                Param::of(order.validity),
+                Param::ofSigned(order.quantity),
+                Param::ofSigned(order.filledQuantity),
+                optionalPrice(order.limitPrice),
+                optionalPrice(order.triggerPrice),
+                Param::of(order.status),
+                Param::textOrNull(order.statusReason),
+                Param::ofSigned(order.blocked),
+                Param::ofSigned(order.blockedQuantity),
+                Param::ofSigned(order.filledValue),
+                Param::of(sqlTime(order.createdAt).substr(1, 23))
+            },
+            "exchange order");
+    }
+
+    for (const auto& trade : batch.trades) {
+        executeWrite(connection_,
+            "INSERT INTO exchange_trades "
+            "(trade_id, symbol, price_paise, quantity, buy_order_id, sell_order_id, "
+            "buyer_user_id, seller_user_id, aggressor, executed_at, settlement_date) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            {
+                Param::of(static_cast<unsigned long long>(trade.tradeId)),
+                Param::of(trade.symbol),
+                Param::ofSigned(trade.price),
+                Param::ofSigned(trade.quantity),
+                Param::of(static_cast<unsigned long long>(trade.buyOrderId)),
+                Param::of(static_cast<unsigned long long>(trade.sellOrderId)),
+                Param::of(trade.buyerUserId),
+                Param::of(trade.sellerUserId),
+                Param::of(trade.aggressor),
+                Param::of(sqlTime(trade.executedAt).substr(1, 23)),
+                Param::of(trade.settlementDate)
+            },
+            "exchange trade");
+    }
+
+    for (const auto& charge : batch.charges) {
+        executeWrite(connection_,
+            "INSERT INTO trade_charges "
+            "(trade_id, user_id, side, brokerage_paise, stt_paise, exchange_charge_paise, "
+            "sebi_fee_paise, stamp_duty_paise, gst_paise, total_paise) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            {
+                Param::of(static_cast<unsigned long long>(charge.tradeId)),
+                Param::of(static_cast<unsigned long long>(charge.userId)),
+                Param::of(charge.side),
+                Param::ofSigned(charge.brokerage),
+                Param::ofSigned(charge.stt),
+                Param::ofSigned(charge.exchangeCharge),
+                Param::ofSigned(charge.sebiFee),
+                Param::ofSigned(charge.stampDuty),
+                Param::ofSigned(charge.gst),
+                Param::ofSigned(charge.total)
+            },
+            "trade charges");
+    }
+
+    for (const auto& update : batch.orderUpdates) {
+        const auto result = executeWrite(connection_,
+            "UPDATE exchange_orders SET quantity = ?, limit_price_paise = ?, "
+            "trigger_price_paise = ?, filled_quantity = ?, status = ?, status_reason = ?, "
+            "blocked_paise = ?, blocked_quantity = ?, filled_value_paise = ?, "
+            "updated_at = UTC_TIMESTAMP(3) WHERE order_id = ?",
+            {
+                Param::ofSigned(update.quantity),
+                optionalPrice(update.limitPrice),
+                optionalPrice(update.triggerPrice),
+                Param::ofSigned(update.filledQuantity),
+                Param::of(update.status),
+                Param::textOrNull(update.statusReason),
+                Param::ofSigned(update.blocked),
+                Param::ofSigned(update.blockedQuantity),
+                Param::ofSigned(update.filledValue),
+                Param::of(static_cast<unsigned long long>(update.orderId))
+            },
+            "order update");
+
+        if (result.affectedRows == 0 && !findExchangeOrder(update.orderId).has_value()) {
+            throw std::runtime_error("Order to update was not found.");
+        }
+    }
+
+    // Trading cash: net change per user in one statement each, so the
+    // "blocked <= cash" check sees only the final row. Ledger rows carry
+    // the running balance.
+    std::map<std::uint64_t, std::pair<Paise, Paise>> net;  // user -> (cash, blocked)
+    for (const auto& move : batch.cashMoves) {
+        net[move.userId];
+    }
+    for (const auto& change : batch.blockedChanges) {
+        net[change.userId].second += change.blockedDelta;
+    }
+
+    std::map<std::uint64_t, Paise> running;
+    for (const auto& [userId, ignored] : net) {
+        const auto rows = queryRows(connection_,
+            "SELECT cash_paise FROM trading_accounts WHERE user_id = " +
+            std::to_string(userId) + " FOR UPDATE");
+        if (rows.empty()) {
+            throw std::runtime_error("Trading account was not found.");
+        }
+        running[userId] = static_cast<Paise>(asSigned(rows[0][0]));
+    }
+
+    for (const auto& move : batch.cashMoves) {
+        if (move.amount <= 0) {
+            continue;
+        }
+        Paise& balance = running[move.userId];
+        balance += move.credit ? move.amount : -move.amount;
+        net[move.userId].first += move.credit ? move.amount : -move.amount;
+
+        executeWrite(connection_,
+            "INSERT INTO trading_ledger "
+            "(user_id, entry_type, direction, amount_paise, balance_after_paise, "
+            "trade_id, created_at) VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))",
+            {
+                Param::of(static_cast<unsigned long long>(move.userId)),
+                Param::of(move.entryType),
+                Param::of(std::string(move.credit ? "credit" : "debit")),
+                Param::ofSigned(move.amount),
+                Param::ofSigned(balance),
+                Param::of(move.tradeId)
+            },
+            "trading ledger");
+    }
+
+    for (const auto& [userId, delta] : net) {
+        if (delta.first == 0 && delta.second == 0) {
+            continue;
+        }
+        executeWrite(connection_,
+            "UPDATE trading_accounts SET cash_paise = cash_paise + ?, "
+            "blocked_paise = blocked_paise + ? WHERE user_id = ?",
+            {Param::ofSigned(delta.first), Param::ofSigned(delta.second),
+             Param::of(static_cast<unsigned long long>(userId))},
+            "trading account update");
+    }
+
+    // Holdings: net change per (user, symbol).
+    std::map<std::pair<std::uint64_t, std::string>, HoldingDelta> holdingNet;
+    for (const auto& change : batch.holdingChanges) {
+        auto& entry = holdingNet[{change.userId, change.symbol}];
+        entry.userId = change.userId;
+        entry.symbol = change.symbol;
+        entry.quantityDelta += change.quantityDelta;
+        entry.blockedDelta += change.blockedDelta;
+        entry.costDelta += change.costDelta;
+        entry.realizedDelta += change.realizedDelta;
+    }
+
+    for (const auto& [key, change] : holdingNet) {
+        const auto existing = queryRows(connection_,
+            "SELECT quantity FROM holdings WHERE user_id = " + std::to_string(change.userId) +
+            " AND symbol = " + quotedSymbol(change.symbol) + " FOR UPDATE");
+
+        if (existing.empty()) {
+            executeWrite(connection_,
+                "INSERT INTO holdings (user_id, symbol, quantity, blocked_quantity, "
+                "cost_paise, realized_pnl_paise, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))",
+                {
+                    Param::of(static_cast<unsigned long long>(change.userId)),
+                    Param::of(change.symbol),
+                    Param::ofSigned(change.quantityDelta),
+                    Param::ofSigned(change.blockedDelta),
+                    Param::ofSigned(change.costDelta),
+                    Param::ofSigned(change.realizedDelta)
+                },
+                "holding insert");
+        }
+        else {
+            executeWrite(connection_,
+                "UPDATE holdings SET quantity = quantity + ?, "
+                "blocked_quantity = blocked_quantity + ?, cost_paise = cost_paise + ?, "
+                "realized_pnl_paise = realized_pnl_paise + ?, updated_at = UTC_TIMESTAMP(3) "
+                "WHERE user_id = ? AND symbol = ?",
+                {
+                    Param::ofSigned(change.quantityDelta),
+                    Param::ofSigned(change.blockedDelta),
+                    Param::ofSigned(change.costDelta),
+                    Param::ofSigned(change.realizedDelta),
+                    Param::of(static_cast<unsigned long long>(change.userId)),
+                    Param::of(change.symbol)
+                },
+                "holding update");
+        }
+    }
+
+    for (const auto& closing : batch.closingPrices) {
+        executeWrite(connection_,
+            "UPDATE instruments SET previous_close_paise = ?, reference_date = ? "
+            "WHERE symbol = ?",
+            {Param::ofSigned(closing.close), Param::of(closing.referenceDate),
+             Param::of(closing.symbol)},
+            "closing price");
+    }
+
+    scope.commit();
+}
+
+std::vector<ExchangeOrder> Database::loadWorkingOrders() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<ExchangeOrder> orders;
+    for (const auto& row : queryRows(connection_,
+            std::string(orderColumns) +
+            "WHERE status IN ('trigger_pending', 'open', 'partially_filled') "
+            "ORDER BY created_at ASC, order_id ASC")) {
+        orders.push_back(orderFromRow(row));
+    }
+    return orders;
+}
+
+std::optional<ExchangeOrder> Database::findExchangeOrder(std::uint64_t orderId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    const auto rows = queryRows(connection_,
+        std::string(orderColumns) + "WHERE order_id = " + std::to_string(orderId));
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+    return orderFromRow(rows.front());
+}
+
+std::optional<ExchangeOrder> Database::findOrderByClientId(
+    std::uint64_t userId,
+    const std::string& clientOrderId
+) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    // Client order IDs are validated by the caller (8-64 of A-Z a-z 0-9 - _),
+    // but go through a prepared lookup of the ID first to be safe.
+    for (const unsigned char character : clientOrderId) {
+        if (!std::isalnum(character) && character != '-' && character != '_') {
+            throw std::invalid_argument("Invalid client order ID.");
+        }
+    }
+
+    const auto rows = queryRows(connection_,
+        std::string(orderColumns) + "WHERE user_id = " + std::to_string(userId) +
+        " AND client_order_id = '" + clientOrderId + "'");
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+    return orderFromRow(rows.front());
+}
+
+std::vector<ExchangeOrder> Database::loadUserOrders(
+    std::uint64_t userId,
+    bool onlyWorking,
+    std::size_t limit
+) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (limit == 0 || limit > 500) {
+        throw std::invalid_argument("Limit must be 1-500.");
+    }
+
+    std::string sql = std::string(orderColumns) + "WHERE user_id = " + std::to_string(userId);
+    if (onlyWorking) {
+        sql += " AND status IN ('trigger_pending', 'open', 'partially_filled')";
+    }
+    sql += " ORDER BY created_at DESC, order_id DESC LIMIT " + std::to_string(limit);
+
+    std::vector<ExchangeOrder> orders;
+    for (const auto& row : queryRows(connection_, sql)) {
+        orders.push_back(orderFromRow(row));
+    }
+    return orders;
+}
+
+std::vector<ExchangeTrade> Database::loadTradesSince(Timestamp since) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<ExchangeTrade> trades;
+    for (const auto& row : queryRows(connection_,
+            std::string(tradeColumns) + "FROM exchange_trades t WHERE t.executed_at >= " +
+            sqlTime(since) + " ORDER BY t.executed_at ASC, t.trade_id ASC")) {
+        trades.push_back(tradeFromRow(row));
+    }
+    return trades;
+}
+
+std::vector<ExchangeTrade> Database::loadRecentTrades(
+    const std::string& symbol,
+    std::size_t limit
+) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (limit == 0 || limit > 500) {
+        throw std::invalid_argument("Limit must be 1-500.");
+    }
+
+    std::vector<ExchangeTrade> trades;
+    for (const auto& row : queryRows(connection_,
+            std::string(tradeColumns) + "FROM exchange_trades t WHERE t.symbol = " +
+            quotedSymbol(symbol) + " ORDER BY t.executed_at DESC, t.trade_id DESC LIMIT " +
+            std::to_string(limit))) {
+        trades.push_back(tradeFromRow(row));
+    }
+    return trades;
+}
+
+std::vector<UserTrade> Database::loadUserTrades(std::uint64_t userId, std::size_t limit) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (limit == 0 || limit > 500) {
+        throw std::invalid_argument("Limit must be 1-500.");
+    }
+
+    const std::string user = std::to_string(userId);
+
+    std::vector<UserTrade> trades;
+    for (const auto& row : queryRows(connection_,
+            std::string(tradeColumns) +
+            ", c.side, c.brokerage_paise, c.stt_paise, c.exchange_charge_paise, "
+            "c.sebi_fee_paise, c.stamp_duty_paise, c.gst_paise, c.total_paise "
+            "FROM exchange_trades t JOIN trade_charges c "
+            "ON c.trade_id = t.trade_id AND c.user_id = " + user +
+            " ORDER BY t.executed_at DESC, t.trade_id DESC LIMIT " + std::to_string(limit))) {
+        UserTrade item;
+        item.trade = tradeFromRow(row);
+        item.side = asText(row[11]);
+        item.charges.tradeId = item.trade.tradeId;
+        item.charges.userId = userId;
+        item.charges.side = item.side;
+        item.charges.brokerage = static_cast<Paise>(asSigned(row[12]));
+        item.charges.stt = static_cast<Paise>(asSigned(row[13]));
+        item.charges.exchangeCharge = static_cast<Paise>(asSigned(row[14]));
+        item.charges.sebiFee = static_cast<Paise>(asSigned(row[15]));
+        item.charges.stampDuty = static_cast<Paise>(asSigned(row[16]));
+        item.charges.gst = static_cast<Paise>(asSigned(row[17]));
+        item.charges.total = static_cast<Paise>(asSigned(row[18]));
+        trades.push_back(std::move(item));
+    }
+    return trades;
+}
+
+
+// ---------------- Watchlist and price alerts ----------------
+
+namespace {
+
+PriceAlert alertFromRow(const Row& row) {
+    PriceAlert alert;
+    alert.alertId = asUnsigned(row[0]);
+    alert.userId = asUnsigned(row[1]);
+    alert.symbol = asText(row[2]);
+    alert.direction = asText(row[3]);
+    alert.price = static_cast<Paise>(asSigned(row[4]));
+    alert.status = asText(row[5]);
+    alert.createdAt = asTime(row[6]);
+    alert.triggeredAt = asOptionalTime(row[7]);
+    if (row[8].has_value()) {
+        alert.triggeredPrice = static_cast<Paise>(asSigned(row[8]));
+    }
+    return alert;
+}
+
+const char* alertColumns =
+    "SELECT alert_id, user_id, symbol, direction, price_paise, status, created_at, "
+    "triggered_at, triggered_price_paise FROM price_alerts ";
+
+} // namespace
+
+std::vector<std::string> Database::loadWatchlist(std::uint64_t userId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<std::string> symbols;
+    for (const auto& row : queryRows(connection_,
+            "SELECT symbol FROM user_watchlist WHERE user_id = " + std::to_string(userId) +
+            " ORDER BY added_at ASC, symbol ASC")) {
+        symbols.push_back(asText(row[0]));
+    }
+    return symbols;
+}
+
+bool Database::addToWatchlist(std::uint64_t userId, const std::string& symbol) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (!validSymbol(symbol)) {
+        throw std::invalid_argument("Invalid symbol.");
+    }
+
+    const auto result = executeWrite(connection_,
+        "INSERT IGNORE INTO user_watchlist (user_id, symbol, added_at) "
+        "VALUES (?, ?, UTC_TIMESTAMP(3))",
+        {Param::of(static_cast<unsigned long long>(userId)), Param::of(symbol)},
+        "watchlist add");
+    return result.affectedRows == 1;
+}
+
+bool Database::removeFromWatchlist(std::uint64_t userId, const std::string& symbol) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    const auto result = executeWrite(connection_,
+        "DELETE FROM user_watchlist WHERE user_id = ? AND symbol = ?",
+        {Param::of(static_cast<unsigned long long>(userId)), Param::of(symbol)},
+        "watchlist remove");
+    return result.affectedRows == 1;
+}
+
+std::uint64_t Database::createPriceAlert(
+    std::uint64_t userId,
+    const std::string& symbol,
+    const std::string& direction,
+    Paise price
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (!validSymbol(symbol) || (direction != "above" && direction != "below") || price <= 0) {
+        throw std::invalid_argument("Invalid price alert.");
+    }
+
+    return executeWrite(connection_,
+        "INSERT INTO price_alerts (user_id, symbol, direction, price_paise, status, created_at) "
+        "VALUES (?, ?, ?, ?, 'active', UTC_TIMESTAMP(3))",
+        {Param::of(static_cast<unsigned long long>(userId)), Param::of(symbol),
+         Param::of(direction), Param::ofSigned(price)},
+        "price alert").insertId;
+}
+
+std::size_t Database::countActiveAlerts(std::uint64_t userId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    return static_cast<std::size_t>(asUnsigned(queryRows(connection_,
+        "SELECT COUNT(*) FROM price_alerts WHERE status = 'active' AND user_id = " +
+        std::to_string(userId))[0][0]));
+}
+
+std::vector<PriceAlert> Database::loadActiveAlerts() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<PriceAlert> alerts;
+    for (const auto& row : queryRows(connection_,
+            std::string(alertColumns) + "WHERE status = 'active' ORDER BY alert_id")) {
+        alerts.push_back(alertFromRow(row));
+    }
+    return alerts;
+}
+
+std::vector<PriceAlert> Database::loadUserAlerts(std::uint64_t userId, std::size_t limit) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (limit == 0 || limit > 200) {
+        throw std::invalid_argument("Limit must be 1-200.");
+    }
+
+    std::vector<PriceAlert> alerts;
+    for (const auto& row : queryRows(connection_,
+            std::string(alertColumns) + "WHERE user_id = " + std::to_string(userId) +
+            " AND status <> 'cancelled' ORDER BY alert_id DESC LIMIT " + std::to_string(limit))) {
+        alerts.push_back(alertFromRow(row));
+    }
+    return alerts;
+}
+
+bool Database::cancelPriceAlert(std::uint64_t userId, std::uint64_t alertId) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    return executeWrite(connection_,
+        "UPDATE price_alerts SET status = 'cancelled' "
+        "WHERE alert_id = ? AND user_id = ? AND status = 'active'",
+        {Param::of(static_cast<unsigned long long>(alertId)),
+         Param::of(static_cast<unsigned long long>(userId))},
+        "alert cancel").affectedRows == 1;
+}
+
+void Database::markAlertsTriggered(const std::vector<std::uint64_t>& alertIds, Paise price) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    for (const auto alertId : alertIds) {
+        executeWrite(connection_,
+            "UPDATE price_alerts SET status = 'triggered', triggered_at = UTC_TIMESTAMP(3), "
+            "triggered_price_paise = ? WHERE alert_id = ? AND status = 'active'",
+            {Param::ofSigned(price), Param::of(static_cast<unsigned long long>(alertId))},
+            "alert trigger");
+    }
 }
 
 } // END finshield::database

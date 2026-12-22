@@ -13,6 +13,10 @@ $script:server = $null
 $script:authToken = $null
 $script:deviceId = $null
 
+# Milestone 34: no simulated trading during the tests, so prices only move
+# when the tests trade.
+$env:FINSHIELD_MARKET_SIMULATION = "off"
+
 # Always use isolated API integration data. This process does not touch finshield_db.
 $env:FINSHIELD_DB_NAME = "finshield_api_test_db"
 
@@ -1153,6 +1157,160 @@ try {
 
     $script:deviceId = $null
 
+
+    # ------------------------------------------------------------
+    # Milestone 34: stock exchange
+    # ------------------------------------------------------------
+    $script:authToken = $null
+    $result = Invoke-ApiRequest GET "/api/market/instruments"
+    Assert-Equal $result.StatusCode 401 "Market data needs a session"
+
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest GET "/api/market/status"
+    Assert-Equal $result.StatusCode 200 "Market status"
+    Assert-True ([bool]$result.Data.open) "Simulated market is open"
+
+    $result = Invoke-ApiRequest GET "/api/market/instruments"
+    Assert-True (@($result.Data.instruments).Count -ge 8) "Instruments listed"
+    $sbin = @($result.Data.instruments | Where-Object { $_.symbol -eq "SBIN" })[0]
+    Assert-True ($null -ne $sbin) "SBIN is listed"
+    $bandLower = [long]$sbin.bandLowerPaise
+
+    $result = Invoke-ApiRequest GET "/api/market/instruments/SBIN"
+    Assert-Equal $result.StatusCode 200 "Instrument detail"
+    Assert-True (@($result.Data.asks).Count -ge 1) "Market maker quotes asks"
+    $result = Invoke-ApiRequest GET "/api/market/instruments/NOPE"
+    Assert-Equal $result.StatusCode 404 "Unknown instrument"
+
+    $result = Invoke-ApiRequest POST "/api/trading/funds" @{ direction = "add"; amountPaise = "200000" }
+    Assert-Equal $result.StatusCode 400 "Adding funds needs the UPI PIN"
+    $result = Invoke-ApiRequest POST "/api/trading/funds" @{ direction = "add"; amountPaise = "500000"; upiPin = $payerPin }
+    Assert-Equal $result.StatusCode 200 "Funds added from the UPI account"
+    $result = Invoke-ApiRequest GET "/api/trading/account"
+    Assert-Equal $result.Data.availablePaise "500000" "Trading balance credited"
+
+    $orderKey = "order-$runId"
+    $marketBuy = @{
+        symbol = "SBIN"; side = "buy"; orderType = "market"; quantity = "2"; clientOrderId = $orderKey
+    }
+    $result = Invoke-ApiRequest POST "/api/trading/orders" $marketBuy
+    Assert-Equal $result.StatusCode 201 "Market buy accepted"
+    Assert-Equal $result.Data.order.status "filled" "Market buy filled by the market maker"
+    $marketOrderId = [string]$result.Data.order.orderId
+    $result = Invoke-ApiRequest POST "/api/trading/orders" $marketBuy
+    Assert-Equal $result.StatusCode 200 "Repeated clientOrderId returns the same order"
+    Assert-Equal ([string]$result.Data.order.orderId) $marketOrderId "Duplicate returns the original order"
+
+    $result = Invoke-ApiRequest GET "/api/trading/holdings"
+    $sbinHolding = @($result.Data.holdings | Where-Object { $_.symbol -eq "SBIN" })
+    Assert-Equal $sbinHolding[0].quantity "2" "Shares in holdings"
+
+    $result = Invoke-ApiRequest GET "/api/trading/trades"
+    Assert-True (@($result.Data.trades).Count -ge 1) "Trades listed"
+    Assert-True ([long]@($result.Data.trades)[0].charges.sttPaise -gt 0) "STT charged on the trade"
+    Assert-True (@($result.Data.trades)[0].settlementDate -match '^\d{4}-\d{2}-\d{2}$') "T+1 settlement date"
+
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "SBIN"; side = "sell"; orderType = "limit"; quantity = "5"; limitPricePaise = "85000" }
+    Assert-Equal $result.StatusCode 422 "Cannot sell more shares than held"
+    Assert-Equal $result.Data.code "INSUFFICIENT_HOLDINGS" "INSUFFICIENT_HOLDINGS code"
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "SBIN"; side = "buy"; orderType = "limit"; quantity = "1"; limitPricePaise = [string]($bandLower + 3) }
+    Assert-Equal $result.Data.code "INVALID_TICK" "Tick size enforced"
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "SBIN"; side = "buy"; orderType = "limit"; quantity = "1"; limitPricePaise = [string]($bandLower - 500) }
+    Assert-Equal $result.Data.code "PRICE_OUT_OF_BAND" "Price band enforced"
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "SBIN"; side = "buy"; orderType = "limit"; quantity = "1" }
+    Assert-Equal $result.Data.code "INVALID_PRICE" "Limit order needs a price"
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "SBIN"; side = "hold"; orderType = "limit"; quantity = "1"; limitPricePaise = "85000" }
+    Assert-Equal $result.StatusCode 400 "Invalid side rejected"
+
+    # A bid at the bottom of the band rests in the book.
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{
+        symbol = "SBIN"; side = "buy"; orderType = "limit"; quantity = "1"; limitPricePaise = [string]$bandLower
+    }
+    Assert-Equal $result.StatusCode 201 "Limit buy accepted"
+    Assert-Equal $result.Data.order.status "open" "Limit buy rests in the book"
+    $restingOrderId = [string]$result.Data.order.orderId
+    $result = Invoke-ApiRequest GET "/api/trading/account"
+    Assert-True ([long]$result.Data.blockedPaise -gt $bandLower) "Funds blocked for the open order"
+
+    $result = Invoke-ApiRequest GET "/api/trading/orders?status=open"
+    Assert-True (@($result.Data.orders | Where-Object { $_.orderId -eq $restingOrderId }).Count -eq 1) "Open orders list"
+
+    # Indices, movers, watchlist, alerts and order modification.
+    $result = Invoke-ApiRequest GET "/api/market/indices"
+    Assert-Equal @($result.Data.indices)[0].name "FINSHIELD" "Market index"
+    Assert-True (@($result.Data.indices).Count -ge 5) "Sector indices"
+    $result = Invoke-ApiRequest GET "/api/market/movers"
+    Assert-Equal $result.StatusCode 200 "Top gainers, losers and most active"
+    Assert-True (@($result.Data.mostActive).Count -ge 1) "Traded stocks are among the most active"
+
+    $result = Invoke-ApiRequest POST "/api/trading/watchlist" @{ symbol = "SBIN" }
+    Assert-Equal $result.StatusCode 201 "Added to watchlist"
+    $result = Invoke-ApiRequest POST "/api/trading/watchlist" @{ symbol = "SBIN" }
+    Assert-Equal $result.StatusCode 200 "Adding twice is harmless"
+    $result = Invoke-ApiRequest POST "/api/trading/watchlist" @{ symbol = "NOPE" }
+    Assert-Equal $result.StatusCode 404 "Unknown stock cannot be watched"
+    $result = Invoke-ApiRequest GET "/api/trading/watchlist"
+    Assert-Equal @($result.Data.watchlist)[0].symbol "SBIN" "Watchlist lists the stock"
+    $result = Invoke-ApiRequest POST "/api/trading/watchlist/SBIN/remove"
+    Assert-Equal $result.StatusCode 200 "Removed from watchlist"
+    $result = Invoke-ApiRequest POST "/api/trading/watchlist/SBIN/remove"
+    Assert-Equal $result.StatusCode 404 "Removing twice reports not found"
+
+    $result = Invoke-ApiRequest GET "/api/market/instruments/SBIN"
+    $sbinLast = [long]$(if ($result.Data.lastPricePaise) { $result.Data.lastPricePaise } else { $result.Data.previousClosePaise })
+    $result = Invoke-ApiRequest POST "/api/trading/alerts" @{ symbol = "SBIN"; direction = "above"; pricePaise = [string]($sbinLast - 5) }
+    Assert-Equal $result.Data.code "ALREADY_CROSSED" "Alert must be beyond the current price"
+    $result = Invoke-ApiRequest POST "/api/trading/alerts" @{ symbol = "SBIN"; direction = "below"; pricePaise = [string]($sbinLast - 500) }
+    Assert-Equal $result.StatusCode 201 "Price alert set"
+    $alertId = [string]$result.Data.alertId
+    $result = Invoke-ApiRequest GET "/api/trading/alerts"
+    Assert-Equal @($result.Data.alerts | Where-Object { $_.alertId -eq $alertId })[0].status "active" "Alert listed as active"
+    $result = Invoke-ApiRequest POST "/api/trading/alerts/$alertId/cancel"
+    Assert-Equal $result.StatusCode 200 "Alert cancelled"
+    $result = Invoke-ApiRequest POST "/api/trading/alerts/$alertId/cancel"
+    Assert-Equal $result.StatusCode 404 "Cancelled alert cannot be cancelled again"
+
+    $result = Invoke-ApiRequest POST "/api/trading/orders/$restingOrderId/modify" @{ quantity = "2" }
+    Assert-Equal $result.StatusCode 200 "Order quantity raised"
+    Assert-Equal $result.Data.order.quantity "2" "New quantity saved"
+    $result = Invoke-ApiRequest POST "/api/trading/orders/$restingOrderId/modify" @{ limitPricePaise = [string]($bandLower + 5) }
+    Assert-Equal $result.Data.order.limitPricePaise ([string]($bandLower + 5)) "Order price changed"
+    $result = Invoke-ApiRequest POST "/api/trading/orders/$restingOrderId/modify" @{ quantity = "2" }
+    Assert-Equal $result.Data.code "NO_CHANGE" "Modify with no change rejected"
+    $result = Invoke-ApiRequest POST "/api/trading/orders/$restingOrderId/modify" @{}
+    Assert-Equal $result.StatusCode 400 "Modify needs something to change"
+    $script:authToken = $ringTokens.two
+    $result = Invoke-ApiRequest POST "/api/trading/orders/$restingOrderId/modify" @{ quantity = "3" }
+    Assert-Equal $result.StatusCode 404 "Another user cannot modify the order"
+    $script:authToken = $payerToken
+
+    # A second resting order to cancel.
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{
+        symbol = "SBIN"; side = "buy"; orderType = "limit"; quantity = "1"; limitPricePaise = [string]($bandLower + 5)
+    }
+    $cancelOrderId = [string]$result.Data.order.orderId
+    $script:authToken = $ringTokens.two
+    $result = Invoke-ApiRequest POST "/api/trading/orders/$cancelOrderId/cancel"
+    Assert-Equal $result.StatusCode 404 "Another user cannot cancel the order"
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest POST "/api/trading/orders/$cancelOrderId/cancel"
+    Assert-Equal $result.StatusCode 200 "Owner cancels the order"
+    $result = Invoke-ApiRequest POST "/api/trading/orders/$cancelOrderId/cancel"
+    Assert-Equal $result.StatusCode 409 "Cancelled order cannot be cancelled again"
+
+    $result = Invoke-ApiRequest GET "/api/market/instruments/SBIN/candles?count=30"
+    Assert-True (@($result.Data.candles).Count -ge 1) "One-minute candles"
+    $result = Invoke-ApiRequest GET "/api/market/instruments/SBIN/trades"
+    Assert-True (@($result.Data.trades).Count -ge 1) "Time and sales"
+
+    $result = Invoke-ApiRequest POST "/api/trading/funds" @{ direction = "withdraw"; amountPaise = "9999999"; upiPin = $payerPin }
+    Assert-Equal $result.StatusCode 422 "Cannot withdraw more than free trading cash"
+    $result = Invoke-ApiRequest POST "/api/trading/funds" @{ direction = "withdraw"; amountPaise = "10000"; upiPin = $payerPin }
+    Assert-Equal $result.StatusCode 200 "Funds withdrawn to the UPI account"
+
+    $result = Invoke-ApiRequest POST "/api/admin/exchange/end-of-day"
+    Assert-Equal $result.StatusCode 403 "Customer cannot run end of day"
+
     $script:authToken = $payerToken
     $result = Invoke-ApiRequest GET "/api/admin/ledger/reconcile"
     Assert-Equal $result.StatusCode 403 "Customer cannot run ledger reconciliation"
@@ -1227,7 +1385,8 @@ try {
     # Payments survive a restart: balances, ledger and idempotency keys.
     $script:authToken = $payerToken
     $result = Invoke-ApiRequest GET "/api/accounts/me"
-    Assert-Equal $result.Data.account.balancePaise "975000" "Payer balance survives API restart"
+    # Rs 4,900 net moved to the trading account in Milestone 34.
+    Assert-Equal $result.Data.account.balancePaise "485000" "Payer balance survives API restart"
 
     $result = Invoke-ApiRequest POST "/api/payments" @{
         receiverUpiId  = $payeeUpi
@@ -1248,6 +1407,23 @@ try {
     $result = Invoke-ApiRequest GET "/api/accounts/lookup?upiId=$($ringUpis.three)"
     Assert-Equal $result.Data.lookalikeOf $ringUpis.one "Verified merchants survive API restart"
 
+
+
+    # Milestone 34: the open order is rebuilt into the book after restart,
+    # then end of day expires it.
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest GET "/api/trading/orders?status=open"
+    Assert-True (@($result.Data.orders | Where-Object { $_.orderId -eq $restingOrderId }).Count -eq 1) "Open order survives API restart"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/exchange/end-of-day"
+    Assert-Equal $result.StatusCode 200 "Administrator runs end of day"
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest GET "/api/trading/orders?status=all"
+    $expiredOrder = @($result.Data.orders | Where-Object { $_.orderId -eq $restingOrderId })[0]
+    Assert-Equal $expiredOrder.status "cancelled" "DAY order expired at end of day"
+    $result = Invoke-ApiRequest GET "/api/trading/account"
+    Assert-Equal $result.Data.blockedPaise "0" "End of day releases blocked funds"
 
     # Milestone 33: fraud complaint with lien and refund. Run after the
     # restart check because a full refund reverses a payment, which the

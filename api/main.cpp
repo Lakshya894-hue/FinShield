@@ -3,6 +3,8 @@
 #include "finshield/auth/password_hasher.hpp"
 #include "finshield/database/database.hpp"
 #include "finshield/dsa/lru_cache.hpp"
+#include "finshield/core/id_generator.hpp"
+#include "finshield/exchange/exchange_service.hpp"
 #include "finshield/fraud/fraud_detection.hpp"
 #include "finshield/scam/scam_detector.hpp"
 #include "crow/middlewares/cors.h"
@@ -11,6 +13,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <thread>
+#include <atomic>
 #include <cstdlib>
 #include <chrono>
 #include <cctype>
@@ -583,41 +588,8 @@ bool validIdempotencyKey(const std::string& key) {
     return true;
 }
 
-// Server-generated transaction IDs: milliseconds since the epoch shifted
-// left 10 bits, plus a per-millisecond sequence. IDs are unique within
-// the process and sort by creation time, like a "snowflake" ID.
-class TransactionIdGenerator {
-public:
-    TxnId next() {
-        std::lock_guard<std::mutex> lock(mutex_);
-
-        std::uint64_t now = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()
-            ).count()
-        );
-
-        if (now <= lastMillisecond_) {
-            now = lastMillisecond_;
-            if (++sequence_ >= 1024) {
-                // Sequence exhausted: borrow the next millisecond.
-                ++now;
-                sequence_ = 0;
-            }
-        }
-        else {
-            sequence_ = 0;
-        }
-
-        lastMillisecond_ = now;
-        return static_cast<TxnId>((now << 10) | sequence_);
-    }
-
-private:
-    std::mutex mutex_;
-    std::uint64_t lastMillisecond_ = 0;
-    std::uint64_t sequence_ = 0;
-};
+// Server-generated transaction IDs (see finshield/core/id_generator.hpp).
+using TransactionIdGenerator = finshield::IdGenerator;
 
 crow::json::wvalue accountJson(
     const finshield::database::PaymentAccount& account,
@@ -1062,6 +1034,36 @@ int main() {
 
         return std::nullopt;
     };
+
+    // ==========================================
+    // Stock exchange (Milestone 34)
+    // ==========================================
+
+    finshield::exchange::ExchangeConfig exchangeConfig;
+    if (const char* hours = std::getenv("FINSHIELD_MARKET_HOURS");
+        hours != nullptr && std::string(hours) == "nse") {
+        exchangeConfig.session = finshield::exchange::SessionMode::Nse;
+    }
+    if (const char* maker = std::getenv("FINSHIELD_MARKET_MAKER");
+        maker != nullptr && std::string(maker) == "off") {
+        exchangeConfig.marketMaker = false;
+    }
+
+    finshield::exchange::ExchangeService exchange(
+        *database, databaseMutex, transactionIds, exchangeConfig);
+
+    try {
+        exchange.recover();
+        std::cout << "Stock exchange: " << exchange.quotes().size() << " instruments, "
+                  << (exchangeConfig.session == finshield::exchange::SessionMode::Nse
+                          ? "NSE hours" : "open around the clock")
+                  << ", market maker " << (exchangeConfig.marketMaker ? "on" : "off")
+                  << ".\n\n";
+    }
+    catch (const std::exception& exception) {
+        std::cerr << "Stock exchange recovery failed: " << exception.what() << '\n';
+        return 1;
+    }
 
     try {
         const auto expired = sweepExpiredReviews();
@@ -2937,6 +2939,1015 @@ int main() {
     });
 
     // =====================================================
+    // Milestone 34: Stock Exchange - Market Data
+    // =====================================================
+
+    auto optionalPaise = [](crow::json::wvalue& json, const char* name,
+                            const std::optional<Paise>& value) {
+        if (value.has_value()) {
+            json[name] = std::to_string(*value);
+        }
+    };
+
+    auto quoteJson = [&](const finshield::exchange::InstrumentQuote& quote) {
+        crow::json::wvalue json;
+        json["symbol"] = quote.symbol;
+        json["name"] = quote.name;
+        json["sector"] = quote.sector;
+        if (quote.lastPrice.has_value()) {
+            // Price band hit: the stock is "locked" at its circuit limit.
+            if (*quote.lastPrice >= quote.band.upper) json["circuit"] = "upper";
+            if (*quote.lastPrice <= quote.band.lower) json["circuit"] = "lower";
+        }
+        json["previousClosePaise"] = std::to_string(quote.previousClose);
+        json["bandLowerPaise"] = std::to_string(quote.band.lower);
+        json["bandUpperPaise"] = std::to_string(quote.band.upper);
+        optionalPaise(json, "lastPricePaise", quote.lastPrice);
+        optionalPaise(json, "openPaise", quote.open);
+        optionalPaise(json, "highPaise", quote.high);
+        optionalPaise(json, "lowPaise", quote.low);
+        optionalPaise(json, "bestBidPaise", quote.bestBid);
+        optionalPaise(json, "bestAskPaise", quote.bestAsk);
+        json["volume"] = std::to_string(quote.volume);
+        json["turnoverPaise"] = std::to_string(quote.turnover);
+        return json;
+    };
+
+    auto orderJson = [](const finshield::database::ExchangeOrder& order) {
+        crow::json::wvalue json;
+        json["orderId"] = std::to_string(order.orderId);
+        if (!order.clientOrderId.empty()) {
+            json["clientOrderId"] = order.clientOrderId;
+        }
+        json["symbol"] = order.symbol;
+        json["side"] = order.side;
+        json["orderType"] = order.orderType;
+        json["validity"] = order.validity;
+        json["quantity"] = std::to_string(order.quantity);
+        json["filledQuantity"] = std::to_string(order.filledQuantity);
+        if (order.limitPrice.has_value()) {
+            json["limitPricePaise"] = std::to_string(*order.limitPrice);
+        }
+        if (order.triggerPrice.has_value()) {
+            json["triggerPricePaise"] = std::to_string(*order.triggerPrice);
+        }
+        if (order.filledQuantity > 0) {
+            json["averagePricePaise"] = std::to_string(order.filledValue / order.filledQuantity);
+        }
+        json["status"] = order.status;
+        if (!order.statusReason.empty()) {
+            json["statusReason"] = order.statusReason;
+        }
+        json["blockedPaise"] = std::to_string(order.blocked);
+        json["createdAtEpochMs"] = epochMsText(order.createdAt);
+        json["updatedAtEpochMs"] = epochMsText(order.updatedAt);
+        return json;
+    };
+
+    auto tradeJson = [](const finshield::database::ExchangeTrade& trade) {
+        crow::json::wvalue json;
+        json["tradeId"] = std::to_string(trade.tradeId);
+        json["symbol"] = trade.symbol;
+        json["pricePaise"] = std::to_string(trade.price);
+        json["quantity"] = std::to_string(trade.quantity);
+        json["aggressor"] = trade.aggressor;
+        json["executedAtEpochMs"] = epochMsText(trade.executedAt);
+        json["settlementDate"] = trade.settlementDate;
+        return json;
+    };
+
+    CROW_ROUTE(app, "/api/market/status")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireIdentity(request, failure).has_value()) {
+            return failure;
+        }
+
+        const auto state = exchange.session();
+        crow::json::wvalue response;
+        response["open"] = state.open;
+        response["session"] = state.label;
+        response["message"] = state.message;
+        response["hours"] = exchangeConfig.session == finshield::exchange::SessionMode::Nse
+            ? "nse" : "always";
+        response["marketMaker"] = exchangeConfig.marketMaker;
+        response["tickSizePaise"] = finshield::exchange::tickSizePaise;
+        return crow::response(200, std::move(response));
+    });
+
+    CROW_ROUTE(app, "/api/market/instruments")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireIdentity(request, failure).has_value()) {
+            return failure;
+        }
+
+        try {
+            crow::json::wvalue::list items;
+            for (const auto& quote : exchange.quotes()) {
+                items.emplace_back(quoteJson(quote));
+            }
+            crow::json::wvalue response;
+            response["instruments"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Market data could not be loaded.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/market/instruments/<string>")
+    ([&](const crow::request& request, const std::string& symbol) -> crow::response {
+        crow::response failure;
+        if (!requireIdentity(request, failure).has_value()) {
+            return failure;
+        }
+
+        try {
+            const auto quote = exchange.quote(symbol);
+            const auto depth = exchange.depth(symbol, 5);
+            if (!quote.has_value() || !depth.has_value()) {
+                return errorResponse(404, "No instrument with that symbol.");
+            }
+
+            auto levels = [](const auto& side) {
+                crow::json::wvalue::list list;
+                for (const auto& level : side) {
+                    crow::json::wvalue item;
+                    item["pricePaise"] = std::to_string(level.price);
+                    item["quantity"] = std::to_string(level.quantity);
+                    item["orders"] = level.orders;
+                    list.emplace_back(std::move(item));
+                }
+                return list;
+            };
+
+            crow::json::wvalue response = quoteJson(*quote);
+            response["bids"] = levels(depth->bids);
+            response["asks"] = levels(depth->asks);
+
+            // Total quantity waiting on each side (all levels), as trading
+            // terminals show under the depth.
+            const auto all = exchange.depth(symbol, 10'000);
+            long long totalBid = 0;
+            long long totalAsk = 0;
+            for (const auto& level : all->bids) totalBid += level.quantity;
+            for (const auto& level : all->asks) totalAsk += level.quantity;
+            response["totalBidQuantity"] = std::to_string(totalBid);
+            response["totalAskQuantity"] = std::to_string(totalAsk);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Market data could not be loaded.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/market/instruments/<string>/candles")
+    ([&](const crow::request& request, const std::string& symbol) -> crow::response {
+        crow::response failure;
+        if (!requireIdentity(request, failure).has_value()) {
+            return failure;
+        }
+
+        std::uint64_t count = 120;
+        if (const char* text = request.url_params.get("count")) {
+            if (!parseUnsignedText(text, count) || count == 0 || count > 900) {
+                return errorResponse(400, "count must be between 1 and 900.");
+            }
+        }
+
+        const auto candles = exchange.candles(symbol, static_cast<std::size_t>(count));
+        if (!candles.has_value()) {
+            return errorResponse(404, "No instrument with that symbol.");
+        }
+
+        crow::json::wvalue::list items;
+        for (const auto& candle : *candles) {
+            crow::json::wvalue item;
+            item["startEpochMs"] = epochMsText(candle.start);
+            item["openPaise"] = std::to_string(candle.open);
+            item["highPaise"] = std::to_string(candle.high);
+            item["lowPaise"] = std::to_string(candle.low);
+            item["closePaise"] = std::to_string(candle.close);
+            item["volume"] = std::to_string(candle.volume);
+            items.emplace_back(std::move(item));
+        }
+
+        crow::json::wvalue response;
+        response["symbol"] = symbol;
+        response["intervalSeconds"] = 60;
+        response["candles"] = std::move(items);
+        return crow::response(200, std::move(response));
+    });
+
+    CROW_ROUTE(app, "/api/market/instruments/<string>/trades")
+    ([&](const crow::request& request, const std::string& symbol) -> crow::response {
+        crow::response failure;
+        if (!requireIdentity(request, failure).has_value()) {
+            return failure;
+        }
+
+        if (!exchange.knows(symbol)) {
+            return errorResponse(404, "No instrument with that symbol.");
+        }
+
+        std::uint64_t limit = 20;
+        if (const char* text = request.url_params.get("limit")) {
+            if (!parseUnsignedText(text, limit) || limit == 0 || limit > 100) {
+                return errorResponse(400, "limit must be between 1 and 100.");
+            }
+        }
+
+        try {
+            std::vector<finshield::database::ExchangeTrade> trades;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                trades = database->loadRecentTrades(symbol, static_cast<std::size_t>(limit));
+            }
+
+            // Public "time and sales": no order or user details.
+            crow::json::wvalue::list items;
+            for (const auto& trade : trades) {
+                items.emplace_back(tradeJson(trade));
+            }
+            crow::json::wvalue response;
+            response["trades"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Trades could not be loaded.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 34: Stock Exchange - Trading Account
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/trading/account")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        try {
+            std::optional<finshield::database::TradingAccount> account;
+            std::vector<finshield::database::Holding> holdings;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                database->ensureTradingAccount(identity->userId);
+                account = database->loadTradingAccount(identity->userId);
+                holdings = database->loadHoldings(identity->userId);
+            }
+
+            Paise invested = 0;
+            Paise current = 0;
+            Paise realized = 0;
+            Paise dayChange = 0;
+            for (const auto& holding : holdings) {
+                const auto quote = exchange.quote(holding.symbol);
+                const Paise last = exchange.referencePrice(holding.symbol).value_or(0);
+                invested += holding.cost;
+                current += holding.quantity * last;
+                realized += holding.realizedPnl;
+                if (quote.has_value()) {
+                    dayChange += holding.quantity * (last - quote->previousClose);
+                }
+            }
+
+            crow::json::wvalue response;
+            response["cashPaise"] = std::to_string(account->cash);
+            response["blockedPaise"] = std::to_string(account->blocked);
+            response["availablePaise"] = std::to_string(account->cash - account->blocked);
+            response["investedPaise"] = std::to_string(invested);
+            response["currentValuePaise"] = std::to_string(current);
+            response["unrealizedPnlPaise"] = std::to_string(current - invested);
+            response["realizedPnlPaise"] = std::to_string(realized);
+            response["dayPnlPaise"] = std::to_string(dayChange);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Trading account could not be loaded.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/trading/funds")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (!identity->accountId.has_value()) {
+            return errorResponse(403, "Link a UPI payment account to add or withdraw funds.");
+        }
+
+        if (request.body.size() > 4096) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        std::string direction;
+        std::uint64_t amount = 0;
+        std::string upiPin;
+        if (!readStringField(body, "direction", direction, 16) ||
+            (direction != "add" && direction != "withdraw") ||
+            !readUnsignedField(body, "amountPaise", amount) || amount == 0 ||
+            amount > static_cast<std::uint64_t>(upiPerTransactionLimit) ||
+            !readStringField(body, "upiPin", upiPin, 16)) {
+            return errorResponse(400,
+                "direction (add or withdraw), amountPaise (1 to 1,00,000 rupees) and upiPin are required.");
+        }
+
+        // Moving money out of the UPI account needs the UPI PIN, like any
+        // UPI payment; withdrawals need it too.
+        if (auto pinFailure = checkUpiPin(*identity->accountId, upiPin)) {
+            return std::move(*pinFailure);
+        }
+
+        try {
+            const auto result = exchange.transferFunds(
+                identity->userId, *identity->accountId, static_cast<Paise>(amount),
+                direction == "add");
+
+            if (result == finshield::exchange::FundsStatus::AccountFrozen) {
+                return errorWithCode(423, "ACCOUNT_FROZEN", "Your UPI account is frozen.");
+            }
+            if (result == finshield::exchange::FundsStatus::InsufficientFunds) {
+                return errorWithCode(422, "INSUFFICIENT_FUNDS", direction == "add"
+                    ? "Not enough available balance in your UPI account."
+                    : "Not enough free trading cash (money blocked for open orders cannot be withdrawn).");
+            }
+
+            crow::json::wvalue response;
+            response["message"] = direction == "add"
+                ? "Funds added to your trading account."
+                : "Funds withdrawn to your UPI account.";
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Funds could not be moved.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 34: Stock Exchange - Orders
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/trading/orders")
+        .methods(crow::HTTPMethod::Post, crow::HTTPMethod::Get)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (request.method == crow::HTTPMethod::Get) {
+            bool onlyWorking = false;
+            if (const char* status = request.url_params.get("status")) {
+                const std::string value(status);
+                if (value == "open") {
+                    onlyWorking = true;
+                }
+                else if (value != "all") {
+                    return errorResponse(400, "status must be open or all.");
+                }
+            }
+
+            try {
+                std::vector<finshield::database::ExchangeOrder> orders;
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    orders = database->loadUserOrders(identity->userId, onlyWorking, 100);
+                }
+                crow::json::wvalue::list items;
+                for (const auto& order : orders) {
+                    items.emplace_back(orderJson(order));
+                }
+                crow::json::wvalue response;
+                response["orders"] = std::move(items);
+                return crow::response(200, std::move(response));
+            }
+            catch (const std::exception&) {
+                return errorResponse(500, "Orders could not be loaded.");
+            }
+        }
+
+        if (request.body.size() > 4096) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        using namespace finshield::exchange;
+
+        PlaceOrderRequest order;
+        order.userId = identity->userId;
+
+        std::string side;
+        std::string type;
+        std::string validity = "day";
+        std::uint64_t quantity = 0;
+
+        if (!readStringField(body, "symbol", order.symbol, 16) ||
+            !readStringField(body, "side", side, 8) ||
+            !readStringField(body, "orderType", type, 16) ||
+            !readUnsignedField(body, "quantity", quantity) ||
+            !readOptionalString(body, "validity", validity, 8) ||
+            !readOptionalString(body, "clientOrderId", order.clientOrderId, 64)) {
+            return errorResponse(400,
+                "symbol, side, orderType and quantity are required.");
+        }
+
+        if (validity.empty()) {
+            validity = "day";
+        }
+
+        if (side != "buy" && side != "sell") {
+            return errorResponse(400, "side must be buy or sell.");
+        }
+        order.side = side == "buy" ? Side::Buy : Side::Sell;
+
+        if (type == "limit") order.type = OrderType::Limit;
+        else if (type == "market") order.type = OrderType::Market;
+        else if (type == "stop_limit") order.type = OrderType::StopLimit;
+        else if (type == "stop_market") order.type = OrderType::StopMarket;
+        else {
+            return errorResponse(400, "orderType must be limit, market, stop_limit or stop_market.");
+        }
+
+        if (validity != "day" && validity != "ioc") {
+            return errorResponse(400, "validity must be day or ioc.");
+        }
+        order.validity = validity == "ioc" ? Validity::Ioc : Validity::Day;
+
+        if (quantity == 0 || quantity > 1'000'000) {
+            return errorResponse(400, "quantity must be a positive whole number.");
+        }
+        order.quantity = static_cast<Quantity>(quantity);
+
+        if (!order.clientOrderId.empty() && !validIdempotencyKey(order.clientOrderId)) {
+            return errorResponse(400, "clientOrderId must be 8-64 letters, digits, hyphens or underscores.");
+        }
+
+        for (const auto& [field, target] : {
+                std::pair{"limitPricePaise", &order.limitPrice},
+                std::pair{"triggerPricePaise", &order.triggerPrice}}) {
+            if (body.has(field)) {
+                std::uint64_t value = 0;
+                if (!readUnsignedField(body, field, value) || value == 0 ||
+                    value > 100'000'000'000ULL) {
+                    return errorResponse(400, std::string(field) + " must be a positive amount in paise.");
+                }
+                *target = static_cast<Paise>(value);
+            }
+        }
+
+        try {
+            const auto result = exchange.placeOrder(order);
+
+            if (result.status == PlaceStatus::Rejected) {
+                const int status = result.code == "MARKET_CLOSED" ? 409
+                                 : result.code == "UNKNOWN_SYMBOL" ? 404
+                                                                   : 422;
+                return errorWithCode(status, result.code, result.message);
+            }
+
+            crow::json::wvalue::list trades;
+            for (const auto& trade : result.trades) {
+                trades.emplace_back(tradeJson(trade));
+            }
+
+            crow::json::wvalue response;
+            response["result"] = result.status == PlaceStatus::Duplicate ? "duplicate" : "accepted";
+            response["message"] = result.status == PlaceStatus::Duplicate
+                ? "This order was already placed."
+                : (result.order.status == "filled" ? "Order executed."
+                   : result.order.status == "trigger_pending" ? "Stop-loss order placed. It waits for its trigger price."
+                   : result.order.status == "cancelled" ? result.order.statusReason
+                   : "Order placed.");
+            response["order"] = orderJson(result.order);
+            response["trades"] = std::move(trades);
+            return crow::response(result.status == PlaceStatus::Duplicate ? 200 : 201,
+                                  std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Order could not be placed.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/trading/orders/<string>/cancel")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request, const std::string& orderIdText) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        std::uint64_t orderId = 0;
+        if (!parseUnsignedText(orderIdText, orderId) || orderId == 0) {
+            return errorResponse(400, "Order ID must be a positive integer.");
+        }
+
+        try {
+            finshield::database::ExchangeOrder cancelled;
+            switch (exchange.cancelOrder(identity->userId, orderId, cancelled)) {
+                case finshield::exchange::CancelStatus::NotFound:
+                case finshield::exchange::CancelStatus::NotOwner:
+                    // Someone else's order looks the same as no order.
+                    return errorResponse(404, "Order was not found.");
+                case finshield::exchange::CancelStatus::NotWorking:
+                    return errorWithCode(409, "NOT_WORKING", "This order is no longer open.");
+                case finshield::exchange::CancelStatus::Cancelled:
+                    break;
+            }
+
+            crow::json::wvalue response;
+            response["message"] = "Order cancelled.";
+            response["order"] = orderJson(cancelled);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Order could not be cancelled.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/trading/holdings")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        try {
+            std::vector<finshield::database::Holding> holdings;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                holdings = database->loadHoldings(identity->userId);
+            }
+
+            crow::json::wvalue::list items;
+            for (const auto& holding : holdings) {
+                const Paise last = exchange.referencePrice(holding.symbol).value_or(0);
+                const auto quote = exchange.quote(holding.symbol);
+                crow::json::wvalue item;
+                item["symbol"] = holding.symbol;
+                if (quote.has_value()) {
+                    item["sector"] = quote->sector;
+                    // Today's change on the shares held.
+                    item["dayPnlPaise"] = std::to_string(holding.quantity * (last - quote->previousClose));
+                }
+                item["quantity"] = std::to_string(holding.quantity);
+                item["blockedQuantity"] = std::to_string(holding.blockedQuantity);
+                item["averagePricePaise"] = std::to_string(
+                    holding.quantity > 0 ? holding.cost / holding.quantity : 0);
+                item["investedPaise"] = std::to_string(holding.cost);
+                item["lastPricePaise"] = std::to_string(last);
+                item["currentValuePaise"] = std::to_string(holding.quantity * last);
+                item["unrealizedPnlPaise"] = std::to_string(holding.quantity * last - holding.cost);
+                item["realizedPnlPaise"] = std::to_string(holding.realizedPnl);
+                items.emplace_back(std::move(item));
+            }
+
+            crow::json::wvalue response;
+            response["holdings"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Holdings could not be loaded.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/trading/trades")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        std::uint64_t limit = 50;
+        if (const char* text = request.url_params.get("limit")) {
+            if (!parseUnsignedText(text, limit) || limit == 0 || limit > 200) {
+                return errorResponse(400, "limit must be between 1 and 200.");
+            }
+        }
+
+        try {
+            std::vector<finshield::database::UserTrade> trades;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                trades = database->loadUserTrades(identity->userId, static_cast<std::size_t>(limit));
+            }
+
+            // Contract-note lines: each trade with its charges.
+            crow::json::wvalue::list items;
+            for (const auto& item : trades) {
+                crow::json::wvalue json = tradeJson(item.trade);
+                json["side"] = item.side;
+                json["valuePaise"] = std::to_string(item.trade.price * item.trade.quantity);
+                crow::json::wvalue charges;
+                charges["brokeragePaise"] = std::to_string(item.charges.brokerage);
+                charges["sttPaise"] = std::to_string(item.charges.stt);
+                charges["exchangePaise"] = std::to_string(item.charges.exchangeCharge);
+                charges["sebiPaise"] = std::to_string(item.charges.sebiFee);
+                charges["stampDutyPaise"] = std::to_string(item.charges.stampDuty);
+                charges["gstPaise"] = std::to_string(item.charges.gst);
+                charges["totalPaise"] = std::to_string(item.charges.total);
+                json["charges"] = std::move(charges);
+                const Paise value = item.trade.price * item.trade.quantity;
+                json["netAmountPaise"] = std::to_string(
+                    item.side == "buy" ? -(value + item.charges.total) : value - item.charges.total);
+                items.emplace_back(std::move(json));
+            }
+
+            crow::json::wvalue response;
+            response["trades"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Trades could not be loaded.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 34: Indices, Movers, Watchlist, Alerts, Modify
+    // =====================================================
+
+    CROW_ROUTE(app, "/api/market/indices")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireIdentity(request, failure).has_value()) {
+            return failure;
+        }
+
+        crow::json::wvalue::list items;
+        for (const auto& index : exchange.indices()) {
+            crow::json::wvalue item;
+            item["name"] = index.name;
+            if (!index.sector.empty()) {
+                item["sector"] = index.sector;
+            }
+            item["value"] = std::round(index.value * 100.0) / 100.0;
+            item["previousClose"] = std::round(index.previousClose * 100.0) / 100.0;
+            item["changePercent"] = index.previousClose > 0
+                ? std::round((index.value / index.previousClose - 1.0) * 10'000.0) / 100.0
+                : 0.0;
+            item["constituents"] = index.constituents;
+            items.emplace_back(std::move(item));
+        }
+
+        crow::json::wvalue response;
+        response["indices"] = std::move(items);
+        response["method"] = "Equal-weighted: 10,000 x average of (price / base price)";
+        return crow::response(200, std::move(response));
+    });
+
+    CROW_ROUTE(app, "/api/market/movers")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireIdentity(request, failure).has_value()) {
+            return failure;
+        }
+
+        auto quotes = exchange.quotes();
+
+        // Change in basis points (1/100 of a percent) from the previous close.
+        auto changeBp = [](const finshield::exchange::InstrumentQuote& quote) -> long long {
+            const Paise last = quote.lastPrice.value_or(quote.previousClose);
+            return quote.previousClose > 0 ? (last - quote.previousClose) * 10'000 / quote.previousClose : 0;
+        };
+
+        auto list = [&](auto compare, auto keep) {
+            auto sorted = quotes;
+            std::stable_sort(sorted.begin(), sorted.end(), compare);
+            crow::json::wvalue::list items;
+            for (const auto& quote : sorted) {
+                if (items.size() >= 5) {
+                    break;
+                }
+                if (!keep(quote)) {
+                    continue;
+                }
+                crow::json::wvalue item = quoteJson(quote);
+                item["changePercent"] = static_cast<double>(changeBp(quote)) / 100.0;
+                items.emplace_back(std::move(item));
+            }
+            return items;
+        };
+
+        crow::json::wvalue response;
+        response["gainers"] = list(
+            [&](const auto& a, const auto& b) { return changeBp(a) > changeBp(b); },
+            [&](const auto& quote) { return changeBp(quote) > 0; });
+        response["losers"] = list(
+            [&](const auto& a, const auto& b) { return changeBp(a) < changeBp(b); },
+            [&](const auto& quote) { return changeBp(quote) < 0; });
+        response["mostActive"] = list(
+            [](const auto& a, const auto& b) { return a.turnover > b.turnover; },
+            [](const auto& quote) { return quote.volume > 0; });
+        return crow::response(200, std::move(response));
+    });
+
+    CROW_ROUTE(app, "/api/trading/watchlist")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        try {
+            if (request.method == crow::HTTPMethod::Post) {
+                if (request.body.size() > 1024) {
+                    return errorResponse(413, "Request body is too large.");
+                }
+                const auto body = crow::json::load(request.body);
+                std::string symbol;
+                if (!body || body.t() != crow::json::type::Object ||
+                    !readStringField(body, "symbol", symbol, 16)) {
+                    return errorResponse(400, "symbol is required.");
+                }
+                if (!exchange.knows(symbol)) {
+                    return errorResponse(404, "No instrument with that symbol.");
+                }
+
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                if (database->loadWatchlist(identity->userId).size() >= 50) {
+                    return errorWithCode(422, "WATCHLIST_FULL", "A watchlist holds up to 50 stocks.");
+                }
+                const bool added = database->addToWatchlist(identity->userId, symbol);
+                crow::json::wvalue response;
+                response["message"] = added ? "Added to your watchlist." : "Already on your watchlist.";
+                return crow::response(added ? 201 : 200, std::move(response));
+            }
+
+            std::vector<std::string> symbols;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                symbols = database->loadWatchlist(identity->userId);
+            }
+
+            crow::json::wvalue::list items;
+            for (const auto& symbol : symbols) {
+                if (const auto quote = exchange.quote(symbol)) {
+                    items.emplace_back(quoteJson(*quote));
+                }
+            }
+            crow::json::wvalue response;
+            response["watchlist"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Watchlist could not be updated.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/trading/watchlist/<string>/remove")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request, const std::string& symbol) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        try {
+            bool removed = false;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                removed = database->removeFromWatchlist(identity->userId, symbol);
+            }
+            if (!removed) {
+                return errorResponse(404, "That stock is not on your watchlist.");
+            }
+            crow::json::wvalue response;
+            response["message"] = "Removed from your watchlist.";
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Watchlist could not be updated.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/trading/alerts")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        try {
+            if (request.method == crow::HTTPMethod::Post) {
+                if (request.body.size() > 1024) {
+                    return errorResponse(413, "Request body is too large.");
+                }
+                const auto body = crow::json::load(request.body);
+                std::string symbol;
+                std::string direction;
+                std::uint64_t price = 0;
+                if (!body || body.t() != crow::json::type::Object ||
+                    !readStringField(body, "symbol", symbol, 16) ||
+                    !readStringField(body, "direction", direction, 8) ||
+                    (direction != "above" && direction != "below") ||
+                    !readUnsignedField(body, "pricePaise", price) || price == 0 ||
+                    price > 100'000'000'000ULL) {
+                    return errorResponse(400,
+                        "symbol, direction (above or below) and pricePaise are required.");
+                }
+
+                std::uint64_t alertId = 0;
+                switch (exchange.createAlert(identity->userId, symbol, direction == "above",
+                                             static_cast<Paise>(price), alertId)) {
+                    case finshield::exchange::AlertStatus::UnknownSymbol:
+                        return errorResponse(404, "No instrument with that symbol.");
+                    case finshield::exchange::AlertStatus::AlreadyCrossed:
+                        return errorWithCode(422, "ALREADY_CROSSED", direction == "above"
+                            ? "The price is already at or above that level."
+                            : "The price is already at or below that level.");
+                    case finshield::exchange::AlertStatus::TooMany:
+                        return errorWithCode(422, "TOO_MANY_ALERTS", "You can have up to 20 active alerts.");
+                    case finshield::exchange::AlertStatus::Created:
+                        break;
+                }
+
+                crow::json::wvalue response;
+                response["message"] = "Alert set. You will see it here when the price gets there.";
+                response["alertId"] = std::to_string(alertId);
+                return crow::response(201, std::move(response));
+            }
+
+            std::vector<finshield::database::PriceAlert> alerts;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                alerts = database->loadUserAlerts(identity->userId, 50);
+            }
+
+            crow::json::wvalue::list items;
+            for (const auto& alert : alerts) {
+                crow::json::wvalue item;
+                item["alertId"] = std::to_string(alert.alertId);
+                item["symbol"] = alert.symbol;
+                item["direction"] = alert.direction;
+                item["pricePaise"] = std::to_string(alert.price);
+                item["status"] = alert.status;
+                item["createdAtEpochMs"] = epochMsText(alert.createdAt);
+                if (alert.triggeredAt.has_value()) {
+                    item["triggeredAtEpochMs"] = epochMsText(*alert.triggeredAt);
+                }
+                if (alert.triggeredPrice.has_value()) {
+                    item["triggeredPricePaise"] = std::to_string(*alert.triggeredPrice);
+                }
+                items.emplace_back(std::move(item));
+            }
+
+            crow::json::wvalue response;
+            response["alerts"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Alerts could not be updated.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/trading/alerts/<string>/cancel")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request, const std::string& alertIdText) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        std::uint64_t alertId = 0;
+        if (!parseUnsignedText(alertIdText, alertId) || alertId == 0) {
+            return errorResponse(400, "Alert ID must be a positive integer.");
+        }
+
+        try {
+            if (!exchange.cancelAlert(identity->userId, alertId)) {
+                return errorResponse(404, "No active alert with that ID.");
+            }
+            crow::json::wvalue response;
+            response["message"] = "Alert cancelled.";
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Alert could not be cancelled.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/trading/orders/<string>/modify")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request, const std::string& orderIdText) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        finshield::exchange::ModifyOrderRequest modify;
+        modify.userId = identity->userId;
+        if (!parseUnsignedText(orderIdText, modify.orderId) || modify.orderId == 0) {
+            return errorResponse(400, "Order ID must be a positive integer.");
+        }
+
+        if (request.body.size() > 1024) {
+            return errorResponse(413, "Request body is too large.");
+        }
+        const auto body = crow::json::load(request.body);
+        if (!body || body.t() != crow::json::type::Object) {
+            return errorResponse(400, "Request body must be a JSON object.");
+        }
+
+        for (const auto& [field, kind] : {std::pair{"quantity", 0}, std::pair{"limitPricePaise", 1},
+                                          std::pair{"triggerPricePaise", 2}}) {
+            if (!body.has(field)) {
+                continue;
+            }
+            std::uint64_t value = 0;
+            if (!readUnsignedField(body, field, value) || value == 0 || value > 100'000'000'000ULL) {
+                return errorResponse(400, std::string(field) + " must be a positive whole number.");
+            }
+            if (kind == 0) modify.quantity = static_cast<finshield::exchange::Quantity>(value);
+            if (kind == 1) modify.limitPrice = static_cast<Paise>(value);
+            if (kind == 2) modify.triggerPrice = static_cast<Paise>(value);
+        }
+
+        if (!modify.quantity && !modify.limitPrice && !modify.triggerPrice) {
+            return errorResponse(400, "Give quantity, limitPricePaise or triggerPricePaise to change.");
+        }
+
+        try {
+            const auto result = exchange.modifyOrder(modify);
+            if (result.status == finshield::exchange::PlaceStatus::Rejected) {
+                const int status = result.code == "NOT_FOUND" ? 404
+                                 : result.code == "NOT_WORKING" || result.code == "MARKET_CLOSED" ? 409
+                                                                                                   : 422;
+                return errorWithCode(status, result.code, result.message);
+            }
+
+            crow::json::wvalue::list trades;
+            for (const auto& trade : result.trades) {
+                trades.emplace_back(tradeJson(trade));
+            }
+            crow::json::wvalue response;
+            response["message"] = result.trades.empty()
+                ? "Order modified."
+                : "Order modified and traded at the new price.";
+            response["order"] = orderJson(result.order);
+            response["trades"] = std::move(trades);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Order could not be modified.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/exchange/end-of-day")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+
+        try {
+            const auto expired = exchange.runEndOfDay();
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                database->recordAudit(admin->userId, "exchange.end_of_day", "exchange", "all",
+                    std::to_string(expired) + " working orders expired");
+            }
+
+            crow::json::wvalue response;
+            response["message"] = "End of day complete. Working orders expired and closing prices set.";
+            response["expiredOrders"] = expired;
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "End of day failed.");
+        }
+    });
+
+    // =====================================================
     // Payments: My Transaction History
     // =====================================================
 
@@ -3528,6 +4539,52 @@ int main() {
         << "POST /api/analytics/transactions (authenticated)\n"
         << "GET  /api/analytics/summary (authenticated)\n"
         << "GET  /api/analytics/recipients/{id} (authenticated)\n\n";
+
+    // Simulated market activity (Milestone 34): every few seconds a
+    // simulated trader sends a small market order, so prices, charts and
+    // stop-losses move. FINSHIELD_MARKET_SIMULATION=off disables it, or
+    // sets the interval in seconds (1-60, default 3).
+    unsigned int simulationSeconds = exchangeConfig.marketMaker ? 3 : 0;
+    if (const char* text = std::getenv("FINSHIELD_MARKET_SIMULATION")) {
+        std::uint64_t seconds = 0;
+        if (std::string(text) == "off") {
+            simulationSeconds = 0;
+        }
+        else if (parseUnsignedText(text, seconds) && seconds >= 1 && seconds <= 60) {
+            simulationSeconds = static_cast<unsigned int>(seconds);
+        }
+    }
+
+    std::atomic<bool> simulationRunning{simulationSeconds > 0};
+    std::thread simulation;
+    if (simulationSeconds > 0) {
+        simulation = std::thread([&] {
+            while (simulationRunning.load()) {
+                for (unsigned int step = 0; step < simulationSeconds * 10 && simulationRunning.load(); ++step) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                try {
+                    exchange.simulateActivity();
+                }
+                catch (const std::exception&) {
+                    // Database hiccup: try again on the next tick.
+                }
+            }
+        });
+        std::cout << "Simulated market activity every " << simulationSeconds << " s.\n";
+    }
+
+    // Stop the simulation thread however main() exits.
+    struct SimulationStopper {
+        std::atomic<bool>& running;
+        std::thread& thread;
+        ~SimulationStopper() {
+            running.store(false);
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } simulationStopper{simulationRunning, simulation};
 
     std::cout << "Starting server...\n";
 

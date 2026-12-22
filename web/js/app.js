@@ -229,13 +229,17 @@ function showDashboard(user) {
 
     refreshDashboard();
     loadMyAccount();
+    loadMarkets();
 
     if (isAdmin) {
         loadFraudMonitoring();
     }
 
     if (dashboardPollingId === null) {
-        dashboardPollingId = setInterval(refreshDashboard, 5000);
+        dashboardPollingId = setInterval(() => {
+            refreshDashboard();
+            refreshMarkets();
+        }, 5000);
     }
 }
 
@@ -1624,6 +1628,973 @@ function renderPaymentHistory(transactions) {
 }
 
 // =============================================
+// Milestone 34: Stock Market
+// =============================================
+
+let marketQuotes = [];
+let selectedSymbol = null;
+let orderSide = "buy";
+let selectedQuote = null;
+let myWatchlist = new Set();
+let watchView = "all";
+let marketMovers = { gainers: [], losers: [], mostActive: [] };
+const ALERTS_SEEN_KEY = "finshield.alertsSeenAt";
+
+// Signed paise (P&L) as rupees.
+function formatSignedPaise(value) {
+    const text = String(value ?? "");
+    if (!/^-?\d+$/.test(text)) {
+        return "—";
+    }
+    const negative = text.startsWith("-");
+    const formatted = formatPaise(negative ? text.slice(1) : text);
+    return negative ? `−${formatted}` : `+${formatted}`;
+}
+
+function pnlClass(value) {
+    const number = Number(value);
+    return number > 0 ? "gain" : number < 0 ? "loss" : "";
+}
+
+function changeText(quote) {
+    if (!quote.lastPricePaise) {
+        return { text: "—", className: "" };
+    }
+    const last = Number(quote.lastPricePaise);
+    const previous = Number(quote.previousClosePaise);
+    const change = last - previous;
+    const percent = previous ? (change / previous) * 100 : 0;
+    const sign = change > 0 ? "+" : change < 0 ? "−" : "";
+    return {
+        text: `${sign}${Math.abs(percent).toFixed(2)}%`,
+        className: change > 0 ? "gain" : change < 0 ? "loss" : ""
+    };
+}
+
+function lastOrClose(quote) {
+    return quote.lastPricePaise || quote.previousClosePaise;
+}
+
+// Charges on equity delivery, same rates as the server (estimate only).
+function estimateCharges(side, valuePaise) {
+    const part = (rate) => Math.round(valuePaise * rate / 10000000);
+    const stt = part(10000);
+    const exchange = part(307);
+    const sebi = part(10);
+    const stamp = side === "buy" ? part(1500) : 0;
+    const gst = Math.round((exchange + sebi) * 18 / 100);
+    return stt + exchange + sebi + stamp + gst;
+}
+
+function tableMessage(bodyId, columns, text) {
+    const body = element(bodyId);
+    body.replaceChildren();
+    const row = document.createElement("tr");
+    const cell = makeElement("td", "empty-table", text);
+    cell.colSpan = columns;
+    row.append(cell);
+    body.append(row);
+}
+
+async function loadMarkets() {
+    try {
+        const [status, instruments] = await Promise.all([
+            apiRequest("/api/market/status"),
+            apiRequest("/api/market/instruments")
+        ]);
+
+        const session = element("marketSession");
+        session.textContent = `${status.data.session} · ${status.data.message}`;
+        session.className = `market-session ${status.data.open ? "open" : "closed"}`;
+
+        marketQuotes = instruments.data.instruments || [];
+        fillSectorFilter();
+        await loadMarketExtras();
+        renderWatchlist();
+
+        if (!selectedSymbol && marketQuotes.length) {
+            selectedSymbol = marketQuotes[0].symbol;
+        }
+
+        await Promise.all([loadInstrument(), loadPortfolio()]);
+    }
+    catch (error) {
+        setFeedback("orderFeedback", `Market data could not be loaded: ${error.message}`, "error");
+    }
+}
+
+async function refreshMarkets() {
+    if (element("appShell").classList.contains("is-hidden")) {
+        return;
+    }
+    try {
+        const instruments = await apiRequest("/api/market/instruments");
+        marketQuotes = instruments.data.instruments || [];
+        await loadMarketExtras();
+        renderWatchlist();
+        await Promise.all([loadInstrument(), checkAlerts()]);
+    }
+    catch {
+        // The next refresh will try again.
+    }
+}
+
+async function loadMarketExtras() {
+    const [indices, watchlist, movers] = await Promise.all([
+        apiRequest("/api/market/indices"),
+        apiRequest("/api/trading/watchlist"),
+        apiRequest("/api/market/movers")
+    ]);
+    renderIndices(indices.data.indices || []);
+    myWatchlist = new Set((watchlist.data.watchlist || []).map((quote) => quote.symbol));
+    marketMovers = movers.data;
+}
+
+function fillSectorFilter() {
+    const select = element("sectorFilter");
+    if (select.options.length > 1) {
+        return;
+    }
+    const sectors = [...new Set(marketQuotes.map((quote) => quote.sector).filter(Boolean))].sort();
+    for (const sector of sectors) {
+        const option = document.createElement("option");
+        option.value = sector;
+        option.textContent = sector;
+        select.append(option);
+    }
+}
+
+function renderIndices(indices) {
+    const strip = element("indexStrip");
+    strip.replaceChildren();
+    for (const index of indices) {
+        const chip = makeElement("div", index.sector ? "index-chip" : "index-chip main");
+        const change = Number(index.changePercent);
+        chip.append(
+            makeElement("span", "index-name", index.name),
+            makeElement("strong", "", Number(index.value).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })),
+            makeElement("span", change > 0 ? "gain" : change < 0 ? "loss" : "",
+                `${change > 0 ? "+" : change < 0 ? "−" : ""}${Math.abs(change).toFixed(2)}%`)
+        );
+        chip.title = `${index.constituents} stocks, equal-weighted. Previous close ${Number(index.previousClose).toFixed(2)}.`;
+        strip.append(chip);
+    }
+}
+
+function watchlistRows() {
+    if (watchView === "gainers") return marketMovers.gainers || [];
+    if (watchView === "losers") return marketMovers.losers || [];
+    if (watchView === "active") return marketMovers.mostActive || [];
+
+    const search = element("watchSearch").value.trim().toUpperCase();
+    const sector = element("sectorFilter").value;
+    return marketQuotes.filter((quote) =>
+        (watchView !== "mine" || myWatchlist.has(quote.symbol)) &&
+        (!sector || quote.sector === sector) &&
+        (!search || quote.symbol.includes(search) || quote.name.toUpperCase().includes(search)));
+}
+
+function renderWatchlist() {
+    const body = element("watchlistBody");
+    body.replaceChildren();
+
+    const rows = watchlistRows();
+    if (!rows.length) {
+        const message = watchView === "mine"
+            ? "Your watchlist is empty. Pick a stock and add it with ☆."
+            : watchView === "all" ? "No stocks match." : "No moves yet today.";
+        tableMessage("watchlistBody", 3, message);
+        return;
+    }
+
+    for (const quote of rows) {
+        const row = document.createElement("tr");
+        row.className = quote.symbol === selectedSymbol ? "selected" : "";
+        row.tabIndex = 0;
+
+        const change = changeText(quote);
+        const symbol = makeElement("td");
+        const title = makeElement("strong", "", `${myWatchlist.has(quote.symbol) ? "★ " : ""}${quote.symbol}`);
+        if (quote.circuit) {
+            title.append(makeElement("span", `circuit ${quote.circuit}`, quote.circuit === "upper" ? "UC" : "LC"));
+        }
+        symbol.append(title, makeElement("small", "watch-name", quote.name));
+        row.append(
+            symbol,
+            makeElement("td", "", formatPaise(lastOrClose(quote))),
+            makeElement("td", change.className, change.text)
+        );
+
+        const choose = () => {
+            selectedSymbol = quote.symbol;
+            renderWatchlist();
+            prefillPrice(true);
+            loadInstrument();
+        };
+        row.addEventListener("click", choose);
+        row.addEventListener("keydown", (event) => {
+            if (event.key === "Enter") {
+                choose();
+            }
+        });
+        body.append(row);
+    }
+}
+
+async function toggleWatch() {
+    if (!selectedSymbol) {
+        return;
+    }
+    const symbol = selectedSymbol;
+    try {
+        if (myWatchlist.has(symbol)) {
+            await apiRequest(`/api/trading/watchlist/${encodeURIComponent(symbol)}/remove`, { method: "POST" });
+            myWatchlist.delete(symbol);
+        }
+        else {
+            await apiRequest("/api/trading/watchlist", { method: "POST", body: JSON.stringify({ symbol }) });
+            myWatchlist.add(symbol);
+        }
+        setFeedback("alertFeedback");
+    }
+    catch (error) {
+        setFeedback("alertFeedback", error.message, "error");
+    }
+    updateWatchToggle();
+    renderWatchlist();
+}
+
+function updateWatchToggle() {
+    element("watchToggle").textContent = myWatchlist.has(selectedSymbol)
+        ? "★ On your watchlist"
+        : "☆ Add to watchlist";
+}
+
+async function submitAlert(event) {
+    event.preventDefault();
+    let pricePaise;
+    try {
+        pricePaise = parseRupeesToPaise(element("alertPrice").value);
+    }
+    catch (error) {
+        setFeedback("alertFeedback", error.message, "error");
+        return;
+    }
+    try {
+        const result = await apiRequest("/api/trading/alerts", {
+            method: "POST",
+            body: JSON.stringify({
+                symbol: selectedSymbol,
+                direction: element("alertDirection").value,
+                pricePaise
+            })
+        });
+        setFeedback("alertFeedback", result.data.message, "success");
+        element("alertPrice").value = "";
+    }
+    catch (error) {
+        setFeedback("alertFeedback", error.message, "error");
+    }
+    await loadPortfolio();
+}
+
+// Show alerts that triggered since the user last saw them.
+async function checkAlerts() {
+    let alerts;
+    try {
+        alerts = (await apiRequest("/api/trading/alerts")).data.alerts || [];
+    }
+    catch {
+        return;
+    }
+
+    renderAlerts(alerts);
+
+    let seen = 0;
+    try {
+        seen = Number(localStorage.getItem(ALERTS_SEEN_KEY) || "0");
+    }
+    catch {
+        // ignore
+    }
+
+    const fresh = alerts.filter((alert) => alert.status === "triggered" &&
+        Number(alert.triggeredAtEpochMs) > seen);
+    if (!fresh.length) {
+        return;
+    }
+
+    const toasts = element("alertToasts");
+    for (const alert of fresh) {
+        const toast = makeElement("div", "alert-toast",
+            `🔔 ${alert.symbol} went ${alert.direction} ${formatPaise(alert.pricePaise)} ` +
+            `(traded at ${formatPaise(alert.triggeredPricePaise)}).`);
+        const close = makeElement("button", "link-button", "Dismiss");
+        close.type = "button";
+        close.addEventListener("click", () => toast.remove());
+        toast.append(close);
+        toasts.append(toast);
+    }
+
+    const newest = Math.max(...fresh.map((alert) => Number(alert.triggeredAtEpochMs)));
+    try {
+        localStorage.setItem(ALERTS_SEEN_KEY, String(newest));
+    }
+    catch {
+        // ignore
+    }
+}
+
+function renderAlerts(alerts) {
+    if (!alerts.length) {
+        tableMessage("alertsBody", 5, "No alerts. Set one from a stock's page.");
+        return;
+    }
+
+    const body = element("alertsBody");
+    body.replaceChildren();
+    for (const alert of alerts) {
+        const row = document.createElement("tr");
+        const status = alert.status === "triggered"
+            ? `Triggered at ${formatPaise(alert.triggeredPricePaise)}`
+            : "Waiting";
+        const action = makeElement("td");
+        if (alert.status === "active") {
+            const cancel = makeElement("button", "link-button", "Cancel");
+            cancel.type = "button";
+            cancel.addEventListener("click", async () => {
+                try {
+                    await apiRequest(`/api/trading/alerts/${encodeURIComponent(alert.alertId)}/cancel`, { method: "POST" });
+                }
+                catch (error) {
+                    setFeedback("alertFeedback", error.message, "error");
+                }
+                await checkAlerts();
+            });
+            action.append(cancel);
+        }
+        row.append(
+            makeElement("td", "", alert.symbol),
+            makeElement("td", "", `${alert.direction === "above" ? "≥" : "≤"} ${formatPaise(alert.pricePaise)}`),
+            makeElement("td", alert.status === "triggered" ? "gain" : "", status),
+            makeElement("td", "", new Date(Number(alert.createdAtEpochMs)).toLocaleString("en-IN",
+                { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })),
+            action
+        );
+        body.append(row);
+    }
+}
+
+async function loadInstrument() {
+    if (!selectedSymbol) {
+        return;
+    }
+
+    const symbol = encodeURIComponent(selectedSymbol);
+    const [detail, candles, tape] = await Promise.all([
+        apiRequest(`/api/market/instruments/${symbol}`),
+        apiRequest(`/api/market/instruments/${symbol}/candles?count=60`),
+        apiRequest(`/api/market/instruments/${symbol}/trades?limit=12`)
+    ]);
+
+    selectedQuote = detail.data;
+    renderInstrument(detail.data);
+    renderCandles(candles.data.candles || [], detail.data);
+    renderTape(tape.data.trades || []);
+    prefillPrice(false);
+    updateOrderEstimate();
+}
+
+function renderInstrument(quote) {
+    setText("instrumentSymbol", `${quote.symbol} · ${quote.sector || ""}`);
+    setText("instrumentName", quote.name);
+    updateWatchToggle();
+    setText("depthTotals",
+        `Total buy qty ${formatNumber(quote.totalBidQuantity)} · Total sell qty ${formatNumber(quote.totalAskQuantity)}` +
+        (quote.circuit ? ` · ${quote.circuit === "upper" ? "Upper" : "Lower"} circuit hit` : ""));
+    setText("instrumentLtp", formatPaise(lastOrClose(quote)));
+
+    const change = changeText(quote);
+    const changeElement = element("instrumentChange");
+    changeElement.textContent = change.text;
+    changeElement.className = change.className;
+
+    const parts = [
+        `Prev close ${formatPaise(quote.previousClosePaise)}`,
+        quote.openPaise ? `O ${formatPaise(quote.openPaise)}` : null,
+        quote.highPaise ? `H ${formatPaise(quote.highPaise)}` : null,
+        quote.lowPaise ? `L ${formatPaise(quote.lowPaise)}` : null,
+        `Vol ${formatNumber(quote.volume)}`,
+        `Band ${formatPaise(quote.bandLowerPaise)} – ${formatPaise(quote.bandUpperPaise)}`
+    ].filter(Boolean);
+    setText("instrumentStats", parts.join(" · "));
+
+    const body = element("depthBody");
+    body.replaceChildren();
+    const rows = Math.max(quote.bids.length, quote.asks.length, 1);
+    for (let index = 0; index < rows; index += 1) {
+        const bid = quote.bids[index];
+        const ask = quote.asks[index];
+        const row = document.createElement("tr");
+        row.append(
+            makeElement("td", "bid", bid ? formatNumber(bid.quantity) : ""),
+            makeElement("td", "bid", bid ? formatPaise(bid.pricePaise) : ""),
+            makeElement("td", "ask", ask ? formatPaise(ask.pricePaise) : ""),
+            makeElement("td", "ask", ask ? formatNumber(ask.quantity) : "")
+        );
+        body.append(row);
+    }
+}
+
+function renderCandles(candles, quote) {
+    const container = element("candleChart");
+    container.replaceChildren();
+
+    if (!candles.length) {
+        container.append(makeElement("p", "empty-table", "No trades yet today. Place an order to start the tape."));
+        return;
+    }
+
+    const width = 640;
+    const height = 200;
+    const pad = 8;
+    const svgNs = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNs, "svg");
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    svg.setAttribute("preserveAspectRatio", "none");
+
+    const highs = candles.map((candle) => Number(candle.highPaise));
+    const lows = candles.map((candle) => Number(candle.lowPaise));
+    let top = Math.max(...highs);
+    let bottom = Math.min(...lows);
+    if (top === bottom) {
+        top += 50;
+        bottom -= 50;
+    }
+    const y = (price) => pad + (top - price) / (top - bottom) * (height - 2 * pad);
+
+    // Previous close as a reference line.
+    const close = Number(quote.previousClosePaise);
+    if (close <= top && close >= bottom) {
+        const line = document.createElementNS(svgNs, "line");
+        line.setAttribute("x1", "0");
+        line.setAttribute("x2", String(width));
+        line.setAttribute("y1", String(y(close)));
+        line.setAttribute("y2", String(y(close)));
+        line.setAttribute("class", "reference-line");
+        svg.append(line);
+    }
+
+    // Newest candle on the right, like a trading terminal.
+    const slot = width / Math.max(candles.length, 40);
+    candles.forEach((candle, index) => {
+        const open = Number(candle.openPaise);
+        const closeValue = Number(candle.closePaise);
+        const up = closeValue >= open;
+        const x = width - (candles.length - index - 0.5) * slot - 4;
+
+        const wick = document.createElementNS(svgNs, "line");
+        wick.setAttribute("x1", String(x));
+        wick.setAttribute("x2", String(x));
+        wick.setAttribute("y1", String(y(Number(candle.highPaise))));
+        wick.setAttribute("y2", String(y(Number(candle.lowPaise))));
+        wick.setAttribute("class", up ? "wick up" : "wick down");
+
+        const body = document.createElementNS(svgNs, "rect");
+        const bodyTop = y(Math.max(open, closeValue));
+        body.setAttribute("x", String(x - slot * 0.32));
+        body.setAttribute("width", String(slot * 0.64));
+        body.setAttribute("y", String(bodyTop));
+        body.setAttribute("height", String(Math.max(1.5, y(Math.min(open, closeValue)) - bodyTop)));
+        body.setAttribute("class", up ? "candle up" : "candle down");
+
+        const title = document.createElementNS(svgNs, "title");
+        const time = new Date(Number(candle.startEpochMs)).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
+        title.textContent = `${time} O ${formatPaise(candle.openPaise)} H ${formatPaise(candle.highPaise)} ` +
+            `L ${formatPaise(candle.lowPaise)} C ${formatPaise(candle.closePaise)} Vol ${candle.volume}`;
+        body.append(title);
+
+        svg.append(wick, body);
+    });
+
+    container.append(svg);
+}
+
+function renderTape(trades) {
+    const list = element("tapeList");
+    list.replaceChildren();
+
+    if (!trades.length) {
+        list.append(makeElement("li", "empty-table", "No trades yet."));
+        return;
+    }
+
+    for (const trade of trades) {
+        const item = makeElement("li", trade.aggressor === "buy" ? "gain" : "loss");
+        const time = new Date(Number(trade.executedAtEpochMs))
+            .toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        item.append(
+            makeElement("span", "", time),
+            makeElement("strong", "", formatPaise(trade.pricePaise)),
+            makeElement("span", "", `× ${formatNumber(trade.quantity)}`)
+        );
+        list.append(item);
+    }
+}
+
+// Fill the price box from the market (only when empty or when switching).
+function prefillPrice(force) {
+    const quote = marketQuotes.find((item) => item.symbol === selectedSymbol);
+    if (!quote) {
+        return;
+    }
+    const input = element("orderPrice");
+    if (force || !input.value) {
+        input.value = (Number(lastOrClose(quote)) / 100).toFixed(2);
+    }
+    if (force) {
+        element("orderTrigger").value = "";
+        setFeedback("orderFeedback");
+    }
+}
+
+function orderTypeNeeds() {
+    const type = element("orderType").value;
+    return {
+        type,
+        limit: type === "limit" || type === "stop_limit",
+        trigger: type === "stop_limit" || type === "stop_market"
+    };
+}
+
+function setOrderSide(side) {
+    orderSide = side;
+    element("sideBuy").classList.toggle("active", side === "buy");
+    element("sideSell").classList.toggle("active", side === "sell");
+    const submit = element("orderSubmit");
+    submit.textContent = side === "buy" ? "Buy" : "Sell";
+    submit.classList.toggle("sell", side === "sell");
+    updateOrderEstimate();
+}
+
+function updateOrderTypeFields() {
+    const needs = orderTypeNeeds();
+    element("limitPriceGroup").classList.toggle("is-hidden", !needs.limit);
+    element("triggerGroup").classList.toggle("is-hidden", !needs.trigger);
+    updateOrderEstimate();
+}
+
+function updateOrderEstimate() {
+    const estimate = element("orderEstimate");
+    const quantity = Number(element("orderQuantity").value);
+    const needs = orderTypeNeeds();
+
+    if (!selectedQuote || !Number.isInteger(quantity) || quantity <= 0) {
+        estimate.textContent = "Enter a quantity.";
+        return;
+    }
+
+    let pricePaise;
+    try {
+        pricePaise = needs.limit
+            ? Number(parseRupeesToPaise(element("orderPrice").value))
+            : Number(orderSide === "buy" ? selectedQuote.bandUpperPaise : lastOrClose(selectedQuote));
+    }
+    catch {
+        estimate.textContent = "Enter a price in rupees, e.g. 1400.05.";
+        return;
+    }
+
+    const value = pricePaise * quantity;
+    const charges = estimateCharges(orderSide, value);
+    const marketNote = needs.limit ? "" : (orderSide === "buy"
+        ? " Market buys block funds at the upper price band; the unused part is released."
+        : "");
+
+    estimate.textContent = orderSide === "buy"
+        ? `Value ${formatPaise(String(value))} + charges ≈ ${formatPaise(String(charges))}.${marketNote}`
+        : `You receive ≈ ${formatPaise(String(Math.max(0, value - charges)))} after charges of ${formatPaise(String(charges))}.`;
+}
+
+async function submitOrder(event) {
+    event.preventDefault();
+    setFeedback("orderFeedback");
+
+    const needs = orderTypeNeeds();
+    const quantity = element("orderQuantity").value.trim();
+
+    if (!/^\d+$/.test(quantity) || Number(quantity) <= 0) {
+        setFeedback("orderFeedback", "Quantity must be a whole number of shares.", "error");
+        return;
+    }
+
+    const body = {
+        symbol: selectedSymbol,
+        side: orderSide,
+        orderType: needs.type,
+        validity: element("orderValidity").value,
+        quantity,
+        // Lets a retried click return the same order instead of a second one.
+        clientOrderId: crypto.randomUUID ? crypto.randomUUID() : `ord-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    };
+
+    try {
+        if (needs.limit) {
+            body.limitPricePaise = parseRupeesToPaise(element("orderPrice").value);
+        }
+        if (needs.trigger) {
+            body.triggerPricePaise = parseRupeesToPaise(element("orderTrigger").value);
+        }
+    }
+    catch (error) {
+        setFeedback("orderFeedback", error.message, "error");
+        return;
+    }
+
+    const button = element("orderSubmit");
+    button.disabled = true;
+
+    try {
+        const result = await apiRequest("/api/trading/orders", {
+            method: "POST",
+            body: JSON.stringify(body)
+        });
+        const order = result.data.order;
+        const filled = Number(order.filledQuantity);
+        const detail = filled > 0
+            ? ` ${filled} of ${order.quantity} filled at an average of ${formatPaise(order.averagePricePaise)}.`
+            : "";
+        setFeedback("orderFeedback", `${result.data.message}${detail}`,
+            order.status === "cancelled" ? "warning" : "success");
+    }
+    catch (error) {
+        setFeedback("orderFeedback", error.message, "error");
+    }
+    finally {
+        button.disabled = false;
+    }
+
+    await Promise.all([loadInstrument(), loadPortfolio(), refreshMarkets()]);
+}
+
+async function loadPortfolio() {
+    try {
+        const [account, holdings, orders, trades] = await Promise.all([
+            apiRequest("/api/trading/account"),
+            apiRequest("/api/trading/holdings"),
+            apiRequest("/api/trading/orders?status=all"),
+            apiRequest("/api/trading/trades?limit=30")
+        ]);
+
+        const data = account.data;
+        setText("tradeAvailable", formatPaise(data.availablePaise));
+        setText("tradeBlocked", formatPaise(data.blockedPaise));
+        setText("tradeInvested", formatPaise(data.investedPaise));
+        setText("tradeCurrent", formatPaise(data.currentValuePaise));
+        const dayPnl = element("tradeDayPnl");
+        dayPnl.textContent = formatSignedPaise(data.dayPnlPaise);
+        dayPnl.className = pnlClass(data.dayPnlPaise);
+        const pnl = element("tradePnl");
+        pnl.textContent = formatSignedPaise(data.unrealizedPnlPaise);
+        pnl.className = pnlClass(data.unrealizedPnlPaise);
+        const realized = element("tradeRealized");
+        realized.textContent = formatSignedPaise(data.realizedPnlPaise);
+        realized.className = pnlClass(data.realizedPnlPaise);
+
+        renderHoldings(holdings.data.holdings || []);
+        renderOrders(orders.data.orders || []);
+        renderTrades(trades.data.trades || []);
+        await checkAlerts();
+    }
+    catch (error) {
+        setFeedback("fundsFeedback", `Portfolio could not be loaded: ${error.message}`, "error");
+    }
+}
+
+function renderHoldings(holdings) {
+    const open = holdings.filter((holding) => Number(holding.quantity) > 0);
+    renderAllocation(open);
+    if (!open.length) {
+        tableMessage("holdingsBody", 7, "No holdings yet. Add funds and buy your first shares.");
+        return;
+    }
+
+    const body = element("holdingsBody");
+    body.replaceChildren();
+    for (const holding of open) {
+        const row = document.createElement("tr");
+        const blocked = Number(holding.blockedQuantity);
+        row.append(
+            makeElement("td", "", holding.symbol),
+            makeElement("td", "", formatNumber(holding.quantity) + (blocked ? ` (${blocked} in sell orders)` : "")),
+            makeElement("td", "", formatPaise(holding.averagePricePaise)),
+            makeElement("td", "", formatPaise(holding.lastPricePaise)),
+            makeElement("td", "", formatPaise(holding.currentValuePaise)),
+            makeElement("td", pnlClass(holding.dayPnlPaise), formatSignedPaise(holding.dayPnlPaise)),
+            makeElement("td", pnlClass(holding.unrealizedPnlPaise), formatSignedPaise(holding.unrealizedPnlPaise))
+        );
+        body.append(row);
+    }
+}
+
+const SECTOR_COLOURS = ["#548cff", "#3ed6a0", "#f5ad62", "#b18cff", "#ff707c", "#4dd0e1",
+    "#ffd166", "#8bd17c", "#f78fb3", "#a0aec0", "#ff9f43"];
+
+// Portfolio allocation by sector (by current value).
+function renderAllocation(holdings) {
+    const bar = element("allocationBar");
+    const legend = element("allocationLegend");
+    bar.replaceChildren();
+    legend.replaceChildren();
+
+    const bySector = new Map();
+    let total = 0;
+    for (const holding of holdings) {
+        const value = Number(holding.currentValuePaise);
+        total += value;
+        bySector.set(holding.sector || "Other", (bySector.get(holding.sector || "Other") || 0) + value);
+    }
+    if (!total) {
+        return;
+    }
+
+    [...bySector.entries()].sort((a, b) => b[1] - a[1]).forEach(([sector, value], index) => {
+        const colour = SECTOR_COLOURS[index % SECTOR_COLOURS.length];
+        const share = (value / total) * 100;
+        const part = makeElement("span");
+        part.style.width = `${share}%`;
+        part.style.background = colour;
+        part.title = `${sector}: ${share.toFixed(1)}%`;
+        bar.append(part);
+
+        const item = makeElement("li", "", `${sector} ${share.toFixed(1)}%`);
+        item.style.setProperty("--dot", colour);
+        legend.append(item);
+    });
+}
+
+const ORDER_STATUS = {
+    trigger_pending: "Waiting for trigger",
+    open: "Open",
+    partially_filled: "Part filled",
+    filled: "Executed",
+    cancelled: "Cancelled",
+    rejected: "Rejected"
+};
+
+const ORDER_TYPES = {
+    limit: "Limit",
+    market: "Market",
+    stop_limit: "SL",
+    stop_market: "SL-M"
+};
+
+function renderOrders(orders) {
+    if (!orders.length) {
+        tableMessage("ordersBody", 8, "No orders yet.");
+        return;
+    }
+
+    const body = element("ordersBody");
+    body.replaceChildren();
+    for (const order of orders) {
+        const row = document.createElement("tr");
+        const time = new Date(Number(order.createdAtEpochMs))
+            .toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+        const price = order.averagePricePaise
+            ? `${formatPaise(order.averagePricePaise)} avg`
+            : order.limitPricePaise ? formatPaise(order.limitPricePaise) : "Market";
+        const trigger = order.triggerPricePaise ? ` · trig ${formatPaise(order.triggerPricePaise)}` : "";
+
+        const status = makeElement("td", `order-status ${order.status}`, ORDER_STATUS[order.status] || order.status);
+        if (order.statusReason) {
+            status.title = order.statusReason;
+        }
+
+        const action = makeElement("td");
+        if (["trigger_pending", "open", "partially_filled"].includes(order.status)) {
+            const modify = makeElement("button", "link-button", "Modify");
+            modify.type = "button";
+            modify.addEventListener("click", () => openModifyForm(row, order));
+            action.append(modify, " ");
+
+            const cancel = makeElement("button", "link-button", "Cancel");
+            cancel.type = "button";
+            cancel.addEventListener("click", async () => {
+                cancel.disabled = true;
+                try {
+                    await apiRequest(`/api/trading/orders/${encodeURIComponent(order.orderId)}/cancel`, { method: "POST" });
+                    setFeedback("orderFeedback", "Order cancelled. Blocked funds or shares released.", "success");
+                }
+                catch (error) {
+                    setFeedback("orderFeedback", error.message, "error");
+                }
+                await Promise.all([loadPortfolio(), loadInstrument()]);
+            });
+            action.append(cancel);
+        }
+
+        row.append(
+            makeElement("td", "", time),
+            makeElement("td", "", order.symbol),
+            makeElement("td", order.side === "buy" ? "gain" : "loss", order.side.toUpperCase()),
+            makeElement("td", "", `${ORDER_TYPES[order.orderType] || order.orderType} · ${order.validity.toUpperCase()}`),
+            makeElement("td", "", `${order.filledQuantity}/${order.quantity}`),
+            makeElement("td", "", price + trigger),
+            status,
+            action
+        );
+        body.append(row);
+    }
+}
+
+function openModifyForm(row, order) {
+    const existing = row.nextElementSibling;
+    if (existing && existing.classList.contains("modify-row")) {
+        existing.remove();
+        return;
+    }
+
+    const formRow = makeElement("tr", "modify-row");
+    const cell = makeElement("td");
+    cell.colSpan = 8;
+    const form = makeElement("form", "modify-form");
+
+    const field = (label, value) => {
+        const wrap = makeElement("label", "", label);
+        const input = document.createElement("input");
+        input.type = "text";
+        input.value = value;
+        wrap.append(input);
+        form.append(wrap);
+        return input;
+    };
+
+    const quantity = field("Quantity", order.quantity);
+    const price = order.limitPricePaise ? field("Price (₹)", (Number(order.limitPricePaise) / 100).toFixed(2)) : null;
+    const trigger = order.status === "trigger_pending" && order.triggerPricePaise
+        ? field("Trigger (₹)", (Number(order.triggerPricePaise) / 100).toFixed(2)) : null;
+
+    const save = makeElement("button", "secondary-button", "Save");
+    save.type = "submit";
+    form.append(save, makeElement("small", "", "Lowering only the quantity keeps your place in the queue."));
+
+    form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const body = {};
+        try {
+            if (quantity.value.trim() !== String(order.quantity)) {
+                if (!/^\d+$/.test(quantity.value.trim())) {
+                    throw new Error("Quantity must be a whole number.");
+                }
+                body.quantity = quantity.value.trim();
+            }
+            if (price) {
+                const paise = parseRupeesToPaise(price.value);
+                if (paise !== order.limitPricePaise) body.limitPricePaise = paise;
+            }
+            if (trigger) {
+                const paise = parseRupeesToPaise(trigger.value);
+                if (paise !== order.triggerPricePaise) body.triggerPricePaise = paise;
+            }
+            if (!Object.keys(body).length) {
+                throw new Error("Change the quantity or price first.");
+            }
+            const result = await apiRequest(`/api/trading/orders/${encodeURIComponent(order.orderId)}/modify`, {
+                method: "POST",
+                body: JSON.stringify(body)
+            });
+            setFeedback("orderFeedback", result.data.message, "success");
+        }
+        catch (error) {
+            setFeedback("orderFeedback", error.message, "error");
+            return;
+        }
+        await Promise.all([loadPortfolio(), loadInstrument()]);
+    });
+
+    cell.append(form);
+    formRow.append(cell);
+    row.after(formRow);
+}
+
+function renderTrades(trades) {
+    if (!trades.length) {
+        tableMessage("tradesBody", 7, "No trades yet.");
+        return;
+    }
+
+    const body = element("tradesBody");
+    body.replaceChildren();
+    for (const trade of trades) {
+        const row = document.createElement("tr");
+        const time = new Date(Number(trade.executedAtEpochMs))
+            .toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+        const charges = makeElement("td", "", formatPaise(trade.charges.totalPaise));
+        charges.title =
+            `STT ${formatPaise(trade.charges.sttPaise)} · Exchange ${formatPaise(trade.charges.exchangePaise)} · ` +
+            `SEBI ${formatPaise(trade.charges.sebiPaise)} · Stamp ${formatPaise(trade.charges.stampDutyPaise)} · ` +
+            `GST ${formatPaise(trade.charges.gstPaise)} · Brokerage ${formatPaise(trade.charges.brokeragePaise)}`;
+        row.append(
+            makeElement("td", "", time),
+            makeElement("td", "", trade.symbol),
+            makeElement("td", trade.side === "buy" ? "gain" : "loss", trade.side.toUpperCase()),
+            makeElement("td", "", `${trade.quantity} × ${formatPaise(trade.pricePaise)}`),
+            charges,
+            makeElement("td", pnlClass(trade.netAmountPaise), formatSignedPaise(trade.netAmountPaise)),
+            makeElement("td", "", trade.settlementDate)
+        );
+        body.append(row);
+    }
+}
+
+async function submitFunds(event) {
+    event.preventDefault();
+    const direction = event.submitter?.dataset.direction || "add";
+
+    let amountPaise;
+    try {
+        amountPaise = parseRupeesToPaise(element("fundsAmount").value);
+    }
+    catch (error) {
+        setFeedback("fundsFeedback", error.message, "error");
+        return;
+    }
+
+    const upiPin = element("fundsPin").value.trim();
+    if (!/^\d{4}(\d{2})?$/.test(upiPin)) {
+        setFeedback("fundsFeedback", "Enter your 4 or 6 digit UPI PIN.", "error");
+        return;
+    }
+
+    try {
+        const result = await apiRequest("/api/trading/funds", {
+            method: "POST",
+            body: JSON.stringify({ direction, amountPaise, upiPin })
+        });
+        setFeedback("fundsFeedback", result.data.message, "success");
+        element("fundsAmount").value = "";
+    }
+    catch (error) {
+        setFeedback("fundsFeedback", error.message, "error");
+    }
+    finally {
+        element("fundsPin").value = "";
+    }
+
+    await Promise.all([loadPortfolio(), loadMyAccount()]);
+}
+
+function showPortfolioTab(tabId) {
+    for (const button of document.querySelectorAll(".tab-button")) {
+        button.classList.toggle("active", button.dataset.tab === tabId);
+    }
+    for (const pane of document.querySelectorAll(".portfolio-pane")) {
+        pane.classList.toggle("is-hidden", pane.id !== tabId);
+    }
+}
+
+// =============================================
 // Milestone 33: Customer actions on payments
 // =============================================
 
@@ -2275,6 +3246,30 @@ async function checkScamMessage(event) {
 element("scamForm").addEventListener("submit", checkScamMessage);
 element("fraudRefreshButton").addEventListener("click", loadFraudMonitoring);
 element("freezeForm").addEventListener("submit", submitFreeze);
+element("orderForm").addEventListener("submit", submitOrder);
+element("watchToggle").addEventListener("click", toggleWatch);
+element("alertForm").addEventListener("submit", submitAlert);
+element("watchSearch").addEventListener("input", renderWatchlist);
+element("sectorFilter").addEventListener("change", renderWatchlist);
+for (const tab of document.querySelectorAll(".watch-tab")) {
+    tab.addEventListener("click", () => {
+        watchView = tab.dataset.view;
+        for (const other of document.querySelectorAll(".watch-tab")) {
+            other.classList.toggle("active", other === tab);
+        }
+        renderWatchlist();
+    });
+}
+element("fundsForm").addEventListener("submit", submitFunds);
+element("sideBuy").addEventListener("click", () => setOrderSide("buy"));
+element("sideSell").addEventListener("click", () => setOrderSide("sell"));
+element("orderType").addEventListener("change", updateOrderTypeFields);
+for (const id of ["orderQuantity", "orderPrice", "orderTrigger"]) {
+    element(id).addEventListener("input", updateOrderEstimate);
+}
+for (const button of document.querySelectorAll(".tab-button")) {
+    button.addEventListener("click", () => showPortfolioTab(button.dataset.tab));
+}
 
 // =============================================
 // Application Startup

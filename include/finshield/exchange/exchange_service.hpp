@@ -1,0 +1,274 @@
+#pragma once
+
+// Milestone 34: the stock exchange service.
+//
+// Keeps one OrderBook and MarketStats per instrument in memory and the
+// database as the record of truth. Every step (placing, triggering,
+// cancelling, expiring orders) is computed in memory and saved as one
+// database transaction; if saving fails, the in-memory book is restored.
+//
+// Real-world rules modelled on NSE cash equity:
+//   - price-time priority matching; trades at the resting order's price
+//   - limit, market, stop-loss limit (SL) and stop-loss market (SL-M)
+//   - DAY and IOC validity; DAY orders expire at end of day
+//   - 5 paise tick size and a daily price band around the previous close
+//   - market orders only fill inside the band (market protection)
+//   - self-trade prevention (an order never trades with the same user)
+//   - funds and shares are blocked when an order is placed; no short selling
+//   - statutory charges (STT, exchange, SEBI, stamp duty, GST) per trade
+//   - T+1 settlement date on every trade
+//   - closing price = VWAP of the last 30 minutes of trading
+//   - optional NSE trading hours, and a simulated market maker for liquidity
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "finshield/core/id_generator.hpp"
+#include "finshield/database/database.hpp"
+#include "finshield/exchange/market.hpp"
+#include "finshield/exchange/order_book.hpp"
+
+namespace finshield::exchange {
+
+enum class OrderType {
+    Limit,
+    Market,
+    StopLimit,
+    StopMarket
+};
+
+enum class Validity {
+    Day,
+    Ioc
+};
+
+struct ExchangeConfig {
+    SessionMode session = SessionMode::Always;
+    bool marketMaker = true;
+    // Largest quantity in one order (exchanges call this the freeze quantity).
+    Quantity maximumQuantity = 100'000;
+    // Largest order value: Rs 1 crore.
+    Paise maximumOrderValue = 1'000'000'000;
+    // Clock, replaceable in tests.
+    std::function<Timestamp()> clock;
+};
+
+struct PlaceOrderRequest {
+    UserId userId = 0;
+    std::string clientOrderId;   // optional idempotency key
+    std::string symbol;
+    Side side = Side::Buy;
+    OrderType type = OrderType::Limit;
+    Validity validity = Validity::Day;
+    Quantity quantity = 0;
+    std::optional<Paise> limitPrice;
+    std::optional<Paise> triggerPrice;
+};
+
+enum class PlaceStatus {
+    Accepted,
+    // The same clientOrderId was used before; the original order is returned.
+    Duplicate,
+    Rejected
+};
+
+struct PlaceOrderResult {
+    PlaceStatus status = PlaceStatus::Rejected;
+    // Machine-readable reason when rejected, e.g. "INSUFFICIENT_FUNDS".
+    std::string code;
+    std::string message;
+    database::ExchangeOrder order;
+    std::vector<database::ExchangeTrade> trades;
+};
+
+enum class CancelStatus {
+    Cancelled,
+    NotFound,
+    NotOwner,
+    NotWorking
+};
+
+struct InstrumentQuote {
+    std::string symbol;
+    std::string name;
+    std::string sector;
+    Paise previousClose = 0;
+    PriceBand band;
+    std::optional<Paise> lastPrice;
+    std::optional<Paise> open;
+    std::optional<Paise> high;
+    std::optional<Paise> low;
+    Quantity volume = 0;
+    Paise turnover = 0;
+    std::optional<Paise> bestBid;
+    std::optional<Paise> bestAsk;
+};
+
+// An equal-weighted index: 10,000 x the average of price / base price over
+// its stocks. "FINSHIELD" covers every stock; one index per sector.
+struct IndexValue {
+    std::string name;
+    std::string sector;          // empty for the all-market index
+    double value = 0;
+    double previousClose = 0;
+    std::size_t constituents = 0;
+};
+
+struct ModifyOrderRequest {
+    UserId userId = 0;
+    std::uint64_t orderId = 0;
+    std::optional<Quantity> quantity;
+    std::optional<Paise> limitPrice;
+    std::optional<Paise> triggerPrice;
+};
+
+enum class AlertStatus {
+    Created,
+    UnknownSymbol,
+    // The price is already past the level.
+    AlreadyCrossed,
+    TooMany
+};
+
+enum class FundsStatus {
+    Done,
+    InsufficientFunds,
+    AccountFrozen
+};
+
+class ExchangeService {
+public:
+    ExchangeService(
+        database::Database& database,
+        std::mutex& databaseMutex,
+        IdGenerator& ids,
+        ExchangeConfig config
+    );
+
+    ExchangeService(const ExchangeService&) = delete;
+    ExchangeService& operator=(const ExchangeService&) = delete;
+
+    // Load instruments, working orders and recent trades. Expires orders
+    // left over from an earlier day, and seeds the market maker.
+    void recover();
+
+    PlaceOrderResult placeOrder(const PlaceOrderRequest& request);
+
+    CancelStatus cancelOrder(UserId userId, std::uint64_t orderId, database::ExchangeOrder& cancelled);
+
+    // Change a working order's quantity, limit price or trigger price.
+    // Lowering only the quantity keeps the order's place in the queue;
+    // changing the price or raising the quantity sends it to the back,
+    // as on a real exchange. A new price that crosses the book trades.
+    // result.status is Rejected with a code, or Accepted.
+    PlaceOrderResult modifyOrder(const ModifyOrderRequest& request);
+
+    // Price alerts: notify when the last price goes above / below a level.
+    AlertStatus createAlert(UserId userId, const std::string& symbol, bool above,
+                            Paise price, std::uint64_t& alertId);
+    bool cancelAlert(UserId userId, std::uint64_t alertId);
+
+    // Simulated market activity: one random market order from a
+    // simulated trader against the market maker, so prices move.
+    // Returns the number of trades it made.
+    std::size_t simulateActivity();
+
+    std::vector<IndexValue> indices();
+
+    // Move money between the user's UPI account and trading account.
+    FundsStatus transferFunds(UserId userId, AccountId paymentAccountId, Paise amount, bool toTrading);
+
+    // End of day: expire working orders, set each closing price (VWAP of
+    // the last 30 minutes of trading) as the next day's reference price.
+    // Returns the number of orders expired.
+    std::size_t runEndOfDay();
+
+    // ---------------- Market data ----------------
+
+    std::vector<InstrumentQuote> quotes();
+    std::optional<InstrumentQuote> quote(const std::string& symbol);
+    std::optional<Depth> depth(const std::string& symbol, std::size_t levels);
+    std::optional<std::vector<Candle>> candles(const std::string& symbol, std::size_t count);
+    SessionState session() const;
+    bool knows(const std::string& symbol);
+
+    // Last traded price, else the previous close.
+    std::optional<Paise> referencePrice(const std::string& symbol);
+
+private:
+    struct Instrument {
+        database::Instrument info;
+        PriceBand band;
+        OrderBook book;
+        MarketStats stats;
+        // Stop orders waiting for their trigger price.
+        std::map<std::uint64_t, database::ExchangeOrder> stops;
+        // Active price alerts.
+        std::vector<database::PriceAlert> alerts;
+    };
+
+    // Accounts and holdings read during one step, kept up to date as the
+    // step changes them.
+    struct StepState {
+        std::map<UserId, database::TradingAccount> accounts;
+        std::map<std::pair<UserId, std::string>, database::Holding> holdings;
+        std::map<std::uint64_t, database::ExchangeOrder> orders;
+        database::ExchangeBatch batch;
+        std::vector<database::ExchangeTrade> trades;
+    };
+
+    Timestamp now() const;
+    void endOfDayIfNeeded();
+    std::size_t endOfDayLocked();
+
+    database::TradingAccount& account(StepState& step, UserId userId);
+    database::Holding& holding(StepState& step, UserId userId, const std::string& symbol);
+    database::ExchangeOrder& makerOrder(StepState& step, std::uint64_t orderId);
+
+    // Match `order` (already in step.orders) and settle every fill.
+    // Rests or cancels the remainder.
+    void execute(Instrument& instrument, StepState& step, std::uint64_t orderId);
+
+    void settleFill(Instrument& instrument, StepState& step,
+                    database::ExchangeOrder& taker, const Fill& fill);
+
+    // Release whatever an order still blocks and mark it cancelled.
+    void releaseAndClose(StepState& step, database::ExchangeOrder& order,
+                         const std::string& status, const std::string& reason);
+
+    // Save the step; on failure restore the instrument and rethrow.
+    void commit(Instrument& instrument, StepState& step,
+                const OrderBook& bookBefore,
+                const std::map<std::uint64_t, database::ExchangeOrder>& stopsBefore);
+
+    void triggerStops(Instrument& instrument);
+    void checkAlerts(Instrument& instrument);
+    void replenishMarketMaker(Instrument& instrument);
+
+    PlaceOrderResult reject(const std::string& code, const std::string& message) const;
+
+    Paise reservationPrice(const Instrument& instrument, const database::ExchangeOrder& order) const;
+
+    database::Database& database_;
+    std::mutex& databaseMutex_;
+    IdGenerator& ids_;
+    ExchangeConfig config_;
+
+    std::mutex mutex_;
+    std::mt19937 random_{std::random_device{}()};
+    std::map<std::string, Instrument> instruments_;
+    std::string currentDay_;
+};
+
+const char* toCode(Side side) noexcept;
+const char* toCode(OrderType type) noexcept;
+const char* toCode(Validity validity) noexcept;
+
+} // namespace finshield::exchange

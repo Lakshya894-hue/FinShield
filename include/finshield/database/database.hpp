@@ -267,6 +267,179 @@ struct LedgerMismatch {
     Paise ledgerBalance = 0;
 };
 
+// =====================================================
+// Stock exchange (Milestone 34)
+// =====================================================
+
+struct Instrument {
+    std::string symbol;
+    std::string name;
+    Paise previousClose = 0;
+    int bandPercent = 10;
+    std::string referenceDate;   // YYYY-MM-DD, empty if never set
+    std::string sector;
+    Paise basePrice = 0;         // index base (counts as 100)
+};
+
+struct PriceAlert {
+    std::uint64_t alertId = 0;
+    std::uint64_t userId = 0;
+    std::string symbol;
+    std::string direction;       // "above" / "below"
+    Paise price = 0;
+    std::string status;          // "active", "triggered", "cancelled"
+    Timestamp createdAt{};
+    std::optional<Timestamp> triggeredAt;
+    std::optional<Paise> triggeredPrice;
+};
+
+struct ClosingPrice {
+    std::string symbol;
+    Paise close = 0;
+    std::string referenceDate;   // the trading day this close is the reference for
+};
+
+// An exchange order as stored. side: "buy" / "sell"; orderType: "limit",
+// "market", "stop_limit", "stop_market"; validity: "day" / "ioc";
+// status: "trigger_pending", "open", "partially_filled", "filled",
+// "cancelled", "rejected". userId is empty for the market maker.
+struct ExchangeOrder {
+    std::uint64_t orderId = 0;
+    std::optional<std::uint64_t> userId;
+    std::string clientOrderId;
+    std::string symbol;
+    std::string side;
+    std::string orderType;
+    std::string validity;
+    std::int64_t quantity = 0;
+    std::int64_t filledQuantity = 0;
+    std::optional<Paise> limitPrice;
+    std::optional<Paise> triggerPrice;
+    std::string status;
+    std::string statusReason;
+    Paise blocked = 0;
+    std::int64_t blockedQuantity = 0;
+    Paise filledValue = 0;
+    Timestamp createdAt{};
+    Timestamp updatedAt{};
+};
+
+// New state of an existing order.
+struct ExchangeOrderUpdate {
+    std::uint64_t orderId = 0;
+    // Quantity and prices can change when an order is modified.
+    std::int64_t quantity = 0;
+    std::optional<Paise> limitPrice;
+    std::optional<Paise> triggerPrice;
+    std::int64_t filledQuantity = 0;
+    std::string status;
+    std::string statusReason;
+    Paise blocked = 0;
+    std::int64_t blockedQuantity = 0;
+    Paise filledValue = 0;
+};
+
+struct ExchangeTrade {
+    std::uint64_t tradeId = 0;
+    std::string symbol;
+    Paise price = 0;
+    std::int64_t quantity = 0;
+    std::uint64_t buyOrderId = 0;
+    std::uint64_t sellOrderId = 0;
+    std::optional<std::uint64_t> buyerUserId;
+    std::optional<std::uint64_t> sellerUserId;
+    std::string aggressor;   // "buy" / "sell"
+    Timestamp executedAt{};
+    std::string settlementDate;  // YYYY-MM-DD
+};
+
+struct TradeChargeRecord {
+    std::uint64_t tradeId = 0;
+    std::uint64_t userId = 0;
+    std::string side;
+    Paise brokerage = 0;
+    Paise stt = 0;
+    Paise exchangeCharge = 0;
+    Paise sebiFee = 0;
+    Paise stampDuty = 0;
+    Paise gst = 0;
+    Paise total = 0;
+};
+
+// One movement of trading cash; posted to trading_ledger.
+struct TradingCashMove {
+    std::uint64_t userId = 0;
+    std::string entryType;   // "buy", "sell", "charges"
+    Paise amount = 0;        // positive
+    bool credit = false;
+    std::optional<std::uint64_t> tradeId;
+};
+
+// Changes to apply to a user's trading account and holdings.
+struct TradingAccountDelta {
+    std::uint64_t userId = 0;
+    Paise blockedDelta = 0;
+};
+
+struct HoldingDelta {
+    std::uint64_t userId = 0;
+    std::string symbol;
+    std::int64_t quantityDelta = 0;
+    std::int64_t blockedDelta = 0;
+    Paise costDelta = 0;
+    Paise realizedDelta = 0;
+};
+
+// Everything one exchange step changes, saved in one database
+// transaction: orders placed, orders updated, trades, charges, cash
+// moves, blocked cash and holdings.
+struct ExchangeBatch {
+    std::vector<ExchangeOrder> newOrders;
+    std::vector<ExchangeOrderUpdate> orderUpdates;
+    std::vector<ExchangeTrade> trades;
+    std::vector<TradeChargeRecord> charges;
+    std::vector<TradingCashMove> cashMoves;
+    std::vector<TradingAccountDelta> blockedChanges;
+    std::vector<HoldingDelta> holdingChanges;
+    // Instruments whose previous close changes (end of day).
+    std::vector<ClosingPrice> closingPrices;
+
+    bool empty() const {
+        return newOrders.empty() && orderUpdates.empty() && trades.empty() &&
+               charges.empty() && cashMoves.empty() && blockedChanges.empty() &&
+               holdingChanges.empty() && closingPrices.empty();
+    }
+};
+
+struct TradingAccount {
+    std::uint64_t userId = 0;
+    Paise cash = 0;
+    Paise blocked = 0;
+};
+
+struct Holding {
+    std::string symbol;
+    std::int64_t quantity = 0;
+    std::int64_t blockedQuantity = 0;
+    Paise cost = 0;
+    Paise realizedPnl = 0;
+};
+
+// A user's trade with its charges (one line of a contract note).
+struct UserTrade {
+    ExchangeTrade trade;
+    std::string side;
+    TradeChargeRecord charges;
+};
+
+enum class TradingTransferResult {
+    Done,
+    // Not enough available money in the source account.
+    InsufficientFunds,
+    // The UPI payment account is frozen (Milestone 33).
+    AccountFrozen
+};
+
 class Database {
 public:
     explicit Database(const DatabaseConfig& config);
@@ -476,6 +649,66 @@ public:
     std::vector<AuditEntry> loadAuditLog(std::size_t limit) const;
 
     FraudDashboard loadFraudDashboard() const;
+
+    // ---------------- Stock exchange (Milestone 34) ----------------
+
+    std::vector<Instrument> loadInstruments() const;
+
+    // Create the user's trading account if it does not exist.
+    void ensureTradingAccount(std::uint64_t userId);
+
+    std::optional<TradingAccount> loadTradingAccount(std::uint64_t userId) const;
+
+    // Move money between the user's UPI payment account and trading
+    // account (toTrading = true adds funds). Writes both ledgers.
+    TradingTransferResult transferTradingFunds(
+        std::uint64_t userId,
+        AccountId paymentAccountId,
+        Paise amount,
+        bool toTrading
+    );
+
+    std::vector<Holding> loadHoldings(std::uint64_t userId) const;
+    std::optional<Holding> loadHolding(std::uint64_t userId, const std::string& symbol) const;
+
+    // Save an exchange step atomically. Throws (and saves nothing) if any
+    // check fails, e.g. blocked cash would exceed cash.
+    void applyExchangeBatch(const ExchangeBatch& batch);
+
+    // Orders still working: trigger_pending, open, partially_filled.
+    std::vector<ExchangeOrder> loadWorkingOrders() const;
+
+    std::optional<ExchangeOrder> findExchangeOrder(std::uint64_t orderId) const;
+    std::optional<ExchangeOrder> findOrderByClientId(
+        std::uint64_t userId, const std::string& clientOrderId) const;
+
+    std::vector<ExchangeOrder> loadUserOrders(
+        std::uint64_t userId, bool onlyWorking, std::size_t limit) const;
+
+    // Trades executed at or after `since`, oldest first.
+    std::vector<ExchangeTrade> loadTradesSince(Timestamp since) const;
+
+    std::vector<ExchangeTrade> loadRecentTrades(
+        const std::string& symbol, std::size_t limit) const;
+
+    std::vector<UserTrade> loadUserTrades(std::uint64_t userId, std::size_t limit) const;
+
+    // Personal watchlist.
+    std::vector<std::string> loadWatchlist(std::uint64_t userId) const;
+    // Returns false if the symbol was already on the list.
+    bool addToWatchlist(std::uint64_t userId, const std::string& symbol);
+    // Returns false if the symbol was not on the list.
+    bool removeFromWatchlist(std::uint64_t userId, const std::string& symbol);
+
+    // Price alerts.
+    std::uint64_t createPriceAlert(std::uint64_t userId, const std::string& symbol,
+                                   const std::string& direction, Paise price);
+    std::size_t countActiveAlerts(std::uint64_t userId) const;
+    std::vector<PriceAlert> loadActiveAlerts() const;
+    std::vector<PriceAlert> loadUserAlerts(std::uint64_t userId, std::size_t limit) const;
+    // Returns false if no active alert with that ID belongs to the user.
+    bool cancelPriceAlert(std::uint64_t userId, std::uint64_t alertId);
+    void markAlertsTriggered(const std::vector<std::uint64_t>& alertIds, Paise price);
 
 private:
 

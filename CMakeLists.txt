@@ -177,6 +177,28 @@ endif()
 
 
 # ==============================
+# Stock Exchange Core Library (Milestone 34)
+# ==============================
+
+add_library(finshield_exchange_core STATIC
+    modules/exchange/order_book.cpp
+    modules/exchange/market.cpp
+)
+
+target_include_directories(finshield_exchange_core
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+)
+
+if(MSVC)
+    target_compile_options(finshield_exchange_core PRIVATE /W4)
+else()
+    target_compile_options(finshield_exchange_core
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+# ==============================
 # Scam Message Detection Library (Milestone 32)
 # ==============================
 
@@ -226,6 +248,34 @@ else()
     )
 endif()
 
+
+
+# ==============================
+# Stock Exchange Service Library (Milestone 34)
+# ==============================
+
+add_library(finshield_exchange STATIC
+    modules/exchange/exchange_service.cpp
+)
+
+target_include_directories(finshield_exchange
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+)
+
+target_link_libraries(finshield_exchange
+    PUBLIC
+        finshield_exchange_core
+        finshield_database
+)
+
+if(MSVC)
+    target_compile_options(finshield_exchange PRIVATE /W4)
+else()
+    target_compile_options(finshield_exchange
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
 
 
 # ==============================
@@ -319,6 +369,7 @@ target_link_libraries(finshield_api
         finshield_analytics
         finshield_fraud
         finshield_scam
+        finshield_exchange
         finshield_database
         finshield_auth
         Crow::Crow
@@ -997,6 +1048,28 @@ add_test(
     COMMAND scam_detector_test
 )
 
+# Order book and exchange rules tests (Milestone 34)
+add_executable(order_book_test
+    tests/order_book_test.cpp
+)
+
+target_link_libraries(order_book_test
+    PRIVATE finshield_exchange_core
+)
+
+if(MSVC)
+    target_compile_options(order_book_test PRIVATE /W4)
+else()
+    target_compile_options(order_book_test
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+add_test(
+    NAME OrderBookTests
+    COMMAND order_book_test
+)
+
     # ==============================
     # Payment Database Tests (Milestone 31)
     # ==============================
@@ -1026,6 +1099,40 @@ add_test(
 
     set_tests_properties(
         PaymentDatabaseTests
+        PROPERTIES ENVIRONMENT
+            "FINSHIELD_DB_NAME=finshield_payment_test_db"
+    )
+
+    # ==============================
+    # Stock Exchange Service Tests (Milestone 34)
+    # ==============================
+
+    add_executable(exchange_service_test
+        tests/exchange_service_test.cpp
+    )
+
+    target_link_libraries(exchange_service_test
+        PRIVATE
+            finshield_exchange
+            finshield_auth
+            Threads::Threads
+    )
+
+    if(MSVC)
+        target_compile_options(exchange_service_test PRIVATE /W4)
+    else()
+        target_compile_options(exchange_service_test
+            PRIVATE -Wall -Wextra -Wpedantic
+        )
+    endif()
+
+    add_test(
+        NAME ExchangeServiceTests
+        COMMAND exchange_service_test
+    )
+
+    set_tests_properties(
+        ExchangeServiceTests
         PROPERTIES ENVIRONMENT
             "FINSHIELD_DB_NAME=finshield_auth_test_db"
     )

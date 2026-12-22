@@ -2567,3 +2567,583 @@ tbody tr:last-child td {
         align-items: flex-start;
     }
 }
+
+
+/* =============================================
+   Stock Market (Milestone 34)
+   ============================================= */
+
+.markets-section {
+    display: grid;
+    gap: 19px;
+    margin-bottom: 19px;
+}
+
+.gain {
+    color: var(--green);
+}
+
+.loss {
+    color: var(--red);
+}
+
+.market-session {
+    padding: 7px 12px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    color: var(--muted);
+    font-size: 11px;
+}
+
+.market-session.open {
+    border-color: #3ed6a050;
+    color: var(--green);
+}
+
+.market-session.closed {
+    border-color: #f5ad6250;
+    color: var(--orange);
+}
+
+.trading-account {
+    display: grid;
+    gap: 14px;
+}
+
+.trading-figures {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 14px;
+}
+
+.trading-figures div {
+    display: grid;
+    gap: 5px;
+}
+
+.trading-figures .metric-label {
+    color: var(--muted);
+    font-size: 10px;
+}
+
+.trading-figures strong {
+    font-family: 'Space Grotesk', sans-serif;
+    font-size: 16px;
+}
+
+.funds-form {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 120px auto auto;
+    gap: 8px;
+}
+
+.funds-form input,
+.order-ticket input {
+    width: 100%;
+    min-width: 0;
+    min-height: 36px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #0c1422;
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    outline: none;
+}
+
+.funds-form input:focus,
+.order-ticket input:focus {
+    border-color: var(--blue);
+}
+
+.funds-form .secondary-button {
+    width: auto;
+    min-height: 36px;
+    padding: 0 16px;
+}
+
+.market-grid {
+    display: grid;
+    grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
+    gap: 19px;
+}
+
+.market-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+}
+
+.market-table th {
+    padding: 8px 6px;
+    color: var(--subtle);
+    font-size: 10px;
+    font-weight: 600;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+}
+
+.market-table td {
+    padding: 8px 6px;
+    border-bottom: 1px solid #ffffff08;
+    vertical-align: middle;
+}
+
+.watchlist {
+    margin-top: 12px;
+}
+
+.watchlist tbody tr {
+    cursor: pointer;
+}
+
+.watchlist tbody tr:hover,
+.watchlist tbody tr.selected {
+    background: #548cff14;
+}
+
+.watchlist strong {
+    display: block;
+}
+
+.watch-name {
+    color: var(--subtle);
+    font-size: 10px;
+}
+
+.instrument-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 14px;
+}
+
+.instrument-head h3 {
+    margin-top: 6px;
+    font-family: 'Space Grotesk', sans-serif;
+    font-size: 17px;
+}
+
+.instrument-price {
+    display: grid;
+    justify-items: end;
+    gap: 3px;
+}
+
+.instrument-price strong {
+    font-family: 'Space Grotesk', sans-serif;
+    font-size: 22px;
+}
+
+.instrument-stats {
+    margin-top: 8px;
+    color: var(--muted);
+    font-size: 11px;
+}
+
+.candle-chart {
+    height: 200px;
+    margin-top: 14px;
+    border-radius: 8px;
+    background: #0c1422;
+}
+
+.candle-chart svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+}
+
+.candle-chart .empty-table {
+    padding-top: 80px;
+    text-align: center;
+}
+
+.candle.up { fill: var(--green); }
+.candle.down { fill: var(--red); }
+.wick.up { stroke: var(--green); stroke-width: 1; }
+.wick.down { stroke: var(--red); stroke-width: 1; }
+
+.reference-line {
+    stroke: #ffffff30;
+    stroke-dasharray: 4 4;
+    stroke-width: 1;
+}
+
+.depth-and-ticket {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(240px, 300px);
+    gap: 18px;
+    margin-top: 16px;
+}
+
+.mini-heading {
+    margin-bottom: 4px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.mini-heading + .tape-list {
+    margin-top: 6px;
+}
+
+.depth td.bid { color: var(--green); }
+.depth td.ask { color: var(--red); }
+
+.tape-list {
+    display: grid;
+    gap: 4px;
+    list-style: none;
+    font-size: 11px;
+}
+
+.tape-list li {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 10px;
+}
+
+.tape-list li span:first-child {
+    color: var(--subtle);
+}
+
+.order-ticket {
+    display: grid;
+    gap: 10px;
+    align-content: start;
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-light);
+}
+
+.side-toggle {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+}
+
+.side-button {
+    min-height: 34px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted);
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.side-button.buy.active {
+    background: #123a2e;
+    border-color: #2b7a5f;
+    color: #9ff0cf;
+}
+
+.side-button.sell.active {
+    background: #3a1820;
+    border-color: #7a3442;
+    color: #ffb3bb;
+}
+
+.ticket-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+
+.order-estimate {
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.5;
+}
+
+.primary-button.sell {
+    background: linear-gradient(100deg, #e0566a, #c4404f);
+    box-shadow: 0 6px 20px #e0566a2e;
+}
+
+.portfolio-tabs {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 12px;
+}
+
+.tab-button {
+    padding: 7px 14px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.tab-button.active {
+    background: #548cff22;
+    border-color: #548cff60;
+    color: var(--blue-light);
+}
+
+.portfolio-pane {
+    overflow-x: auto;
+}
+
+.order-status.filled { color: var(--green); }
+.order-status.cancelled,
+.order-status.rejected { color: var(--subtle); }
+.order-status.trigger_pending,
+.order-status.partially_filled { color: var(--orange); }
+
+@media (max-width: 1100px) {
+    .market-grid,
+    .depth-and-ticket {
+        grid-template-columns: 1fr;
+    }
+
+    .trading-figures {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 600px) {
+    .trading-figures {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .funds-form {
+        grid-template-columns: 1fr 1fr;
+    }
+
+    .market-table {
+        font-size: 11px;
+    }
+}
+
+
+/* ---- Stock Market extras: indices, watchlist views, alerts ---- */
+
+.index-strip {
+    display: flex;
+    gap: 10px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+}
+
+.index-chip {
+    display: grid;
+    gap: 3px;
+    flex: 0 0 auto;
+    min-width: 130px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    font-size: 11px;
+}
+
+.index-chip.main {
+    border-color: #548cff60;
+    background: #548cff14;
+}
+
+.index-chip strong {
+    font-family: 'Space Grotesk', sans-serif;
+    font-size: 15px;
+}
+
+.index-name {
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+}
+
+.alert-toasts {
+    display: grid;
+    gap: 8px;
+}
+
+.alert-toasts:empty {
+    display: none;
+}
+
+.alert-toast {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 14px;
+    border: 1px solid #f5ad6260;
+    border-radius: 10px;
+    background: #f5ad6214;
+    color: var(--orange);
+    font-size: 12px;
+}
+
+.watch-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 12px;
+}
+
+.watch-tab {
+    padding: 5px 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.watch-tab.active {
+    background: #548cff22;
+    border-color: #548cff60;
+    color: var(--blue-light);
+}
+
+.watch-filters {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 6px;
+    margin-top: 10px;
+}
+
+.watch-filters input,
+.watch-filters select,
+.alert-form input,
+.alert-form select,
+.modify-form input {
+    width: 100%;
+    min-width: 0;
+    min-height: 32px;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #0c1422;
+    color: var(--text);
+    font: inherit;
+    font-size: 11px;
+}
+
+.watchlist-panel {
+    max-height: 820px;
+    overflow-y: auto;
+}
+
+.circuit {
+    margin-left: 6px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 9px;
+}
+
+.circuit.upper {
+    background: #3ed6a022;
+    color: var(--green);
+}
+
+.circuit.lower {
+    background: #ff707c22;
+    color: var(--red);
+}
+
+.instrument-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 10px;
+}
+
+.alert-form {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 11px;
+}
+
+.alert-form select {
+    width: auto;
+}
+
+.alert-form input {
+    width: 90px;
+}
+
+.alert-form .secondary-button,
+.modify-form .secondary-button {
+    width: auto;
+    min-height: 32px;
+    padding: 0 12px;
+}
+
+.depth-totals {
+    margin: 6px 0 12px;
+    color: var(--subtle);
+    font-size: 10px;
+}
+
+.allocation-bar {
+    display: flex;
+    height: 10px;
+    overflow: hidden;
+    border-radius: 5px;
+    background: #ffffff0a;
+}
+
+.allocation-bar:empty {
+    display: none;
+}
+
+.allocation-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    margin: 8px 0 6px;
+    list-style: none;
+    color: var(--muted);
+    font-size: 10px;
+}
+
+.allocation-legend li::before {
+    content: "";
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 5px;
+    border-radius: 2px;
+    background: var(--dot);
+}
+
+.modify-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 10px;
+    color: var(--muted);
+    font-size: 11px;
+}
+
+.modify-form label {
+    display: grid;
+    gap: 4px;
+    width: 110px;
+}
+
+.modify-form small {
+    color: var(--subtle);
+    font-size: 10px;
+}
+
+@media (max-width: 600px) {
+    .alert-form {
+        flex-wrap: wrap;
+    }
+}
