@@ -159,6 +159,8 @@ function showAuthScreen(message = "", type = "info") {
     element("authScreen").classList.remove("is-hidden");
     element("fraud-monitoring").classList.add("is-hidden");
     element("fraudNavItem").classList.add("is-hidden");
+    element("market-surveillance").classList.add("is-hidden");
+    element("surveillanceNavItem").classList.add("is-hidden");
 
     if (message) {
         authFeedback(message, type);
@@ -226,6 +228,8 @@ function showDashboard(user) {
     const isAdmin = role === "admin";
     element("fraud-monitoring").classList.toggle("is-hidden", !isAdmin);
     element("fraudNavItem").classList.toggle("is-hidden", !isAdmin);
+    element("market-surveillance").classList.toggle("is-hidden", !isAdmin);
+    element("surveillanceNavItem").classList.toggle("is-hidden", !isAdmin);
 
     refreshDashboard();
     loadMyAccount();
@@ -233,6 +237,7 @@ function showDashboard(user) {
 
     if (isAdmin) {
         loadFraudMonitoring();
+        loadSurveillance();
     }
 
     if (dashboardPollingId === null) {
@@ -1703,9 +1708,7 @@ async function loadMarkets() {
             apiRequest("/api/market/instruments")
         ]);
 
-        const session = element("marketSession");
-        session.textContent = `${status.data.session} · ${status.data.message}`;
-        session.className = `market-session ${status.data.open ? "open" : "closed"}`;
+        renderMarketSession(status.data);
 
         marketQuotes = instruments.data.instruments || [];
         fillSectorFilter();
@@ -1728,7 +1731,11 @@ async function refreshMarkets() {
         return;
     }
     try {
-        const instruments = await apiRequest("/api/market/instruments");
+        const [status, instruments] = await Promise.all([
+            apiRequest("/api/market/status"),
+            apiRequest("/api/market/instruments")
+        ]);
+        renderMarketSession(status.data);
         marketQuotes = instruments.data.instruments || [];
         await loadMarketExtras();
         renderWatchlist();
@@ -1817,6 +1824,16 @@ function renderWatchlist() {
         const title = makeElement("strong", "", `${myWatchlist.has(quote.symbol) ? "★ " : ""}${quote.symbol}`);
         if (quote.circuit) {
             title.append(makeElement("span", `circuit ${quote.circuit}`, quote.circuit === "upper" ? "UC" : "LC"));
+        }
+        if (quote.halted) {
+            const badge = makeElement("span", "circuit lower", "HALT");
+            badge.title = quote.haltReason || "Trading halted";
+            title.append(badge);
+        }
+        if (quote.surveillanceStage && quote.surveillanceStage !== "none") {
+            const badge = makeElement("span", "asm-badge", quote.surveillanceStage.toUpperCase());
+            badge.title = `Under Additional Surveillance Measure: ${quote.surveillanceReason || "unusual activity"}`;
+            title.append(badge);
         }
         symbol.append(title, makeElement("small", "watch-name", quote.name));
         row.append(
@@ -2028,6 +2045,7 @@ function renderInstrument(quote) {
         `Band ${formatPaise(quote.bandLowerPaise)} – ${formatPaise(quote.bandUpperPaise)}`
     ].filter(Boolean);
     setText("instrumentStats", parts.join(" · "));
+    renderAsmNotice(quote);
 
     const body = element("depthBody");
     body.replaceChildren();
@@ -2043,6 +2061,49 @@ function renderInstrument(quote) {
             makeElement("td", "ask", ask ? formatNumber(ask.quantity) : "")
         );
         body.append(row);
+    }
+}
+
+function renderMarketSession(status) {
+    const session = element("marketSession");
+    session.textContent = `${status.session} · ${status.message}`;
+    session.className = `market-session ${status.open ? "open" : "closed"}`;
+}
+
+// Milestone 35: a stock under ASM has a narrower band; stage 2 allows
+// limit orders only, so the market order types are switched off.
+function renderAsmNotice(quote) {
+    const notice = element("instrumentAsm");
+    const stage = quote.surveillanceStage || "none";
+    const messages = [];
+    if (quote.halted) {
+        messages.push(`Trading in ${quote.symbol} is halted${quote.haltReason ? `: ${quote.haltReason}` : ""}.`);
+    }
+    if (stage !== "none") {
+        messages.push((stage === "asm2"
+            ? "ASM stage 2: this stock is under additional surveillance. Price band 2%, limit orders only."
+            : "ASM stage 1: this stock is under additional surveillance. Price band narrowed to 5%.") +
+            (quote.surveillanceReason ? ` Reason: ${quote.surveillanceReason}.` : ""));
+    }
+    if (quote.tradingWindowClosed) {
+        messages.push("Trading window closed: the company's designated persons (insiders) may not trade.");
+    }
+    notice.classList.toggle("is-hidden", messages.length === 0);
+    notice.classList.toggle("frozen", quote.halted || stage === "asm2");
+    notice.textContent = messages.join(" ");
+
+    const select = element("orderType");
+    let changed = false;
+    for (const option of select.options) {
+        const marketType = option.value === "market" || option.value === "stop_market";
+        option.disabled = stage === "asm2" && marketType;
+        if (option.disabled && option.selected) {
+            select.value = "limit";
+            changed = true;
+        }
+    }
+    if (changed) {
+        updateOrderTypeFields();
     }
 }
 
@@ -2300,6 +2361,8 @@ async function loadPortfolio() {
         const realized = element("tradeRealized");
         realized.textContent = formatSignedPaise(data.realizedPnlPaise);
         realized.className = pnlClass(data.realizedPnlPaise);
+        element("tradingSuspendedNotice").classList.toggle("is-hidden", !data.suspended);
+        renderKillSwitch(data.killSwitchUntilEpochMs);
 
         renderHoldings(holdings.data.holdings || []);
         renderOrders(orders.data.orders || []);
@@ -3251,10 +3314,10 @@ element("watchToggle").addEventListener("click", toggleWatch);
 element("alertForm").addEventListener("submit", submitAlert);
 element("watchSearch").addEventListener("input", renderWatchlist);
 element("sectorFilter").addEventListener("change", renderWatchlist);
-for (const tab of document.querySelectorAll(".watch-tab")) {
+for (const tab of document.querySelectorAll(".watch-tab:not(.surveillance-tab)")) {
     tab.addEventListener("click", () => {
         watchView = tab.dataset.view;
-        for (const other of document.querySelectorAll(".watch-tab")) {
+        for (const other of document.querySelectorAll(".watch-tab:not(.surveillance-tab)")) {
             other.classList.toggle("active", other === tab);
         }
         renderWatchlist();
@@ -3270,6 +3333,487 @@ for (const id of ["orderQuantity", "orderPrice", "orderTrigger"]) {
 for (const button of document.querySelectorAll(".tab-button")) {
     button.addEventListener("click", () => showPortfolioTab(button.dataset.tab));
 }
+
+// =============================================
+// Milestone 35: Market Surveillance (administrators)
+// =============================================
+
+const SURVEILLANCE_TYPES = {
+    wash_trade: "Wash trade",
+    circular_trading: "Circular trading",
+    spoofing: "Spoofing / layering",
+    high_order_to_trade: "High order-to-trade",
+    pump_and_dump: "Pump and dump",
+    client_concentration: "Client concentration",
+    unusual_volume: "Unusual volume",
+    insider_trading: "Insider trading"
+};
+
+let surveillanceStatus = "active";
+
+function scoreClass(score) {
+    const value = Number(score) || 0;
+    return value >= 75 ? "risk-high" : value >= 55 ? "risk-medium" : "";
+}
+
+async function loadSurveillance() {
+    if (!currentUser || String(currentUser.role).toLowerCase() !== "admin") {
+        return;
+    }
+
+    try {
+        const [dashboard, alerts] = await Promise.all([
+            apiRequest("/api/admin/surveillance/dashboard"),
+            apiRequest(`/api/admin/surveillance/alerts?status=${surveillanceStatus}&limit=100`)
+        ]);
+        renderSurveillanceDashboard(dashboard.data);
+        renderMarketControls(dashboard.data);
+        renderSurveillanceAlerts(alerts.data.alerts || []);
+        loadInsiders();
+    }
+    catch (error) {
+        setFeedback("surveillanceFeedback", `Market surveillance could not be loaded: ${error.message}`, "error");
+    }
+}
+
+function renderSurveillanceDashboard(data) {
+    setText("survOpen", formatNumber(data.open));
+    setText("survLast24", `${formatNumber(data.last24Hours)} raised in the last 24 hours`);
+    setText("survInvestigating", formatNumber(data.investigating));
+    setText("survEscalated", formatNumber(data.escalated));
+    setText("survAsm", formatNumber((data.asmStocks || []).length));
+    setText("survSuspended", formatNumber((data.suspendedAccounts || []).length));
+    setText("survClosed", `${formatNumber(data.closed)} alert(s) closed`);
+
+    const bars = element("surveillanceByType");
+    bars.replaceChildren();
+    const byType = data.activeByType || {};
+    const maximum = Math.max(1, ...Object.values(byType).map(Number));
+    for (const [type, label] of Object.entries(SURVEILLANCE_TYPES)) {
+        const count = Number(byType[type]) || 0;
+        const row = makeElement("li");
+        const track = makeElement("span", "bar-track");
+        const fill = makeElement("span", "bar-fill");
+        fill.style.width = `${(count / maximum) * 100}%`;
+        track.append(fill);
+        row.append(makeElement("span", "bar-name", label), track, makeElement("span", "bar-count", formatNumber(count)));
+        bars.append(row);
+    }
+
+    const asmList = element("asmList");
+    asmList.replaceChildren();
+    if (!(data.asmStocks || []).length) {
+        asmList.append(makeElement("li", "empty-table", "No stocks under ASM."));
+    }
+    for (const stock of data.asmStocks || []) {
+        const item = makeElement("li");
+        item.append(
+            makeElement("strong", "", `${stock.symbol} `),
+            makeElement("span", "asm-badge", stock.stage.toUpperCase()),
+            makeElement("span", "", ` band ${formatPaise(stock.bandLowerPaise)} – ${formatPaise(stock.bandUpperPaise)}` +
+                (stock.reason ? ` · ${stock.reason}` : ""))
+        );
+        asmList.append(item);
+    }
+
+    const suspended = element("suspendedList");
+    suspended.replaceChildren();
+    for (const account of data.suspendedAccounts || []) {
+        const item = makeElement("li");
+        item.append(
+            makeElement("strong", "", `${account.username} (user ${account.userId})`),
+            makeElement("span", "", ` · ${account.reason || "—"} · suspended ${relativeHours(account.sinceEpochMs)}`)
+        );
+        suspended.append(item);
+    }
+}
+
+function renderSurveillanceAlerts(alerts) {
+    const container = element("surveillanceAlerts");
+    container.replaceChildren();
+
+    if (!alerts.length) {
+        container.append(makeElement("p", "empty-table",
+            surveillanceStatus === "active" ? "No active alerts. Run a scan to check recent trading." : "No alerts."));
+        return;
+    }
+
+    for (const alert of alerts) {
+        const card = makeElement("div", "case-card");
+
+        const head = makeElement("div", "case-head");
+        head.append(
+            makeElement("strong", "case-amount",
+                `${SURVEILLANCE_TYPES[alert.type] || alert.type}${alert.symbol ? ` · ${alert.symbol}` : ""}`),
+            makeElement("span", `risk-badge ${scoreClass(alert.score)}`, `Score ${alert.score} · ${alert.status}`)
+        );
+
+        const users = [alert.userId ? `${alert.username || "user"} (${alert.userId})` : null,
+                       ...(alert.relatedUsers || []).map((id) => `user ${id}`)].filter(Boolean);
+        const parties = makeElement("p", "case-parties", `Traders: ${users.join(", ") || "—"}`);
+        const story = makeElement("p", "case-story", alert.details);
+        const meta = makeElement("small", "case-meta",
+            `Raised ${relativeHours(alert.createdAtEpochMs)} · alert ${alert.alertId}` +
+            (alert.note ? ` · note: ${alert.note}` : ""));
+        card.append(head, parties, story, meta);
+
+        if (alert.status !== "closed") {
+            const actions = makeElement("div", "case-actions");
+            const note = document.createElement("input");
+            note.type = "text";
+            note.maxLength = 500;
+            note.placeholder = "Note (required to escalate or close)";
+            note.setAttribute("aria-label", `Note for alert ${alert.alertId}`);
+
+            const buttons = [];
+            const act = async (action) => {
+                if (action !== "investigate" && !note.value.trim()) {
+                    setFeedback("surveillanceFeedback", "Write a note explaining the decision.", "error");
+                    note.focus();
+                    return;
+                }
+                buttons.forEach((button) => { button.disabled = true; });
+                try {
+                    const result = await apiRequest(
+                        `/api/admin/surveillance/alerts/${encodeURIComponent(alert.alertId)}/${action}`,
+                        { method: "POST", body: JSON.stringify(note.value.trim() ? { note: note.value.trim() } : {}) }
+                    );
+                    setFeedback("surveillanceFeedback", result.data.message, "success");
+                }
+                catch (error) {
+                    setFeedback("surveillanceFeedback", error.message, "error");
+                }
+                await loadSurveillance();
+            };
+
+            const addButton = (label, action, className) => {
+                const button = makeElement("button", `secondary-button ${className}`, label);
+                button.type = "button";
+                button.addEventListener("click", () => act(action));
+                buttons.push(button);
+            };
+            if (alert.status === "open") {
+                addButton("Investigate", "investigate", "");
+            }
+            if (alert.status !== "escalated") {
+                addButton("Escalate", "escalate", "danger");
+            }
+            addButton("Close", "close", "approve");
+
+            if (alert.userId) {
+                const suspend = makeElement("button", "secondary-button danger", "Suspend trader");
+                suspend.type = "button";
+                suspend.addEventListener("click", () => {
+                    element("suspendUserId").value = alert.userId;
+                    element("suspendReason").value =
+                        `${SURVEILLANCE_TYPES[alert.type] || alert.type}${alert.symbol ? ` in ${alert.symbol}` : ""}`;
+                    element("suspendUserId").scrollIntoView({ behavior: "smooth", block: "center" });
+                    element("suspendReason").focus();
+                });
+                buttons.push(suspend);
+            }
+
+            actions.append(note, ...buttons);
+            card.append(actions);
+        }
+
+        container.append(card);
+    }
+}
+
+async function runSurveillanceScan() {
+    const button = element("surveillanceScanButton");
+    button.disabled = true;
+    try {
+        const result = await apiRequest("/api/admin/surveillance/scan", { method: "POST" });
+        const data = result.data;
+        const changes = (data.stageChanges || []).map((change) => `${change.symbol} → ${change.stage.toUpperCase()}`);
+        setFeedback("surveillanceFeedback",
+            `Scanned ${formatNumber(data.ordersScanned)} orders and ${formatNumber(data.tradesScanned)} trades: ` +
+            `${(data.newAlerts || []).length} new alert(s)` +
+            (changes.length ? `; ASM: ${changes.join(", ")}` : "") + ".",
+            "success");
+    }
+    catch (error) {
+        setFeedback("surveillanceFeedback", error.message, "error");
+    }
+    finally {
+        button.disabled = false;
+    }
+    await loadSurveillance();
+    refreshMarkets();
+}
+
+async function submitAsm(event) {
+    event.preventDefault();
+    const symbol = element("asmSymbol").value.trim().toUpperCase();
+    const stage = element("asmStage").value;
+    const reason = element("asmReason").value.trim();
+
+    if (!symbol) {
+        setFeedback("surveillanceFeedback", "Enter a stock symbol.", "error");
+        return;
+    }
+    if (stage !== "none" && !reason) {
+        setFeedback("surveillanceFeedback", "A reason is required to put a stock under ASM.", "error");
+        return;
+    }
+
+    try {
+        const result = await apiRequest("/api/admin/surveillance/asm", {
+            method: "POST",
+            body: JSON.stringify(reason ? { symbol, stage, reason } : { symbol, stage })
+        });
+        setFeedback("surveillanceFeedback", result.data.message, "success");
+        element("asmReason").value = "";
+    }
+    catch (error) {
+        setFeedback("surveillanceFeedback", error.message, "error");
+    }
+    await loadSurveillance();
+    refreshMarkets();
+}
+
+async function submitSuspension(event) {
+    event.preventDefault();
+    const action = event.submitter?.dataset.action || "suspend";
+    const userId = element("suspendUserId").value.trim();
+    const reason = element("suspendReason").value.trim();
+
+    if (!/^\d{1,20}$/.test(userId)) {
+        setFeedback("surveillanceFeedback", "Enter a user ID.", "error");
+        return;
+    }
+    if (!reason) {
+        setFeedback("surveillanceFeedback", "A reason is required.", "error");
+        return;
+    }
+
+    try {
+        const result = await apiRequest(`/api/admin/surveillance/users/${userId}/${action}`, {
+            method: "POST",
+            body: JSON.stringify({ reason })
+        });
+        setFeedback("surveillanceFeedback", result.data.message, "success");
+        element("suspendReason").value = "";
+    }
+    catch (error) {
+        setFeedback("surveillanceFeedback", error.message, "error");
+    }
+    await loadSurveillance();
+}
+
+element("surveillanceRefreshButton").addEventListener("click", loadSurveillance);
+element("surveillanceScanButton").addEventListener("click", runSurveillanceScan);
+element("asmForm").addEventListener("submit", submitAsm);
+element("suspendForm").addEventListener("submit", submitSuspension);
+for (const tab of document.querySelectorAll(".surveillance-tab")) {
+    tab.addEventListener("click", () => {
+        surveillanceStatus = tab.dataset.status;
+        for (const other of document.querySelectorAll(".surveillance-tab")) {
+            other.classList.toggle("active", other === tab);
+        }
+        loadSurveillance();
+    });
+}
+
+// =============================================
+// Milestone 35: kill switch (customer) and market controls (administrators)
+// =============================================
+
+function istTime(epochMs) {
+    return new Date(Number(epochMs)).toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"
+    });
+}
+
+function renderKillSwitch(untilEpochMs) {
+    const active = Boolean(untilEpochMs) && Number(untilEpochMs) > Date.now();
+    const notice = element("killSwitchNotice");
+    notice.classList.toggle("is-hidden", !active);
+    notice.classList.toggle("frozen", active);
+    element("killSwitchButton").disabled = active;
+    if (active) {
+        notice.textContent = `Kill switch is on: you cannot place orders until ${istTime(untilEpochMs)} IST.`;
+    }
+}
+
+async function activateKillSwitch() {
+    if (!window.confirm("Cancel ALL your open orders and stop trading until the next trading day? This cannot be undone today.")) {
+        return;
+    }
+    try {
+        const result = await apiRequest("/api/trading/kill-switch", {
+            method: "POST",
+            body: JSON.stringify({ confirm: true })
+        });
+        setFeedback("fundsFeedback", result.data.message, "success");
+        renderKillSwitch(result.data.untilEpochMs);
+    }
+    catch (error) {
+        setFeedback("fundsFeedback", error.message, "error");
+    }
+    refreshMarkets();
+    loadPortfolio();
+}
+
+element("killSwitchButton").addEventListener("click", activateKillSwitch);
+
+function renderMarketControls(dashboard) {
+    const banner = element("marketHaltBanner");
+    banner.classList.toggle("is-hidden", !dashboard.marketHalt);
+    if (dashboard.marketHalt) {
+        banner.textContent = `Whole market halted until ${istTime(dashboard.marketHalt.untilEpochMs)} IST: ${dashboard.marketHalt.reason}`;
+    }
+
+    const halted = element("haltedList");
+    halted.replaceChildren();
+    for (const stock of dashboard.haltedStocks || []) {
+        const item = makeElement("li");
+        item.append(makeElement("strong", "", `${stock.symbol} `), makeElement("span", "", `halted · ${stock.reason || "—"}`));
+        halted.append(item);
+    }
+
+    const windows = element("windowList");
+    windows.replaceChildren();
+    for (const symbol of dashboard.closedTradingWindows || []) {
+        const item = makeElement("li");
+        item.append(makeElement("strong", "", `${symbol} `), makeElement("span", "", "trading window closed"));
+        windows.append(item);
+    }
+}
+
+async function loadInsiders() {
+    try {
+        const result = await apiRequest("/api/admin/surveillance/insiders");
+        const list = element("insiderList");
+        list.replaceChildren();
+        const people = result.data.designatedPersons || [];
+        if (!people.length) {
+            list.append(makeElement("li", "empty-table", "No designated persons."));
+        }
+        for (const person of people) {
+            const item = makeElement("li");
+            const remove = makeElement("button", "secondary-button", "Remove");
+            remove.type = "button";
+            remove.addEventListener("click", async () => {
+                try {
+                    const removed = await apiRequest("/api/admin/surveillance/insiders/remove", {
+                        method: "POST",
+                        body: JSON.stringify({ userId: person.userId, symbol: person.symbol })
+                    });
+                    setFeedback("surveillanceFeedback", removed.data.message, "success");
+                }
+                catch (error) {
+                    setFeedback("surveillanceFeedback", error.message, "error");
+                }
+                loadInsiders();
+            });
+            item.append(
+                makeElement("strong", "", `${person.symbol} `),
+                makeElement("span", "", `${person.username} (user ${person.userId}) · ${person.relation} `),
+                remove
+            );
+            list.append(item);
+        }
+    }
+    catch (error) {
+        setFeedback("surveillanceFeedback", `Designated persons could not be loaded: ${error.message}`, "error");
+    }
+}
+
+async function submitHalt(event) {
+    event.preventDefault();
+    const action = event.submitter?.dataset.action || "halt";
+    const symbol = element("haltSymbol").value.trim().toUpperCase();
+    const minutes = element("haltMinutes").value.trim();
+    const reason = element("haltReason").value.trim();
+
+    if (action === "halt" && !reason) {
+        setFeedback("surveillanceFeedback", "A reason is required to halt trading.", "error");
+        return;
+    }
+    if (action === "halt" && !symbol && !/^\d{1,3}$/.test(minutes)) {
+        setFeedback("surveillanceFeedback", "Enter the minutes for a market-wide halt.", "error");
+        return;
+    }
+    if (action === "halt" && !symbol &&
+        !window.confirm(`Halt trading in EVERY stock for ${minutes} minute(s)?`)) {
+        return;
+    }
+
+    const body = { reason };
+    if (symbol) {
+        body.symbol = symbol;
+    }
+    else if (action === "halt") {
+        body.minutes = minutes;
+    }
+
+    try {
+        const result = await apiRequest(`/api/admin/surveillance/${action}`, {
+            method: "POST",
+            body: JSON.stringify(body)
+        });
+        setFeedback("surveillanceFeedback", result.data.message, "success");
+    }
+    catch (error) {
+        setFeedback("surveillanceFeedback", error.message, "error");
+    }
+    await loadSurveillance();
+    refreshMarkets();
+}
+
+async function submitTradingWindow(event) {
+    event.preventDefault();
+    const closed = (event.submitter?.dataset.action || "close") === "close";
+    const symbol = element("windowSymbol").value.trim().toUpperCase();
+    const reason = element("windowReason").value.trim();
+    if (!symbol || (closed && !reason)) {
+        setFeedback("surveillanceFeedback", closed ? "Enter the symbol and a reason." : "Enter the symbol.", "error");
+        return;
+    }
+    try {
+        const result = await apiRequest("/api/admin/surveillance/trading-window", {
+            method: "POST",
+            body: JSON.stringify(reason ? { symbol, closed, reason } : { symbol, closed })
+        });
+        setFeedback("surveillanceFeedback", result.data.message, "success");
+    }
+    catch (error) {
+        setFeedback("surveillanceFeedback", error.message, "error");
+    }
+    await loadSurveillance();
+    refreshMarkets();
+}
+
+async function submitInsider(event) {
+    event.preventDefault();
+    const userId = element("insiderUserId").value.trim();
+    const symbol = element("insiderSymbol").value.trim().toUpperCase();
+    const relation = element("insiderRelation").value.trim();
+    if (!/^\d{1,20}$/.test(userId) || !symbol || !relation) {
+        setFeedback("surveillanceFeedback", "Enter the user ID, symbol and relation.", "error");
+        return;
+    }
+    try {
+        const result = await apiRequest("/api/admin/surveillance/insiders", {
+            method: "POST",
+            body: JSON.stringify({ userId, symbol, relation })
+        });
+        setFeedback("surveillanceFeedback", result.data.message, "success");
+        element("insiderUserId").value = "";
+        element("insiderRelation").value = "";
+    }
+    catch (error) {
+        setFeedback("surveillanceFeedback", error.message, "error");
+    }
+    loadInsiders();
+}
+
+element("haltForm").addEventListener("submit", submitHalt);
+element("windowForm").addEventListener("submit", submitTradingWindow);
+element("insiderForm").addEventListener("submit", submitInsider);
 
 // =============================================
 // Application Startup

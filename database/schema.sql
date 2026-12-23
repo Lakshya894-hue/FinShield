@@ -436,6 +436,16 @@ CREATE TABLE IF NOT EXISTS instruments (
     sector VARCHAR(40) NOT NULL DEFAULT 'Other',
     -- Index base: the price at which the stock counts as 100.
     base_price_paise BIGINT NULL,
+    -- Additional Surveillance Measure stage (Milestone 35):
+    -- asm1 = 5% band, asm2 = 2% band and limit orders only.
+    surveillance_stage ENUM('none', 'asm1', 'asm2') NOT NULL DEFAULT 'none',
+    surveillance_reason VARCHAR(200) NULL,
+    surveillance_since DATETIME(3) NULL,
+    -- Trading halt and insiders' trading window (Milestone 35).
+    trading_halted TINYINT(1) NOT NULL DEFAULT 0,
+    halt_reason VARCHAR(200) NULL,
+    trading_window_closed TINYINT(1) NOT NULL DEFAULT 0,
+    trading_window_reason VARCHAR(200) NULL,
 
     PRIMARY KEY (symbol),
 
@@ -450,6 +460,11 @@ CREATE TABLE IF NOT EXISTS trading_accounts (
     cash_paise BIGINT NOT NULL DEFAULT 0,
     blocked_paise BIGINT NOT NULL DEFAULT 0,
     created_at DATETIME(3) NOT NULL,
+    -- Set when surveillance suspends trading (Milestone 35).
+    suspended_at DATETIME(3) NULL,
+    suspension_reason VARCHAR(200) NULL,
+    -- Kill switch: trading blocked by the customer until this time.
+    kill_switch_until DATETIME(3) NULL,
 
     PRIMARY KEY (user_id),
 
@@ -510,6 +525,7 @@ CREATE TABLE IF NOT EXISTS exchange_orders (
     UNIQUE KEY uq_order_client (user_id, client_order_id),
     KEY idx_orders_status (status, symbol),
     KEY idx_orders_user (user_id, created_at),
+    KEY idx_exchange_orders_created (created_at),
 
     CONSTRAINT fk_order_user FOREIGN KEY (user_id) REFERENCES users(user_id),
     CONSTRAINT fk_order_symbol FOREIGN KEY (symbol) REFERENCES instruments(symbol),
@@ -663,4 +679,143 @@ CREATE TABLE IF NOT EXISTS price_alerts (
     CONSTRAINT fk_alert_symbol FOREIGN KEY (symbol) REFERENCES instruments(symbol),
 
     CONSTRAINT chk_alert_price CHECK (price_paise > 0)
+) ENGINE=InnoDB;
+
+-- =====================================================
+-- Market surveillance (Milestone 35)
+-- =====================================================
+
+-- Alerts raised by the surveillance scanner.
+CREATE TABLE IF NOT EXISTS surveillance_alerts (
+    alert_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    -- The same pattern found by a later scan has the same key, so it is
+    -- stored once.
+    dedupe_key VARCHAR(160) CHARACTER SET ascii NOT NULL,
+
+    alert_type ENUM('wash_trade', 'circular_trading', 'spoofing',
+                    'high_order_to_trade', 'pump_and_dump',
+                    'client_concentration', 'unusual_volume',
+                    'insider_trading') NOT NULL,
+
+    -- NULL for account-wide alerts (order-to-trade ratio).
+    symbol VARCHAR(16) CHARACTER SET ascii NULL,
+
+    user_id BIGINT UNSIGNED NULL,
+
+    -- Other users involved, comma separated.
+    related_users VARCHAR(255) NOT NULL DEFAULT '',
+
+    score INT NOT NULL,
+    details VARCHAR(500) NOT NULL,
+
+    status ENUM('open', 'investigating', 'escalated', 'closed') NOT NULL DEFAULT 'open',
+
+    created_at DATETIME(3) NOT NULL,
+    updated_at DATETIME(3) NOT NULL,
+
+    resolved_by_user_id BIGINT UNSIGNED NULL,
+    resolution_note VARCHAR(500) NULL,
+
+    PRIMARY KEY (alert_id),
+    UNIQUE KEY uq_surveillance_dedupe (dedupe_key),
+    KEY idx_surveillance_status (status, created_at),
+    KEY idx_surveillance_symbol (symbol, created_at),
+    KEY idx_surveillance_user (user_id, created_at),
+
+    CONSTRAINT fk_surveillance_user FOREIGN KEY (user_id) REFERENCES users(user_id),
+    CONSTRAINT fk_surveillance_resolver FOREIGN KEY (resolved_by_user_id) REFERENCES users(user_id),
+
+    CONSTRAINT chk_surveillance_score CHECK (score BETWEEN 0 AND 100)
+) ENGINE=InnoDB;
+
+-- More simulated instruments (Milestone 35, 87 in all). Names are real NSE companies;
+-- prices are simulated starting points, not market data.
+INSERT IGNORE INTO instruments (symbol, name, previous_close_paise, band_percent, sector) VALUES
+    ('INDUSINDBK', 'IndusInd Bank Ltd',                98000, 10, 'Banking'),
+    ('BANKBARODA', 'Bank of Baroda',                   24000, 10, 'Banking'),
+    ('PNB',        'Punjab National Bank',             10500, 10, 'Banking'),
+    ('CANBK',      'Canara Bank',                      10000, 10, 'Banking'),
+    ('IDFCFIRSTB', 'IDFC First Bank Ltd',               6800, 20, 'Banking'),
+    ('FEDERALBNK', 'The Federal Bank Ltd',             19500, 10, 'Banking'),
+    ('BAJAJFINSV', 'Bajaj Finserv Ltd',               195000, 10, 'Financial Services'),
+    ('SHRIRAMFIN', 'Shriram Finance Ltd',              62000, 10, 'Financial Services'),
+    ('JIOFIN',     'Jio Financial Services Ltd',       30000, 10, 'Financial Services'),
+    ('LICI',       'Life Insurance Corp of India',     90000, 10, 'Financial Services'),
+    ('CHOLAFIN',   'Cholamandalam Investment',        150000, 10, 'Financial Services'),
+    ('ICICIGI',    'ICICI Lombard General Insurance', 190000, 10, 'Financial Services'),
+    ('HDFCAMC',    'HDFC Asset Management Co',        480000, 10, 'Financial Services'),
+    ('LTIM',       'LTIMindtree Ltd',                 520000, 10, 'IT'),
+    ('PERSISTENT', 'Persistent Systems Ltd',          560000, 10, 'IT'),
+    ('COFORGE',    'Coforge Ltd',                     170000, 10, 'IT'),
+    ('MPHASIS',    'Mphasis Ltd',                     270000, 10, 'IT'),
+    ('HEROMOTOCO', 'Hero MotoCorp Ltd',               430000, 10, 'Automobile'),
+    ('TVSMOTOR',   'TVS Motor Company Ltd',           280000, 10, 'Automobile'),
+    ('MOTHERSON',  'Samvardhana Motherson Intl',       10500, 10, 'Automobile'),
+    ('ASHOKLEY',   'Ashok Leyland Ltd',                22000, 10, 'Automobile'),
+    ('BPCL',       'Bharat Petroleum Corp Ltd',        31000, 10, 'Energy'),
+    ('IOC',        'Indian Oil Corp Ltd',              14000, 10, 'Energy'),
+    ('GAIL',       'GAIL (India) Ltd',                 18500, 10, 'Energy'),
+    ('TATAPOWER',  'Tata Power Company Ltd',           39500, 10, 'Energy'),
+    ('ADANIGREEN', 'Adani Green Energy Ltd',          100000, 10, 'Energy'),
+    ('TATACONSUM', 'Tata Consumer Products Ltd',      110000, 10, 'FMCG'),
+    ('DABUR',      'Dabur India Ltd',                  51000, 10, 'FMCG'),
+    ('GODREJCP',   'Godrej Consumer Products Ltd',    120000, 10, 'FMCG'),
+    ('MARICO',     'Marico Ltd',                       70000, 10, 'FMCG'),
+    ('DIVISLAB',   'Divi''s Laboratories Ltd',        620000, 10, 'Pharma'),
+    ('LUPIN',      'Lupin Ltd',                       200000, 10, 'Pharma'),
+    ('ZYDUSLIFE',  'Zydus Lifesciences Ltd',           98000, 10, 'Pharma'),
+    ('VEDL',       'Vedanta Ltd',                      45000, 10, 'Metals & Mining'),
+    ('NMDC',       'NMDC Ltd',                          7200, 20, 'Metals & Mining'),
+    ('SAIL',       'Steel Authority of India',         12500, 10, 'Metals & Mining'),
+    ('ADANIENT',   'Adani Enterprises Ltd',           240000, 10, 'Infrastructure'),
+    ('GRASIM',     'Grasim Industries Ltd',           270000, 10, 'Infrastructure'),
+    ('SIEMENS',    'Siemens Ltd',                     320000, 10, 'Infrastructure'),
+    ('HAL',        'Hindustan Aeronautics Ltd',       440000, 10, 'Infrastructure'),
+    ('BEL',        'Bharat Electronics Ltd',           40000, 10, 'Infrastructure'),
+    ('DLF',        'DLF Ltd',                          78000, 10, 'Infrastructure'),
+    ('DMART',      'Avenue Supermarts Ltd',           400000, 10, 'Consumer'),
+    ('PIDILITIND', 'Pidilite Industries Ltd',         300000, 10, 'Consumer'),
+    ('HAVELLS',    'Havells India Ltd',               160000, 10, 'Consumer'),
+    ('ETERNAL',    'Eternal Ltd',                      28000, 10, 'Consumer'),
+    ('IRCTC',      'Indian Railway Catering',          78000, 10, 'Consumer'),
+    ('INDIGO',     'InterGlobe Aviation Ltd',         560000, 10, 'Consumer');
+
+UPDATE instruments SET base_price_paise = previous_close_paise WHERE base_price_paise IS NULL;
+
+-- Designated persons (insiders) of a listed company: directors, employees
+-- with access to price-sensitive information, and their relatives.
+CREATE TABLE IF NOT EXISTS designated_persons (
+    user_id BIGINT UNSIGNED NOT NULL,
+    symbol VARCHAR(16) CHARACTER SET ascii NOT NULL,
+    relation VARCHAR(100) NOT NULL,
+    added_by_user_id BIGINT UNSIGNED NULL,
+    created_at DATETIME(3) NOT NULL,
+
+    PRIMARY KEY (user_id, symbol),
+    KEY idx_designated_symbol (symbol),
+
+    CONSTRAINT fk_designated_user FOREIGN KEY (user_id) REFERENCES users(user_id),
+    CONSTRAINT fk_designated_symbol FOREIGN KEY (symbol) REFERENCES instruments(symbol),
+    CONSTRAINT fk_designated_added_by FOREIGN KEY (added_by_user_id) REFERENCES users(user_id)
+) ENGINE=InnoDB;
+
+-- Market-wide trading halts (circuit breaker or administrator).
+CREATE TABLE IF NOT EXISTS market_halts (
+    halt_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    reason VARCHAR(200) NOT NULL,
+    -- 10, 15 or 20 for an automatic circuit breaker; 0 when an
+    -- administrator halted the market.
+    circuit_level INT NOT NULL DEFAULT 0,
+    starts_at DATETIME(3) NOT NULL,
+    ends_at DATETIME(3) NOT NULL,
+    created_by_user_id BIGINT UNSIGNED NULL,
+    ended_early_by_user_id BIGINT UNSIGNED NULL,
+
+    PRIMARY KEY (halt_id),
+    KEY idx_market_halts_ends (ends_at),
+
+    CONSTRAINT fk_market_halt_creator FOREIGN KEY (created_by_user_id) REFERENCES users(user_id),
+    CONSTRAINT fk_market_halt_ender FOREIGN KEY (ended_early_by_user_id) REFERENCES users(user_id),
+    CONSTRAINT chk_market_halt_period CHECK (ends_at >= starts_at)
 ) ENGINE=InnoDB;

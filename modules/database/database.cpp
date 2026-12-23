@@ -4322,7 +4322,9 @@ std::vector<Instrument> Database::loadInstruments() const {
     for (const auto& row : queryRows(connection_,
             "SELECT symbol, name, previous_close_paise, band_percent, "
             "DATE_FORMAT(reference_date, '%Y-%m-%d'), sector, "
-            "COALESCE(base_price_paise, previous_close_paise) FROM instruments "
+            "COALESCE(base_price_paise, previous_close_paise), surveillance_stage, "
+            "surveillance_reason, trading_halted, halt_reason, trading_window_closed, "
+            "trading_window_reason FROM instruments "
             "WHERE is_active = 1 ORDER BY symbol")) {
         Instrument instrument;
         instrument.symbol = asText(row[0]);
@@ -4332,6 +4334,12 @@ std::vector<Instrument> Database::loadInstruments() const {
         instrument.referenceDate = asText(row[4]);
         instrument.sector = asText(row[5]);
         instrument.basePrice = static_cast<Paise>(asSigned(row[6]));
+        instrument.surveillanceStage = asText(row[7]);
+        instrument.surveillanceReason = asText(row[8]);
+        instrument.tradingHalted = asUnsigned(row[9]) != 0;
+        instrument.haltReason = asText(row[10]);
+        instrument.tradingWindowClosed = asUnsigned(row[11]) != 0;
+        instrument.tradingWindowReason = asText(row[12]);
         instruments.push_back(std::move(instrument));
     }
     return instruments;
@@ -5043,6 +5051,661 @@ void Database::markAlertsTriggered(const std::vector<std::uint64_t>& alertIds, P
             {Param::ofSigned(price), Param::of(static_cast<unsigned long long>(alertId))},
             "alert trigger");
     }
+}
+
+// =====================================================
+// Market surveillance (Milestone 35)
+// =====================================================
+
+namespace {
+
+const char* surveillanceColumns =
+    "SELECT a.alert_id, a.alert_type, a.symbol, a.user_id, u.username, a.related_users, "
+    "a.score, a.details, a.status, a.created_at, a.updated_at, a.resolved_by_user_id, "
+    "a.resolution_note FROM surveillance_alerts a "
+    "LEFT JOIN users u ON u.user_id = a.user_id ";
+
+SurveillanceAlert surveillanceFromRow(const Row& row) {
+    SurveillanceAlert alert;
+    alert.alertId = asUnsigned(row[0]);
+    alert.type = asText(row[1]);
+    alert.symbol = asText(row[2]);
+    if (row[3].has_value()) {
+        alert.userId = asUnsigned(row[3]);
+    }
+    alert.username = asText(row[4]);
+    alert.relatedUsers = asText(row[5]);
+    alert.score = static_cast<int>(asSigned(row[6]));
+    alert.details = asText(row[7]);
+    alert.status = asText(row[8]);
+    alert.createdAt = asTime(row[9]);
+    alert.updatedAt = asTime(row[10]);
+    if (row[11].has_value()) {
+        alert.resolvedByUserId = asUnsigned(row[11]);
+    }
+    alert.resolutionNote = asText(row[12]);
+    return alert;
+}
+
+bool validSurveillanceStatus(const std::string& status) {
+    return status == "open" || status == "investigating" ||
+           status == "escalated" || status == "closed";
+}
+
+} // namespace
+
+std::vector<ExchangeOrder> Database::loadUserOrdersSince(Timestamp since) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<ExchangeOrder> orders;
+    for (const auto& row : queryRows(connection_,
+            std::string(orderColumns) + "WHERE user_id IS NOT NULL AND created_at >= " +
+            sqlTime(since) + " ORDER BY created_at ASC, order_id ASC")) {
+        orders.push_back(orderFromRow(row));
+    }
+    return orders;
+}
+
+std::optional<std::uint64_t> Database::insertSurveillanceAlert(const NewSurveillanceAlert& alert) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (alert.dedupeKey.empty() || alert.dedupeKey.size() > 160) {
+        throw std::invalid_argument("Alert key must be 1-160 characters.");
+    }
+
+    TransactionScope scope(connection_);
+
+    const auto result = executeWrite(connection_,
+        "INSERT IGNORE INTO surveillance_alerts "
+        "(dedupe_key, alert_type, symbol, user_id, related_users, score, details, status, "
+        "created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))",
+        {Param::of(alert.dedupeKey),
+         Param::of(alert.type),
+         Param::textOrNull(alert.symbol),
+         Param::of(alert.userId),
+         Param::of(alert.relatedUsers.substr(0, 255)),
+         Param::ofSigned(std::clamp(alert.score, 0, 100)),
+         Param::of(alert.details.substr(0, 500))},
+        "surveillance alert");
+
+    if (result.affectedRows != 1) {
+        return std::nullopt;
+    }
+
+    insertAudit(connection_, std::nullopt, "surveillance.alert_raised", "surveillance_alert",
+                std::to_string(result.insertId),
+                alert.type + (alert.symbol.empty() ? "" : " in " + alert.symbol));
+
+    scope.commit();
+    return result.insertId;
+}
+
+std::vector<SurveillanceAlert> Database::loadSurveillanceAlerts(
+    const std::string& status,
+    std::optional<std::uint64_t> userId,
+    std::size_t limit
+) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (limit == 0 || limit > 500) {
+        throw std::invalid_argument("Limit must be 1-500.");
+    }
+
+    std::string where = "WHERE 1 = 1";
+    if (status == "active") {
+        where += " AND a.status <> 'closed'";
+    }
+    else if (!status.empty()) {
+        if (!validSurveillanceStatus(status)) {
+            throw std::invalid_argument("Unknown alert status.");
+        }
+        where += " AND a.status = '" + status + "'";
+    }
+    if (userId.has_value()) {
+        where += " AND a.user_id = " + std::to_string(*userId);
+    }
+
+    std::vector<SurveillanceAlert> alerts;
+    for (const auto& row : queryRows(connection_,
+            std::string(surveillanceColumns) + where +
+            " ORDER BY a.alert_id DESC LIMIT " + std::to_string(limit))) {
+        alerts.push_back(surveillanceFromRow(row));
+    }
+    return alerts;
+}
+
+std::optional<SurveillanceAlert> Database::findSurveillanceAlert(std::uint64_t alertId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    const auto rows = queryRows(connection_,
+        std::string(surveillanceColumns) + "WHERE a.alert_id = " + std::to_string(alertId));
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+    return surveillanceFromRow(rows.front());
+}
+
+SurveillanceUpdateResult Database::updateSurveillanceAlert(
+    std::uint64_t alertId,
+    const std::string& status,
+    std::optional<std::uint64_t> actorUserId,
+    const std::string& note,
+    SurveillanceAlert& updated
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (status != "investigating" && status != "escalated" && status != "closed") {
+        throw std::invalid_argument("Status must be investigating, escalated or closed.");
+    }
+
+    TransactionScope scope(connection_);
+
+    const auto rows = queryRows(connection_,
+        "SELECT status FROM surveillance_alerts WHERE alert_id = " +
+        std::to_string(alertId) + " FOR UPDATE");
+    if (rows.empty()) {
+        return SurveillanceUpdateResult::NotFound;
+    }
+    if (asText(rows.front()[0]) == "closed") {
+        return SurveillanceUpdateResult::AlreadyClosed;
+    }
+
+    const bool closing = status == "closed";
+    executeWrite(connection_,
+        "UPDATE surveillance_alerts SET status = ?, updated_at = UTC_TIMESTAMP(3), "
+        "resolved_by_user_id = ?, resolution_note = ? WHERE alert_id = ?",
+        {Param::of(status),
+         closing ? Param::of(actorUserId) : Param{},
+         Param::textOrNull(note.substr(0, 500)),
+         Param::of(static_cast<unsigned long long>(alertId))},
+        "surveillance alert update");
+
+    insertAudit(connection_, actorUserId, "surveillance.alert_" + status,
+                "surveillance_alert", std::to_string(alertId), note.substr(0, 500));
+
+    const auto after = queryRows(connection_,
+        std::string(surveillanceColumns) + "WHERE a.alert_id = " + std::to_string(alertId));
+    updated = surveillanceFromRow(after.front());
+
+    scope.commit();
+    return SurveillanceUpdateResult::Done;
+}
+
+std::map<std::string, std::size_t> Database::countActiveSurveillanceAlertsBySymbol(
+    Timestamp since
+) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::map<std::string, std::size_t> counts;
+    for (const auto& row : queryRows(connection_,
+            "SELECT symbol, COUNT(*) FROM surveillance_alerts "
+            "WHERE symbol IS NOT NULL AND status <> 'closed' AND created_at >= " +
+            sqlTime(since) + " GROUP BY symbol")) {
+        counts[asText(row[0])] = static_cast<std::size_t>(asUnsigned(row[1]));
+    }
+    return counts;
+}
+
+bool Database::setSurveillanceStage(
+    const std::string& symbol,
+    const std::string& stage,
+    const std::string& reason,
+    std::optional<std::uint64_t> actorUserId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (stage != "none" && stage != "asm1" && stage != "asm2") {
+        throw std::invalid_argument("Stage must be none, asm1 or asm2.");
+    }
+    if (!validSymbol(symbol)) {
+        return false;
+    }
+
+    TransactionScope scope(connection_);
+
+    const auto result = executeWrite(connection_,
+        "UPDATE instruments SET surveillance_stage = ?, surveillance_reason = ?, "
+        "surveillance_since = IF(? = 'none', NULL, UTC_TIMESTAMP(3)) WHERE symbol = ?",
+        {Param::of(stage),
+         stage == "none" ? Param{} : Param::textOrNull(reason.substr(0, 200)),
+         Param::of(stage),
+         Param::of(symbol)},
+        "surveillance stage");
+
+    const auto exists = queryRows(connection_,
+        "SELECT 1 FROM instruments WHERE symbol = " + quotedSymbol(symbol));
+    if (exists.empty()) {
+        return false;
+    }
+
+    if (result.affectedRows > 0) {
+        insertAudit(connection_, actorUserId, "surveillance.stage_" + stage, "instrument",
+                    symbol, reason.substr(0, 500));
+    }
+
+    scope.commit();
+    return true;
+}
+
+bool Database::setTradingSuspension(
+    std::uint64_t userId,
+    bool suspended,
+    const std::string& reason,
+    std::optional<std::uint64_t> actorUserId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (userId == 0) {
+        throw std::invalid_argument("User ID must be positive.");
+    }
+
+    if (queryRows(connection_, "SELECT 1 FROM users WHERE user_id = " + std::to_string(userId)).empty()) {
+        throw std::out_of_range("User was not found.");
+    }
+
+    TransactionScope scope(connection_);
+
+    executeWrite(connection_,
+        "INSERT IGNORE INTO trading_accounts (user_id, cash_paise, blocked_paise, created_at) "
+        "VALUES (?, 0, 0, UTC_TIMESTAMP(3))",
+        {Param::of(static_cast<unsigned long long>(userId))},
+        "trading account");
+
+    const auto result = suspended
+        ? executeWrite(connection_,
+            "UPDATE trading_accounts SET suspended_at = UTC_TIMESTAMP(3), suspension_reason = ? "
+            "WHERE user_id = ? AND suspended_at IS NULL",
+            {Param::textOrNull(reason.substr(0, 200)),
+             Param::of(static_cast<unsigned long long>(userId))},
+            "trading suspension")
+        : executeWrite(connection_,
+            "UPDATE trading_accounts SET suspended_at = NULL, suspension_reason = NULL "
+            "WHERE user_id = ? AND suspended_at IS NOT NULL",
+            {Param::of(static_cast<unsigned long long>(userId))},
+            "trading suspension");
+
+    if (result.affectedRows != 1) {
+        return false;
+    }
+
+    insertAudit(connection_, actorUserId,
+                suspended ? "trading.suspended" : "trading.reinstated",
+                "user", std::to_string(userId), reason.substr(0, 500));
+
+    scope.commit();
+    return true;
+}
+
+std::vector<TradingSuspension> Database::loadTradingSuspensions() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<TradingSuspension> suspensions;
+    for (const auto& row : queryRows(connection_,
+            "SELECT t.user_id, u.username, t.suspension_reason, t.suspended_at "
+            "FROM trading_accounts t JOIN users u ON u.user_id = t.user_id "
+            "WHERE t.suspended_at IS NOT NULL ORDER BY t.suspended_at DESC")) {
+        TradingSuspension suspension;
+        suspension.userId = asUnsigned(row[0]);
+        suspension.username = asText(row[1]);
+        suspension.reason = asText(row[2]);
+        suspension.since = asTime(row[3]);
+        suspensions.push_back(std::move(suspension));
+    }
+    return suspensions;
+}
+
+std::map<std::uint64_t, AccountId> Database::loadUserPaymentAccounts() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::map<std::uint64_t, AccountId> accounts;
+    for (const auto& row : queryRows(connection_,
+            "SELECT user_id, account_id FROM users WHERE account_id IS NOT NULL")) {
+        accounts[asUnsigned(row[0])] = static_cast<AccountId>(asUnsigned(row[1]));
+    }
+    return accounts;
+}
+
+SurveillanceDashboard Database::loadSurveillanceDashboard() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    SurveillanceDashboard dashboard;
+
+    for (const auto& row : queryRows(connection_,
+            "SELECT status, COUNT(*) FROM surveillance_alerts GROUP BY status")) {
+        const std::string status = asText(row[0]);
+        const auto count = static_cast<std::size_t>(asUnsigned(row[1]));
+        if (status == "open") dashboard.open = count;
+        else if (status == "investigating") dashboard.investigating = count;
+        else if (status == "escalated") dashboard.escalated = count;
+        else if (status == "closed") dashboard.closed = count;
+    }
+
+    for (const auto& row : queryRows(connection_,
+            "SELECT alert_type, COUNT(*) FROM surveillance_alerts "
+            "WHERE status <> 'closed' GROUP BY alert_type")) {
+        dashboard.activeByType[asText(row[0])] = static_cast<std::size_t>(asUnsigned(row[1]));
+    }
+
+    dashboard.last24Hours = static_cast<std::size_t>(asUnsigned(queryRows(connection_,
+        "SELECT COUNT(*) FROM surveillance_alerts "
+        "WHERE created_at >= UTC_TIMESTAMP(3) - INTERVAL 1 DAY").front()[0]));
+
+    dashboard.asmStocks = static_cast<std::size_t>(asUnsigned(queryRows(connection_,
+        "SELECT COUNT(*) FROM instruments WHERE surveillance_stage <> 'none'").front()[0]));
+
+    dashboard.suspendedAccounts = static_cast<std::size_t>(asUnsigned(queryRows(connection_,
+        "SELECT COUNT(*) FROM trading_accounts WHERE suspended_at IS NOT NULL").front()[0]));
+
+    return dashboard;
+}
+
+// =====================================================
+// Market integrity (Milestone 35)
+// =====================================================
+
+bool Database::setInstrumentHalt(
+    const std::string& symbol,
+    bool halted,
+    const std::string& reason,
+    std::optional<std::uint64_t> actorUserId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (!validSymbol(symbol)) {
+        return false;
+    }
+
+    TransactionScope scope(connection_);
+    if (queryRows(connection_, "SELECT 1 FROM instruments WHERE symbol = " + quotedSymbol(symbol) +
+                               " FOR UPDATE").empty()) {
+        return false;
+    }
+
+    executeWrite(connection_,
+        "UPDATE instruments SET trading_halted = ?, halt_reason = ? WHERE symbol = ?",
+        {Param::of(static_cast<unsigned long long>(halted ? 1 : 0)),
+         halted ? Param::textOrNull(reason.substr(0, 200)) : Param{},
+         Param::of(symbol)},
+        "instrument halt");
+
+    insertAudit(connection_, actorUserId, halted ? "market.stock_halted" : "market.stock_resumed",
+                "instrument", symbol, reason.substr(0, 500));
+    scope.commit();
+    return true;
+}
+
+bool Database::setTradingWindow(
+    const std::string& symbol,
+    bool closed,
+    const std::string& reason,
+    std::optional<std::uint64_t> actorUserId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (!validSymbol(symbol)) {
+        return false;
+    }
+
+    TransactionScope scope(connection_);
+    if (queryRows(connection_, "SELECT 1 FROM instruments WHERE symbol = " + quotedSymbol(symbol) +
+                               " FOR UPDATE").empty()) {
+        return false;
+    }
+
+    executeWrite(connection_,
+        "UPDATE instruments SET trading_window_closed = ?, trading_window_reason = ? WHERE symbol = ?",
+        {Param::of(static_cast<unsigned long long>(closed ? 1 : 0)),
+         closed ? Param::textOrNull(reason.substr(0, 200)) : Param{},
+         Param::of(symbol)},
+        "trading window");
+
+    insertAudit(connection_, actorUserId,
+                closed ? "insider.window_closed" : "insider.window_opened",
+                "instrument", symbol, reason.substr(0, 500));
+    scope.commit();
+    return true;
+}
+
+DesignatedPersonResult Database::addDesignatedPerson(
+    std::uint64_t userId,
+    const std::string& symbol,
+    const std::string& relation,
+    std::optional<std::uint64_t> actorUserId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (relation.empty() || relation.size() > 100) {
+        throw std::invalid_argument("Relation must be 1-100 bytes.");
+    }
+    if (!validSymbol(symbol) ||
+        queryRows(connection_, "SELECT 1 FROM instruments WHERE symbol = " + quotedSymbol(symbol)).empty()) {
+        return DesignatedPersonResult::UnknownSymbol;
+    }
+    if (queryRows(connection_, "SELECT 1 FROM users WHERE user_id = " + std::to_string(userId)).empty()) {
+        return DesignatedPersonResult::UnknownUser;
+    }
+
+    TransactionScope scope(connection_);
+    const auto result = executeWrite(connection_,
+        "INSERT IGNORE INTO designated_persons (user_id, symbol, relation, added_by_user_id, created_at) "
+        "VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3))",
+        {Param::of(static_cast<unsigned long long>(userId)),
+         Param::of(symbol),
+         Param::of(relation),
+         Param::of(actorUserId)},
+        "designated person");
+    if (result.affectedRows != 1) {
+        return DesignatedPersonResult::AlreadyDesignated;
+    }
+
+    insertAudit(connection_, actorUserId, "insider.designated", "user", std::to_string(userId),
+                symbol + ": " + relation);
+    scope.commit();
+    return DesignatedPersonResult::Added;
+}
+
+bool Database::removeDesignatedPerson(
+    std::uint64_t userId,
+    const std::string& symbol,
+    std::optional<std::uint64_t> actorUserId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    TransactionScope scope(connection_);
+    const auto result = executeWrite(connection_,
+        "DELETE FROM designated_persons WHERE user_id = ? AND symbol = ?",
+        {Param::of(static_cast<unsigned long long>(userId)), Param::of(symbol)},
+        "designated person removal");
+    if (result.affectedRows != 1) {
+        return false;
+    }
+
+    insertAudit(connection_, actorUserId, "insider.removed", "user", std::to_string(userId), symbol);
+    scope.commit();
+    return true;
+}
+
+std::vector<DesignatedPerson> Database::loadDesignatedPersons() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<DesignatedPerson> people;
+    for (const auto& row : queryRows(connection_,
+            "SELECT d.user_id, u.username, d.symbol, d.relation, d.created_at "
+            "FROM designated_persons d JOIN users u ON u.user_id = d.user_id "
+            "ORDER BY d.symbol, d.created_at")) {
+        DesignatedPerson person;
+        person.userId = asUnsigned(row[0]);
+        person.username = asText(row[1]);
+        person.symbol = asText(row[2]);
+        person.relation = asText(row[3]);
+        person.createdAt = asTime(row[4]);
+        people.push_back(std::move(person));
+    }
+    return people;
+}
+
+std::uint64_t Database::insertMarketHalt(
+    Timestamp endsAt,
+    const std::string& reason,
+    int circuitLevel,
+    std::optional<std::uint64_t> actorUserId
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    TransactionScope scope(connection_);
+
+    // A new halt replaces one that is still running.
+    executeWrite(connection_,
+        "UPDATE market_halts SET ends_at = UTC_TIMESTAMP(3) "
+        "WHERE ends_at > UTC_TIMESTAMP(3) AND starts_at <= UTC_TIMESTAMP(3)",
+        {}, "market halt replace");
+
+    const std::string insertSql =
+        "INSERT INTO market_halts (reason, circuit_level, starts_at, ends_at, created_by_user_id) "
+        "VALUES (?, ?, UTC_TIMESTAMP(3), " + sqlTime(endsAt) + ", ?)";
+    const auto result = executeWrite(connection_, insertSql.c_str(),
+        {Param::of(reason.substr(0, 200)),
+         Param::ofSigned(circuitLevel),
+         Param::of(actorUserId)},
+        "market halt");
+
+    insertAudit(connection_, actorUserId, "market.halted", "market_halt",
+                std::to_string(result.insertId), reason.substr(0, 500));
+    scope.commit();
+    return result.insertId;
+}
+
+bool Database::endMarketHalt(std::optional<std::uint64_t> actorUserId, const std::string& reason) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    TransactionScope scope(connection_);
+    const auto result = executeWrite(connection_,
+        "UPDATE market_halts SET ends_at = UTC_TIMESTAMP(3), ended_early_by_user_id = ? "
+        "WHERE ends_at > UTC_TIMESTAMP(3) AND starts_at <= UTC_TIMESTAMP(3)",
+        {Param::of(actorUserId)},
+        "market resume");
+    if (result.affectedRows == 0) {
+        return false;
+    }
+
+    insertAudit(connection_, actorUserId, "market.resumed", "market_halt", "", reason.substr(0, 500));
+    scope.commit();
+    return true;
+}
+
+std::optional<MarketHalt> Database::loadActiveMarketHalt() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    const auto rows = queryRows(connection_,
+        "SELECT halt_id, reason, circuit_level, starts_at, ends_at FROM market_halts "
+        "WHERE ends_at > UTC_TIMESTAMP(3) AND starts_at <= UTC_TIMESTAMP(3) "
+        "ORDER BY halt_id DESC LIMIT 1");
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+
+    MarketHalt halt;
+    halt.haltId = asUnsigned(rows.front()[0]);
+    halt.reason = asText(rows.front()[1]);
+    halt.circuitLevel = static_cast<int>(asSigned(rows.front()[2]));
+    halt.startsAt = asTime(rows.front()[3]);
+    halt.endsAt = asTime(rows.front()[4]);
+    return halt;
+}
+
+int Database::highestCircuitLevelSince(Timestamp since) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    const auto rows = queryRows(connection_,
+        "SELECT COALESCE(MAX(circuit_level), 0) FROM market_halts WHERE starts_at >= " + sqlTime(since));
+    return static_cast<int>(asSigned(rows.front()[0]));
+}
+
+void Database::setKillSwitch(std::uint64_t userId, Timestamp until) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    TransactionScope scope(connection_);
+    executeWrite(connection_,
+        "INSERT IGNORE INTO trading_accounts (user_id, cash_paise, blocked_paise, created_at) "
+        "VALUES (?, 0, 0, UTC_TIMESTAMP(3))",
+        {Param::of(static_cast<unsigned long long>(userId))},
+        "trading account");
+    const std::string updateSql =
+        "UPDATE trading_accounts SET kill_switch_until = " + sqlTime(until) + " WHERE user_id = ?";
+    executeWrite(connection_, updateSql.c_str(),
+        {Param::of(static_cast<unsigned long long>(userId))},
+        "kill switch");
+    insertAudit(connection_, userId, "trading.kill_switch", "user", std::to_string(userId),
+                "Trading blocked by the customer until the next trading day");
+    scope.commit();
+}
+
+std::map<std::uint64_t, Timestamp> Database::loadActiveKillSwitches() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::map<std::uint64_t, Timestamp> switches;
+    for (const auto& row : queryRows(connection_,
+            "SELECT user_id, kill_switch_until FROM trading_accounts "
+            "WHERE kill_switch_until > UTC_TIMESTAMP(3)")) {
+        switches[asUnsigned(row[0])] = asTime(row[1]);
+    }
+    return switches;
+}
+
+std::vector<DailyVolume> Database::loadDailyVolumes(Timestamp since) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<DailyVolume> volumes;
+    for (const auto& row : queryRows(connection_,
+            "SELECT symbol, DATE_FORMAT(executed_at + INTERVAL 330 MINUTE, '%Y-%m-%d') AS ist_day, "
+            "SUM(quantity) FROM exchange_trades WHERE executed_at >= " + sqlTime(since) +
+            " GROUP BY symbol, ist_day")) {
+        DailyVolume volume;
+        volume.symbol = asText(row[0]);
+        volume.day = asText(row[1]);
+        volume.quantity = asSigned(row[2]);
+        volumes.push_back(std::move(volume));
+    }
+    return volumes;
 }
 
 } // END finshield::database

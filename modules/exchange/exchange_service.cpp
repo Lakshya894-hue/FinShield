@@ -18,6 +18,33 @@ Side sideOf(const ExchangeOrder& order) {
     return order.side == "buy" ? Side::Buy : Side::Sell;
 }
 
+constexpr std::int64_t istOffsetMs = 330LL * 60 * 1000;
+constexpr std::int64_t dayMs = 24LL * 60 * 60 * 1000;
+
+std::int64_t epochMs(Timestamp time) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
+}
+
+// "14:05 IST".
+std::string istClock(Timestamp time) {
+    const std::int64_t minutes = ((epochMs(time) + istOffsetMs) % dayMs) / 60000;
+    const auto two = [](std::int64_t value) {
+        return (value < 10 ? "0" : "") + std::to_string(value);
+    };
+    return two(minutes / 60) + ":" + two(minutes % 60) + " IST";
+}
+
+// ASM (Additional Surveillance Measure) narrows a stock's price band.
+int effectiveBandPercent(const database::Instrument& info) {
+    if (info.surveillanceStage == "asm2") {
+        return std::min(info.bandPercent, 2);
+    }
+    if (info.surveillanceStage == "asm1") {
+        return std::min(info.bandPercent, 5);
+    }
+    return info.bandPercent;
+}
+
 bool isWorking(const std::string& status) {
     return status == "trigger_pending" || status == "open" || status == "partially_filled";
 }
@@ -95,7 +122,19 @@ Timestamp ExchangeService::now() const {
 }
 
 SessionState ExchangeService::session() const {
+    {
+        std::lock_guard<std::mutex> haltLock(haltMutex_);
+        if (marketHalt_.has_value() && now() < marketHalt_->until) {
+            return {false, "Halted",
+                    "Trading is halted until " + istClock(marketHalt_->until) + ": " + marketHalt_->reason};
+        }
+    }
     return sessionState(now(), config_.session);
+}
+
+bool ExchangeService::marketHaltedNow() const {
+    std::lock_guard<std::mutex> haltLock(haltMutex_);
+    return marketHalt_.has_value() && now() < marketHalt_->until;
 }
 
 // =====================================================
@@ -115,13 +154,28 @@ void ExchangeService::recover() {
         working = database_.loadWorkingOrders();
         alerts = database_.loadActiveAlerts();
         trades = database_.loadTradesSince(now() - std::chrono::hours(24 * 7));
+        suspended_.clear();
+        for (const auto& suspension : database_.loadTradingSuspensions()) {
+            suspended_.insert(suspension.userId);
+        }
+        insiders_.clear();
+        for (const auto& person : database_.loadDesignatedPersons()) {
+            insiders_[person.userId].insert(person.symbol);
+        }
+        killSwitches_ = database_.loadActiveKillSwitches();
+        const auto halt = database_.loadActiveMarketHalt();
+        std::lock_guard<std::mutex> haltLock(haltMutex_);
+        marketHalt_.reset();
+        if (halt.has_value()) {
+            marketHalt_ = MarketHaltState{halt->endsAt, halt->reason, halt->circuitLevel};
+        }
     }
 
     instruments_.clear();
     for (const auto& info : infos) {
         Instrument instrument;
         instrument.info = info;
-        instrument.band = priceBand(info.previousClose, info.bandPercent);
+        instrument.band = priceBand(info.previousClose, effectiveBandPercent(info));
         instrument.stats = MarketStats(info.previousClose);
         instruments_.emplace(info.symbol, std::move(instrument));
     }
@@ -263,7 +317,7 @@ std::size_t ExchangeService::endOfDayLocked() {
         instrument.stops.clear();
         instrument.info.previousClose = closes[symbol];
         instrument.info.referenceDate = today;
-        instrument.band = priceBand(closes[symbol], instrument.info.bandPercent);
+        instrument.band = priceBand(closes[symbol], effectiveBandPercent(instrument.info));
         instrument.stats.setPreviousClose(closes[symbol]);
     }
 
@@ -747,6 +801,10 @@ PlaceOrderResult ExchangeService::placeOrder(const PlaceOrderRequest& request) {
     std::lock_guard<std::mutex> lock(mutex_);
     endOfDayIfNeeded();
 
+    if (marketHaltedNow()) {
+        return reject("MARKET_HALTED", session().message);
+    }
+
     const SessionState state = session();
     if (!state.open) {
         return reject("MARKET_CLOSED", state.message);
@@ -760,6 +818,16 @@ PlaceOrderResult ExchangeService::placeOrder(const PlaceOrderRequest& request) {
 
     if (request.userId == 0) {
         return reject("INVALID_USER", "A user is required.");
+    }
+
+    if (auto blocked = tradingBlocked(request.userId, instrument, toCode(request.side))) {
+        return *blocked;
+    }
+
+    if (instrument.info.surveillanceStage == "asm2" &&
+        (request.type == OrderType::Market || request.type == OrderType::StopMarket)) {
+        return reject("LIMIT_ONLY",
+            request.symbol + " is under ASM stage 2: only limit orders are allowed.");
     }
 
     if (request.quantity <= 0 || request.quantity > config_.maximumQuantity) {
@@ -915,7 +983,15 @@ PlaceOrderResult ExchangeService::placeOrder(const PlaceOrderRequest& request) {
 CancelStatus ExchangeService::cancelOrder(UserId userId, std::uint64_t orderId, ExchangeOrder& cancelled) {
     std::lock_guard<std::mutex> lock(mutex_);
     endOfDayIfNeeded();
+    return cancelLocked(userId, orderId, "Cancelled by you", cancelled);
+}
 
+CancelStatus ExchangeService::cancelLocked(
+    UserId userId,
+    std::uint64_t orderId,
+    const std::string& reason,
+    ExchangeOrder& cancelled
+) {
     std::optional<ExchangeOrder> stored;
     {
         std::lock_guard<std::mutex> databaseLock(databaseMutex_);
@@ -946,7 +1022,7 @@ CancelStatus ExchangeService::cancelOrder(UserId userId, std::uint64_t orderId, 
 
     StepState step;
     step.orders.emplace(orderId, *stored);
-    releaseAndClose(step, step.orders.at(orderId), "cancelled", "Cancelled by you");
+    releaseAndClose(step, step.orders.at(orderId), "cancelled", reason);
 
     commit(instrument, step, bookBefore, stopsBefore);
     cancelled = step.orders.at(orderId);
@@ -987,6 +1063,10 @@ PlaceOrderResult ExchangeService::modifyOrder(const ModifyOrderRequest& request)
     std::lock_guard<std::mutex> lock(mutex_);
     endOfDayIfNeeded();
 
+    if (marketHaltedNow()) {
+        return reject("MARKET_HALTED", session().message);
+    }
+
     const SessionState state = session();
     if (!state.open) {
         return reject("MARKET_CLOSED", state.message);
@@ -1004,12 +1084,15 @@ PlaceOrderResult ExchangeService::modifyOrder(const ModifyOrderRequest& request)
     if (!isWorking(stored->status)) {
         return reject("NOT_WORKING", "This order is no longer open.");
     }
-
     const auto found = instruments_.find(stored->symbol);
     if (found == instruments_.end()) {
         return reject("NOT_FOUND", "Order was not found.");
     }
     Instrument& instrument = found->second;
+
+    if (auto blocked = tradingBlocked(request.userId, instrument, stored->side)) {
+        return *blocked;
+    }
 
     const bool pending = stored->status == "trigger_pending";
     const bool limitType = hasLimit(*stored);
@@ -1216,6 +1299,9 @@ std::size_t ExchangeService::simulateActivity() {
     auto chosen = instruments_.begin();
     std::advance(chosen, static_cast<long>(random_() % instruments_.size()));
     Instrument& instrument = chosen->second;
+    if (instrument.info.tradingHalted) {
+        return 0;
+    }
 
     // A random walk that leans back towards the previous close, so prices
     // wander but rarely run to the edge of the band.
@@ -1347,6 +1433,11 @@ std::optional<InstrumentQuote> ExchangeService::quote(const std::string& symbol)
     quote.sector = instrument.info.sector;
     quote.previousClose = instrument.info.previousClose;
     quote.band = instrument.band;
+    quote.surveillanceStage = instrument.info.surveillanceStage;
+    quote.surveillanceReason = instrument.info.surveillanceReason;
+    quote.halted = instrument.info.tradingHalted;
+    quote.haltReason = instrument.info.haltReason;
+    quote.tradingWindowClosed = instrument.info.tradingWindowClosed;
     quote.lastPrice = instrument.stats.lastPrice();
     quote.bestBid = instrument.book.bestBid();
     quote.bestAsk = instrument.book.bestAsk();
@@ -1392,6 +1483,324 @@ std::optional<Paise> ExchangeService::referencePrice(const std::string& symbol) 
         return std::nullopt;
     }
     return found->second.stats.lastPrice().value_or(found->second.info.previousClose);
+}
+
+// =====================================================
+// Market surveillance hooks (Milestone 35)
+// =====================================================
+
+bool ExchangeService::setSurveillanceStage(
+    const std::string& symbol,
+    const std::string& stage,
+    const std::string& reason,
+    std::optional<UserId> actorUserId
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const auto found = instruments_.find(symbol);
+    if (found == instruments_.end()) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        if (!database_.setSurveillanceStage(symbol, stage, reason, actorUserId)) {
+            return false;
+        }
+    }
+
+    Instrument& instrument = found->second;
+    instrument.info.surveillanceStage = stage;
+    instrument.info.surveillanceReason = stage == "none" ? "" : reason;
+    instrument.band = priceBand(instrument.info.previousClose, effectiveBandPercent(instrument.info));
+    return true;
+}
+
+std::string ExchangeService::surveillanceStage(const std::string& symbol) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = instruments_.find(symbol);
+    return found == instruments_.end() ? "" : found->second.info.surveillanceStage;
+}
+
+std::size_t ExchangeService::setTradingSuspended(
+    UserId userId,
+    bool suspended,
+    const std::string& reason,
+    std::optional<UserId> actorUserId,
+    bool& changed
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::vector<ExchangeOrder> working;
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        changed = database_.setTradingSuspension(userId, suspended, reason, actorUserId);
+        if (suspended) {
+            working = database_.loadUserOrders(userId, true, 500);
+        }
+    }
+
+    if (suspended) {
+        suspended_.insert(userId);
+    }
+    else {
+        suspended_.erase(userId);
+        return 0;
+    }
+
+    // A suspended account's open orders are cancelled, as a broker would.
+    std::size_t cancelledCount = 0;
+    for (const auto& order : working) {
+        ExchangeOrder cancelled;
+        if (cancelLocked(userId, order.orderId, "Cancelled: trading suspended by surveillance",
+                         cancelled) == CancelStatus::Cancelled) {
+            ++cancelledCount;
+        }
+    }
+    return cancelledCount;
+}
+
+bool ExchangeService::isSuspended(UserId userId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return suspended_.count(userId) != 0;
+}
+
+// =====================================================
+// Market integrity (Milestone 35)
+// =====================================================
+
+std::optional<PlaceOrderResult> ExchangeService::tradingBlocked(
+    UserId userId,
+    Instrument& instrument,
+    const std::string& side
+) {
+    if (suspended_.count(userId) != 0) {
+        return reject("TRADING_SUSPENDED",
+            "Your trading account is suspended by market surveillance. You can still cancel "
+            "orders and withdraw funds.");
+    }
+
+    const Timestamp current = now();
+
+    if (const auto found = killSwitches_.find(userId); found != killSwitches_.end()) {
+        if (current < found->second) {
+            return reject("KILL_SWITCH_ACTIVE",
+                "You turned on the kill switch. Trading is blocked until " +
+                istClock(found->second) + " (the next trading day).");
+        }
+        killSwitches_.erase(found);
+    }
+
+    if (config_.maximumOrdersPerSecond > 0) {
+        auto& times = orderTimes_[userId];
+        while (!times.empty() && current - times.front() >= std::chrono::seconds(1)) {
+            times.pop_front();
+        }
+        if (times.size() >= config_.maximumOrdersPerSecond) {
+            return reject("RATE_LIMITED",
+                "Too many orders: at most " + std::to_string(config_.maximumOrdersPerSecond) +
+                " orders per second. Try again in a moment.");
+        }
+        times.push_back(current);
+    }
+
+    if (instrument.info.tradingHalted) {
+        return reject("TRADING_HALTED",
+            "Trading in " + instrument.info.symbol + " is halted" +
+            (instrument.info.haltReason.empty() ? "." : ": " + instrument.info.haltReason + "."));
+    }
+
+    if (instrument.info.tradingWindowClosed) {
+        const auto found = insiders_.find(userId);
+        if (found != insiders_.end() && found->second.count(instrument.info.symbol) != 0) {
+            // Record the attempt for the surveillance desk.
+            database::NewSurveillanceAlert alert;
+            alert.dedupeKey = "insider:" + instrument.info.symbol + ":" + std::to_string(userId) + ":" +
+                              istDate(current);
+            alert.type = "insider_trading";
+            alert.symbol = instrument.info.symbol;
+            alert.userId = userId;
+            alert.score = 85;
+            alert.details = "Designated person (user " + std::to_string(userId) + ") tried to " + side +
+                            " " + instrument.info.symbol + " while its trading window is closed" +
+                            (instrument.info.tradingWindowReason.empty()
+                                 ? "." : " (" + instrument.info.tradingWindowReason + ").");
+            try {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+                database_.insertSurveillanceAlert(alert);
+            }
+            catch (const std::exception&) {
+                // The order is refused either way.
+            }
+
+            return reject("TRADING_WINDOW_CLOSED",
+                "You are a designated person for " + instrument.info.symbol +
+                " and its trading window is closed. Insiders may not trade until it reopens.");
+        }
+    }
+
+    return std::nullopt;
+}
+
+void ExchangeService::haltMarket(
+    Timestamp until,
+    const std::string& reason,
+    int circuitLevel,
+    std::optional<UserId> actorUserId
+) {
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        database_.insertMarketHalt(until, reason, circuitLevel, actorUserId);
+    }
+    std::lock_guard<std::mutex> haltLock(haltMutex_);
+    marketHalt_ = MarketHaltState{until, reason, circuitLevel};
+}
+
+bool ExchangeService::resumeMarket(std::optional<UserId> actorUserId, const std::string& reason) {
+    bool ended = false;
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        ended = database_.endMarketHalt(actorUserId, reason);
+    }
+    std::lock_guard<std::mutex> haltLock(haltMutex_);
+    const bool running = marketHalt_.has_value() && now() < marketHalt_->until;
+    marketHalt_.reset();
+    return ended || running;
+}
+
+std::optional<MarketHaltState> ExchangeService::marketHalt() const {
+    std::lock_guard<std::mutex> haltLock(haltMutex_);
+    if (marketHalt_.has_value() && now() < marketHalt_->until) {
+        return marketHalt_;
+    }
+    return std::nullopt;
+}
+
+bool ExchangeService::setInstrumentHalt(
+    const std::string& symbol,
+    bool halted,
+    const std::string& reason,
+    std::optional<UserId> actorUserId
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = instruments_.find(symbol);
+    if (found == instruments_.end()) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        if (!database_.setInstrumentHalt(symbol, halted, reason, actorUserId)) {
+            return false;
+        }
+    }
+    found->second.info.tradingHalted = halted;
+    found->second.info.haltReason = halted ? reason : "";
+    return true;
+}
+
+bool ExchangeService::setTradingWindow(
+    const std::string& symbol,
+    bool closed,
+    const std::string& reason,
+    std::optional<UserId> actorUserId
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = instruments_.find(symbol);
+    if (found == instruments_.end()) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        if (!database_.setTradingWindow(symbol, closed, reason, actorUserId)) {
+            return false;
+        }
+    }
+    found->second.info.tradingWindowClosed = closed;
+    found->second.info.tradingWindowReason = closed ? reason : "";
+    return true;
+}
+
+database::DesignatedPersonResult ExchangeService::addDesignatedPerson(
+    UserId userId,
+    const std::string& symbol,
+    const std::string& relation,
+    std::optional<UserId> actorUserId
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    database::DesignatedPersonResult result;
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        result = database_.addDesignatedPerson(userId, symbol, relation, actorUserId);
+    }
+    if (result == database::DesignatedPersonResult::Added) {
+        insiders_[userId].insert(symbol);
+    }
+    return result;
+}
+
+bool ExchangeService::removeDesignatedPerson(
+    UserId userId,
+    const std::string& symbol,
+    std::optional<UserId> actorUserId
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        removed = database_.removeDesignatedPerson(userId, symbol, actorUserId);
+    }
+    if (const auto found = insiders_.find(userId); found != insiders_.end()) {
+        found->second.erase(symbol);
+        if (found->second.empty()) {
+            insiders_.erase(found);
+        }
+    }
+    return removed;
+}
+
+std::size_t ExchangeService::activateKillSwitch(UserId userId, Timestamp& until, bool& alreadyActive) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const Timestamp current = now();
+
+    if (const auto found = killSwitches_.find(userId);
+        found != killSwitches_.end() && current < found->second) {
+        until = found->second;
+        alreadyActive = true;
+        return 0;
+    }
+    alreadyActive = false;
+
+    // Until the start of the next IST day.
+    const std::int64_t istMs = epochMs(current) + istOffsetMs;
+    const std::int64_t nextDay = (istMs / dayMs + 1) * dayMs - istOffsetMs;
+    until = Timestamp{std::chrono::milliseconds{nextDay}};
+
+    std::vector<ExchangeOrder> working;
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        database_.setKillSwitch(userId, until);
+        working = database_.loadUserOrders(userId, true, 500);
+    }
+    killSwitches_[userId] = until;
+
+    std::size_t cancelledCount = 0;
+    for (const auto& order : working) {
+        ExchangeOrder cancelled;
+        if (cancelLocked(userId, order.orderId, "Cancelled: kill switch", cancelled) ==
+            CancelStatus::Cancelled) {
+            ++cancelledCount;
+        }
+    }
+    return cancelledCount;
+}
+
+std::optional<Timestamp> ExchangeService::killSwitchUntil(UserId userId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = killSwitches_.find(userId);
+    if (found == killSwitches_.end() || now() >= found->second) {
+        return std::nullopt;
+    }
+    return found->second;
 }
 
 } // namespace finshield::exchange

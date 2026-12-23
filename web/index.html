@@ -176,6 +176,11 @@
                 Fraud Monitoring
             </a>
 
+            <a href="#market-surveillance" class="nav-item is-hidden" id="surveillanceNavItem">
+                <span class="nav-icon">◈</span>
+                Market Surveillance
+            </a>
+
             <a href="#scam-check" class="nav-item">
                 <span class="nav-icon">⚑</span>
                 Scam Check
@@ -570,8 +575,15 @@
                     <input id="fundsPin" type="password" inputmode="numeric" maxlength="6" placeholder="UPI PIN" aria-label="UPI PIN" autocomplete="off">
                     <button type="submit" class="secondary-button approve" data-direction="add">Add funds</button>
                     <button type="submit" class="secondary-button" data-direction="withdraw">Withdraw</button>
+                    <button type="button" id="killSwitchButton" class="secondary-button danger"
+                            title="Cancel all your open orders and stop trading until the next trading day">Kill switch</button>
                 </form>
                 <div id="fundsFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                <div id="tradingSuspendedNotice" class="account-alert frozen is-hidden" role="status">
+                    Your trading account is suspended by market surveillance. You can cancel orders and
+                    withdraw funds, but you cannot place new orders. Contact support for details.
+                </div>
+                <div id="killSwitchNotice" class="account-alert is-hidden" role="status"></div>
             </article>
 
             <div class="market-grid">
@@ -625,6 +637,7 @@
                     </div>
                     <div id="alertFeedback" class="form-feedback" role="status" aria-live="polite"></div>
                     <p id="instrumentStats" class="instrument-stats">—</p>
+                    <p id="instrumentAsm" class="account-alert is-hidden" role="status"></p>
                     <div id="candleChart" class="candle-chart" role="img" aria-label="One-minute price chart"></div>
 
                     <div class="depth-and-ticket">
@@ -816,6 +829,190 @@
                     <ul id="auditList" class="compact-list audit-list"></ul>
                 </article>
             </div>
+
+        </section>
+
+
+        <!-- Market Surveillance (Milestone 35, administrators only) -->
+        <section id="market-surveillance" class="fraud-section is-hidden">
+
+            <div class="fraud-header">
+                <div>
+                    <span class="section-eyebrow">MARKET SURVEILLANCE</span>
+                    <h2>Market Surveillance</h2>
+                    <p>Wash trades, circular trading, spoofing, order-to-trade ratio and pump-and-dump. Stocks under ASM get narrower price bands.</p>
+                </div>
+                <div class="surveillance-buttons">
+                    <button type="button" id="surveillanceScanButton" class="secondary-button approve">Run scan now</button>
+                    <button type="button" id="surveillanceRefreshButton" class="secondary-button">Refresh</button>
+                </div>
+            </div>
+
+            <div class="fraud-kpis">
+                <article class="metric-card"><span class="metric-label">Open alerts</span><h3 id="survOpen">—</h3><p id="survLast24">—</p></article>
+                <article class="metric-card"><span class="metric-label">Under investigation</span><h3 id="survInvestigating">—</h3><p>Being looked into</p></article>
+                <article class="metric-card"><span class="metric-label">Escalated</span><h3 id="survEscalated">—</h3><p>Reported to the exchange</p></article>
+                <article class="metric-card"><span class="metric-label">Stocks under ASM</span><h3 id="survAsm">—</h3><p>Narrower price bands</p></article>
+                <article class="metric-card"><span class="metric-label">Suspended traders</span><h3 id="survSuspended">—</h3><p id="survClosed">—</p></article>
+            </div>
+
+            <div id="surveillanceFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+            <div class="fraud-grid">
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">ACTIVE ALERTS</span>
+                        <h3>Alerts by pattern</h3>
+                    </div></div>
+                    <ul id="surveillanceByType" class="fraud-bars"></ul>
+                </article>
+
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">ADDITIONAL SURVEILLANCE MEASURE</span>
+                        <h3>ASM stocks</h3>
+                        <p>Stage 1: 5% band. Stage 2: 2% band, limit orders only.</p>
+                    </div></div>
+                    <form id="asmForm" class="freeze-form">
+                        <div class="ticket-row">
+                            <div class="form-group">
+                                <label for="asmSymbol">Symbol</label>
+                                <input id="asmSymbol" type="text" maxlength="16" placeholder="e.g. SBIN" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="asmStage">Stage</label>
+                                <select id="asmStage">
+                                    <option value="asm1">ASM stage 1</option>
+                                    <option value="asm2">ASM stage 2</option>
+                                    <option value="none">Remove from ASM</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label for="asmReason">Reason</label>
+                            <input id="asmReason" type="text" maxlength="200" placeholder="Unusual price movement">
+                        </div>
+                        <div class="freeze-actions">
+                            <button type="submit" class="secondary-button">Apply</button>
+                        </div>
+                    </form>
+                    <ul id="asmList" class="compact-list"></ul>
+                </article>
+            </div>
+
+            <article class="panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">CASES</span>
+                    <h3>Surveillance alerts</h3>
+                    <p>Newest first. Investigate, escalate to the exchange, or close with a note.</p>
+                </div></div>
+                <div class="watch-tabs" role="tablist" aria-label="Alert status">
+                    <button type="button" class="watch-tab surveillance-tab active" data-status="active">Active</button>
+                    <button type="button" class="watch-tab surveillance-tab" data-status="closed">Closed</button>
+                    <button type="button" class="watch-tab surveillance-tab" data-status="all">All</button>
+                </div>
+                <div id="surveillanceAlerts" class="case-list"></div>
+            </article>
+
+            <article class="panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">MARKET CONTROLS</span>
+                    <h3>Halts and insider trading</h3>
+                    <p>Halt a stock, or leave the symbol empty to halt the whole market. The circuit breaker halts the market by itself on a 10%, 15% or 20% index move.</p>
+                </div></div>
+                <div id="marketHaltBanner" class="account-alert frozen is-hidden" role="status"></div>
+
+                <div class="fraud-grid">
+                    <form id="haltForm" class="freeze-form">
+                        <h4>Trading halt</h4>
+                        <div class="ticket-row">
+                            <div class="form-group">
+                                <label for="haltSymbol">Symbol (empty = whole market)</label>
+                                <input id="haltSymbol" type="text" maxlength="16" placeholder="e.g. ITC">
+                            </div>
+                            <div class="form-group">
+                                <label for="haltMinutes">Minutes (whole market)</label>
+                                <input id="haltMinutes" type="text" inputmode="numeric" placeholder="45">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label for="haltReason">Reason</label>
+                            <input id="haltReason" type="text" maxlength="200" placeholder="Pending announcement">
+                        </div>
+                        <div class="freeze-actions">
+                            <button type="submit" class="secondary-button danger" data-action="halt">Halt</button>
+                            <button type="submit" class="secondary-button" data-action="resume">Resume</button>
+                        </div>
+                        <ul id="haltedList" class="compact-list"></ul>
+                    </form>
+
+                    <form id="windowForm" class="freeze-form">
+                        <h4>Insiders' trading window</h4>
+                        <div class="ticket-row">
+                            <div class="form-group">
+                                <label for="windowSymbol">Symbol</label>
+                                <input id="windowSymbol" type="text" maxlength="16" placeholder="e.g. INFY" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="windowReason">Reason</label>
+                                <input id="windowReason" type="text" maxlength="200" placeholder="Quarterly results">
+                            </div>
+                        </div>
+                        <div class="freeze-actions">
+                            <button type="submit" class="secondary-button danger" data-action="close">Close window</button>
+                            <button type="submit" class="secondary-button" data-action="open">Open window</button>
+                        </div>
+                        <ul id="windowList" class="compact-list"></ul>
+                    </form>
+                </div>
+
+                <form id="insiderForm" class="freeze-form">
+                    <h4>Designated persons</h4>
+                    <div class="ticket-row insider-row">
+                        <div class="form-group">
+                            <label for="insiderUserId">User ID</label>
+                            <input id="insiderUserId" type="text" inputmode="numeric" placeholder="e.g. 42" required>
+                        </div>
+                        <div class="form-group">
+                            <label for="insiderSymbol">Symbol</label>
+                            <input id="insiderSymbol" type="text" maxlength="16" placeholder="e.g. INFY" required>
+                        </div>
+                        <div class="form-group">
+                            <label for="insiderRelation">Relation</label>
+                            <input id="insiderRelation" type="text" maxlength="100" placeholder="Director" required>
+                        </div>
+                    </div>
+                    <div class="freeze-actions">
+                        <button type="submit" class="secondary-button">Add designated person</button>
+                    </div>
+                </form>
+                <ul id="insiderList" class="compact-list"></ul>
+            </article>
+
+            <article class="panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">TRADER CONTROLS</span>
+                    <h3>Suspend trading</h3>
+                    <p>A suspended trader's open orders are cancelled. They can still withdraw funds.</p>
+                </div></div>
+                <form id="suspendForm" class="freeze-form">
+                    <div class="ticket-row">
+                        <div class="form-group">
+                            <label for="suspendUserId">User ID</label>
+                            <input id="suspendUserId" type="text" inputmode="numeric" placeholder="e.g. 42" required>
+                        </div>
+                        <div class="form-group">
+                            <label for="suspendReason">Reason</label>
+                            <input id="suspendReason" type="text" maxlength="200" placeholder="Wash trading in SBIN">
+                        </div>
+                    </div>
+                    <div class="freeze-actions">
+                        <button type="submit" class="secondary-button danger" data-action="suspend">Suspend</button>
+                        <button type="submit" class="secondary-button" data-action="reinstate">Reinstate</button>
+                    </div>
+                </form>
+                <ul id="suspendedList" class="compact-list"></ul>
+            </article>
 
         </section>
 

@@ -1,10 +1,12 @@
 // Milestone 34: the exchange service against a real database - funds,
 // blocking, matching, settlement, charges, stop-loss, self-trade
 // prevention, recovery and end of day.
+// Milestone 35: ASM stages, trading suspension and the surveillance scan.
 
 #include "finshield/auth/user_repository.hpp"
 #include "finshield/database/database.hpp"
 #include "finshield/exchange/exchange_service.hpp"
+#include "finshield/surveillance/surveillance_service.hpp"
 
 #include <chrono>
 #include <functional>
@@ -50,8 +52,9 @@ TestUser makeUser(Database& database, auth::UserRepository& users, const std::st
     check(record.has_value(), "Test user was created.");
 
     database::PaymentAccount account;
+    // Linked to the user, so surveillance can map users to UPI accounts.
     check(database.createPaymentAccount(name + tag + "@test", "Exchange Tester", 50'000'000,
-                                        std::nullopt, account) ==
+                                        record->userId, account) ==
               database::CreateAccountResult::Created,
           "Payment account was created.");
 
@@ -67,8 +70,10 @@ struct Fixture {
 
     std::unique_ptr<ExchangeService> service(bool marketMaker,
                                              std::function<Timestamp()> clock = {},
-                                             SessionMode session = SessionMode::Always) {
+                                             SessionMode session = SessionMode::Always,
+                                             std::size_t ordersPerSecond = 0) {
         ExchangeConfig settings;
+        settings.maximumOrdersPerSecond = ordersPerSecond;
         settings.marketMaker = marketMaker;
         settings.session = session;
         settings.clock = std::move(clock);
@@ -126,6 +131,7 @@ int main() {
         const TestUser bob = makeUser(f.database, f.users, "bob");
 
         // Start from a clean book: expire anything earlier runs left.
+        f.database.setSurveillanceStage(symbol, "none", "test reset", std::nullopt);
         f.service(false)->runEndOfDay();
 
         std::unique_ptr<ExchangeService> market;
@@ -443,6 +449,215 @@ int main() {
 
             const auto mismatches = f.database.reconcileLedger();
             check(mismatches.empty(), "Payment ledger still balances.");
+        }},
+
+        {"ASM narrows the band; stage 2 is limit-only", [&] {
+            const Paise close = market->quote(symbol)->previousClose;
+            check(market->quote(symbol)->band.upper >= close + close / 10 - tickSizePaise,
+                  "Normal 10% band.");
+
+            check(market->setSurveillanceStage(symbol, "asm1", "test", std::nullopt), "ASM 1 set.");
+            auto quote = market->quote(symbol);
+            check(quote->surveillanceStage == "asm1", "Stage shown on the quote.");
+            check(quote->band.upper <= close + close / 20 && quote->band.lower >= close - close / 20,
+                  "ASM 1 band is 5%.");
+
+            PlaceOrderRequest outside = limitOrder(alice.userId, Side::Buy, 1, quote->band.upper + tickSizePaise);
+            check(market->placeOrder(outside).code == "PRICE_OUT_OF_BAND", "Price outside the 5% band rejected.");
+
+            check(market->setSurveillanceStage(symbol, "asm2", "test", std::nullopt), "ASM 2 set.");
+            check(market->quote(symbol)->band.upper <= close + close / 50, "ASM 2 band is 2%.");
+
+            PlaceOrderRequest marketBuy = limitOrder(alice.userId, Side::Buy, 1, 0);
+            marketBuy.type = OrderType::Market;
+            marketBuy.limitPrice.reset();
+            check(market->placeOrder(marketBuy).code == "LIMIT_ONLY", "Market orders rejected under ASM 2.");
+
+            // The stage is saved: a restarted service keeps it.
+            auto restarted = f.service(false);
+            check(restarted->surveillanceStage(symbol) == "asm2", "Stage survives a restart.");
+
+            check(market->setSurveillanceStage(symbol, "none", "review done", std::nullopt), "ASM removed.");
+            check(market->quote(symbol)->band.upper >= close + close / 10 - tickSizePaise, "Band back to 10%.");
+            check(!market->setSurveillanceStage("NOSUCH", "asm1", "", std::nullopt), "Unknown symbol.");
+        }},
+
+        {"Suspension cancels open orders and blocks new ones", [&] {
+            const Paise close = market->quote(symbol)->previousClose;
+            const auto resting = market->placeOrder(limitOrder(alice.userId, Side::Buy, 1, close - 20 * tickSizePaise));
+            check(resting.status == PlaceStatus::Accepted && resting.order.status == "open", "Order rests.");
+
+            bool changed = false;
+            const auto cancelled = market->setTradingSuspended(alice.userId, true, "test", std::nullopt, changed);
+            check(changed && cancelled >= 1, "Suspended; open order cancelled.");
+            check(f.database.findExchangeOrder(resting.order.orderId)->status == "cancelled", "Order is cancelled.");
+            check(f.cash(alice.userId).blocked == 0, "Blocked funds released.");
+
+            check(market->placeOrder(limitOrder(alice.userId, Side::Buy, 1, close)).code == "TRADING_SUSPENDED",
+                  "New orders rejected.");
+            check(f.service(false)->isSuspended(alice.userId), "Suspension survives a restart.");
+
+            market->setTradingSuspended(alice.userId, true, "again", std::nullopt, changed);
+            check(!changed, "Already suspended.");
+
+            market->setTradingSuspended(alice.userId, false, "cleared", std::nullopt, changed);
+            check(changed && !market->isSuspended(alice.userId), "Suspension lifted.");
+            const auto again = market->placeOrder(limitOrder(alice.userId, Side::Buy, 1, close - 20 * tickSizePaise));
+            check(again.status == PlaceStatus::Accepted, "Trading again.");
+            ExchangeOrder done;
+            check(market->cancelOrder(alice.userId, again.order.orderId, done) == CancelStatus::Cancelled, "Cancelled.");
+        }},
+
+        {"Stock halt and market-wide halt", [&] {
+            const Paise close = market->quote(symbol)->previousClose;
+            check(market->setInstrumentHalt(symbol, true, "pending news", std::nullopt), "Stock halted.");
+            check(market->quote(symbol)->halted, "Quote shows the halt.");
+            check(market->placeOrder(limitOrder(alice.userId, Side::Buy, 1, close)).code == "TRADING_HALTED",
+                  "Orders in a halted stock rejected.");
+            check(f.service(false)->quote(symbol)->halted, "Halt survives a restart.");
+            check(market->setInstrumentHalt(symbol, false, "news out", std::nullopt), "Stock resumed.");
+            check(!market->quote(symbol)->halted, "Quote cleared.");
+
+            market->haltMarket(std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now()) +
+                                   std::chrono::minutes(45),
+                               "test circuit breaker", 0, std::nullopt);
+            check(!market->session().open && market->session().label == "Halted", "Session halted.");
+            check(market->placeOrder(limitOrder(alice.userId, Side::Buy, 1, close)).code == "MARKET_HALTED",
+                  "Market-wide halt rejects orders.");
+            check(market->simulateActivity() == 0, "No simulated trading during a halt.");
+            check(f.service(false)->marketHalt().has_value(), "Market halt survives a restart.");
+            check(market->resumeMarket(std::nullopt, "test over"), "Market resumed.");
+            check(!market->marketHalt().has_value() && !market->resumeMarket(std::nullopt, "again"),
+                  "Nothing to resume.");
+        }},
+
+        {"Insider trading window", [&] {
+            const Paise close = market->quote(symbol)->previousClose;
+            check(market->addDesignatedPerson(bob.userId, symbol, "Director", std::nullopt) ==
+                      database::DesignatedPersonResult::Added, "Bob is a designated person.");
+            check(market->addDesignatedPerson(bob.userId, symbol, "Director", std::nullopt) ==
+                      database::DesignatedPersonResult::AlreadyDesignated, "Only once.");
+            check(market->addDesignatedPerson(bob.userId, "NOSUCH", "Director", std::nullopt) ==
+                      database::DesignatedPersonResult::UnknownSymbol, "Unknown symbol.");
+
+            check(market->setTradingWindow(symbol, true, "Quarterly results", std::nullopt), "Window closed.");
+            const auto refused = market->placeOrder(limitOrder(bob.userId, Side::Buy, 1, close - 20 * tickSizePaise));
+            check(refused.code == "TRADING_WINDOW_CLOSED", "Insider refused.");
+
+            bool alertRaised = false;
+            for (const auto& alert : f.database.loadSurveillanceAlerts("active", bob.userId, 20)) {
+                alertRaised = alertRaised || (alert.type == "insider_trading" && alert.symbol == symbol);
+            }
+            check(alertRaised, "Insider trading alert raised.");
+
+            const auto other = market->placeOrder(limitOrder(alice.userId, Side::Buy, 1, close - 20 * tickSizePaise));
+            check(other.status == PlaceStatus::Accepted, "Others still trade.");
+            ExchangeOrder done;
+            market->cancelOrder(alice.userId, other.order.orderId, done);
+
+            check(f.service(false)->placeOrder(limitOrder(bob.userId, Side::Buy, 1, close)).code ==
+                      "TRADING_WINDOW_CLOSED", "Window and insiders survive a restart.");
+
+            check(market->setTradingWindow(symbol, false, "", std::nullopt), "Window opened.");
+            const auto allowed = market->placeOrder(limitOrder(bob.userId, Side::Buy, 1, close - 20 * tickSizePaise));
+            check(allowed.status == PlaceStatus::Accepted, "Insider trades when the window is open.");
+            market->cancelOrder(bob.userId, allowed.order.orderId, done);
+            check(market->removeDesignatedPerson(bob.userId, symbol, std::nullopt), "Removed.");
+
+            for (const auto& alert : f.database.loadSurveillanceAlerts("active", bob.userId, 20)) {
+                database::SurveillanceAlert updated;
+                f.database.updateSurveillanceAlert(alert.alertId, "closed", std::nullopt, "test", updated);
+            }
+        }},
+
+        {"Order-rate limit", [&] {
+            auto throttled = f.service(false, {}, SessionMode::Always, 3);
+            const Paise close = throttled->quote(symbol)->previousClose;
+            std::vector<std::uint64_t> placed;
+            std::string lastCode;
+            for (int index = 0; index < 4; ++index) {
+                const auto result = throttled->placeOrder(limitOrder(alice.userId, Side::Buy, 1, close - 20 * tickSizePaise));
+                if (result.status == PlaceStatus::Accepted) {
+                    placed.push_back(result.order.orderId);
+                }
+                lastCode = result.code;
+            }
+            check(placed.size() == 3 && lastCode == "RATE_LIMITED", "Fourth order in a second refused.");
+            for (const auto id : placed) {
+                ExchangeOrder done;
+                throttled->cancelOrder(alice.userId, id, done);
+            }
+            market->recover();
+        }},
+
+        {"Kill switch", [&] {
+            auto fresh = makeUser(f.database, f.users, "kill");
+            check(market->transferFunds(fresh.userId, fresh.paymentAccountId, 2'000'000, true) == FundsStatus::Done,
+                  "Funds added.");
+            const Paise close = market->quote(symbol)->previousClose;
+            const auto resting = market->placeOrder(limitOrder(fresh.userId, Side::Buy, 1, close - 20 * tickSizePaise));
+            check(resting.order.status == "open", "Order rests.");
+
+            Timestamp until{};
+            bool already = true;
+            check(market->activateKillSwitch(fresh.userId, until, already) == 1 && !already, "Kill switch cancels.");
+            check(until > std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now()), "Until the next day.");
+            check(market->placeOrder(limitOrder(fresh.userId, Side::Buy, 1, close)).code == "KILL_SWITCH_ACTIVE",
+                  "Trading blocked.");
+            check(f.service(false)->killSwitchUntil(fresh.userId).has_value(), "Survives a restart.");
+            market->activateKillSwitch(fresh.userId, until, already);
+            check(already, "Already on.");
+        }},
+
+        {"Surveillance scan: wash trade between linked accounts", [&] {
+            // Alice and Bob traded INFY with each other earlier. Say their
+            // UPI accounts share a device.
+            const auto linked = [&](AccountId a, AccountId b) {
+                return (a == alice.paymentAccountId && b == bob.paymentAccountId) ||
+                       (a == bob.paymentAccountId && b == alice.paymentAccountId);
+            };
+
+            surveillance::AsmConfig asmConfig;
+            asmConfig.stage1Alerts = 1;
+            asmConfig.stage1DayMove = 10.0;   // only the alert rule in this test
+            surveillance::SurveillanceService scanner(
+                f.database, f.databaseMutex, *market, linked, {}, asmConfig);
+
+            const auto first = scanner.scan();
+            check(first.tradesScanned > 0 && first.findings > 0, "Trades scanned.");
+
+            bool washFound = false;
+            for (const auto id : first.newAlertIds) {
+                const auto alert = f.database.findSurveillanceAlert(id);
+                if (alert && alert->type == "wash_trade" && alert->symbol == symbol) {
+                    washFound = alert->status == "open" &&
+                        ((alert->userId == alice.userId && alert->relatedUsers == std::to_string(bob.userId)) ||
+                         (alert->userId == bob.userId && alert->relatedUsers == std::to_string(alice.userId)));
+                }
+            }
+            check(washFound, "Wash trade alert stored.");
+
+            bool asmApplied = false;
+            for (const auto& change : first.stageChanges) {
+                asmApplied = asmApplied || (change.symbol == symbol && change.stage == "asm1");
+            }
+            check(asmApplied && market->surveillanceStage(symbol) == "asm1", "Stock moved to ASM 1 automatically.");
+
+            const auto second = scanner.scan();
+            check(second.newAlertIds.empty(), "A second scan stores nothing new.");
+
+            // Close our alerts and restore every stage the scan changed.
+            for (const auto id : first.newAlertIds) {
+                database::SurveillanceAlert updated;
+                check(f.database.updateSurveillanceAlert(id, "closed", std::nullopt, "test", updated) ==
+                          database::SurveillanceUpdateResult::Done, "Alert closed.");
+                check(f.database.updateSurveillanceAlert(id, "investigating", std::nullopt, "", updated) ==
+                          database::SurveillanceUpdateResult::AlreadyClosed, "Closed alerts stay closed.");
+            }
+            for (const auto& change : first.stageChanges) {
+                market->setSurveillanceStage(change.symbol, "none", "test reset", std::nullopt);
+            }
+            check(f.database.loadSurveillanceDashboard().closed >= first.newAlertIds.size(), "Dashboard counts.");
         }}
         };
 

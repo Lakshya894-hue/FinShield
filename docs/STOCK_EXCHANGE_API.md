@@ -1,6 +1,6 @@
 # Stock Exchange (Milestone 34)
 
-FinShield now runs a simulated stock exchange for equity delivery, modelled on NSE's cash market. Users move money from their UPI account into a trading account, buy and sell 39 stocks through an order book, and see holdings, P&L and contract-note charges, indices, movers, a personal watchlist and price alerts. **Prices are simulated, not live market data.**
+FinShield now runs a simulated stock exchange for equity delivery, modelled on NSE's cash market. Users move money from their UPI account into a trading account, buy and sell 87 stocks through an order book, and see holdings, P&L and contract-note charges, indices, movers, a personal watchlist and price alerts. **Prices are simulated, not live market data.**
 
 ## What is modelled on the real market
 
@@ -23,7 +23,7 @@ FinShield now runs a simulated stock exchange for equity delivery, modelled on N
 | Market depth | Top 5 price levels on each side, with quantity and number of orders |
 | Liquidity | A simulated market maker quotes 5 levels on each side, 0.05% apart, around the last price |
 | Live market | Simulated traders send a small market order every 3 seconds, so prices, charts, stop-losses and alerts move (a random walk that leans back towards the previous close) |
-| 39 stocks in 11 sectors | Banking, IT, Energy, FMCG, Automobile, Pharma, Metals & Mining, Infrastructure, Consumer, Financial Services, Telecom |
+| 87 stocks in 11 sectors (39 from migration 008, 48 more from 009) | Banking, IT, Energy, FMCG, Automobile, Pharma, Metals & Mining, Infrastructure, Consumer, Financial Services, Telecom |
 | Indices | FINSHIELD (all stocks) and one index per sector, equal-weighted, base 10,000 |
 | Order modification | Change quantity, price or trigger. Lowering only the quantity keeps time priority; a new price or a larger quantity goes to the back of the queue, and a price that crosses the book trades at once |
 | Circuit flag | A stock whose last price is at its band limit is marked upper (UC) or lower (LC) circuit |
@@ -93,7 +93,7 @@ All need a signed-in user. Money is in paise, as strings.
 
 `orderType` is `limit`, `market`, `stop_limit` or `stop_market`. Limit types need `limitPricePaise`; stop types need `triggerPricePaise`. A buy stop's trigger must be above the last price and a sell stop's below it. `clientOrderId` (8–64 letters, digits, `-`, `_`) makes the request safe to retry: the same ID returns the original order with HTTP 200.
 
-Responses: **201** with `order` and the `trades` it made; **200** for a duplicate; **422** with a `code` (`INSUFFICIENT_FUNDS`, `INSUFFICIENT_HOLDINGS`, `INVALID_TICK`, `PRICE_OUT_OF_BAND`, `INVALID_PRICE`, `INVALID_TRIGGER`, `INVALID_QUANTITY`, `ORDER_TOO_LARGE`); **409** `MARKET_CLOSED`; **404** `UNKNOWN_SYMBOL`.
+Responses: **201** with `order` and the `trades` it made; **200** for a duplicate; **422** with a `code` (`INSUFFICIENT_FUNDS`, `INSUFFICIENT_HOLDINGS`, `INVALID_TICK`, `PRICE_OUT_OF_BAND`, `INVALID_PRICE`, `INVALID_TRIGGER`, `INVALID_QUANTITY`, `ORDER_TOO_LARGE`, and from Milestone 35 `LIMIT_ONLY` for a market order on an ASM stage 2 stock); **409** `MARKET_CLOSED`; **404** `UNKNOWN_SYMBOL`; **403** `TRADING_SUSPENDED`, `KILL_SWITCH_ACTIVE` or `TRADING_WINDOW_CLOSED`, **409** `MARKET_HALTED` or `TRADING_HALTED`, and **429** `RATE_LIMITED` (all Milestone 35).
 
 Order statuses: `trigger_pending`, `open`, `partially_filled`, `filled`, `cancelled` (with `statusReason`, e.g. self-trade prevented, IOC, expired at end of day).
 
@@ -105,7 +105,7 @@ Order statuses: `trigger_pending`, `open`, `partially_filled`, `filled`, `cancel
 | `FINSHIELD_MARKET_MAKER=off` | No simulated market maker; its resting orders are withdrawn at startup. |
 | `FINSHIELD_MARKET_SIMULATION=off` or `1`–`60` | Turn simulated trading off, or set its interval in seconds (default 3). Off when the market maker is off. The integration test turns it off. |
 
-Instrument quotes also carry `sector` and, when the band limit is hit, `circuit` (`upper` / `lower`). The instrument detail adds `totalBidQuantity` and `totalAskQuantity`. Holdings add `sector` and `dayPnlPaise`; the trading account adds `dayPnlPaise`.
+Instrument quotes also carry `sector` and, when the band limit is hit, `circuit` (`upper` / `lower`). The instrument detail adds `totalBidQuantity` and `totalAskQuantity`. Holdings add `sector` and `dayPnlPaise`; the trading account adds `dayPnlPaise`. From Milestone 35, quotes carry `surveillanceStage` (`none`, `asm1`, `asm2`) and `surveillanceReason`, and the trading account carries `suspended`. See `MARKET_SURVEILLANCE_API.md`.
 
 Simulated orders and trades are stored like any others (with no user), so the database grows by roughly one order and a few trades every interval while the API runs.
 

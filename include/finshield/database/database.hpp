@@ -8,6 +8,7 @@
 #include "finshield/fraud/fraud_detection.hpp"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -279,6 +280,97 @@ struct Instrument {
     std::string referenceDate;   // YYYY-MM-DD, empty if never set
     std::string sector;
     Paise basePrice = 0;         // index base (counts as 100)
+    // Additional Surveillance Measure stage (Milestone 35):
+    // "none", "asm1" (5% band) or "asm2" (2% band, limit orders only).
+    std::string surveillanceStage = "none";
+    std::string surveillanceReason;
+    // Trading halt and insiders' trading window (Milestone 35).
+    bool tradingHalted = false;
+    std::string haltReason;
+    bool tradingWindowClosed = false;
+    std::string tradingWindowReason;
+};
+
+struct DesignatedPerson {
+    std::uint64_t userId = 0;
+    std::string username;
+    std::string symbol;
+    std::string relation;
+    Timestamp createdAt{};
+};
+
+enum class DesignatedPersonResult {
+    Added,
+    AlreadyDesignated,
+    UnknownUser,
+    UnknownSymbol
+};
+
+struct MarketHalt {
+    std::uint64_t haltId = 0;
+    std::string reason;
+    int circuitLevel = 0;
+    Timestamp startsAt{};
+    Timestamp endsAt{};
+};
+
+struct DailyVolume {
+    std::string symbol;
+    std::string day;          // IST date
+    std::int64_t quantity = 0;
+};
+
+// ---------------- Market surveillance (Milestone 35) ----------------
+
+struct NewSurveillanceAlert {
+    std::string dedupeKey;
+    std::string type;                     // wash_trade, circular_trading, ...
+    std::string symbol;                   // empty for account-wide alerts
+    std::optional<std::uint64_t> userId;
+    std::string relatedUsers;             // comma separated
+    int score = 0;
+    std::string details;
+};
+
+struct SurveillanceAlert {
+    std::uint64_t alertId = 0;
+    std::string type;
+    std::string symbol;
+    std::optional<std::uint64_t> userId;
+    std::string username;
+    std::string relatedUsers;
+    int score = 0;
+    std::string details;
+    std::string status;                   // open, investigating, escalated, closed
+    Timestamp createdAt{};
+    Timestamp updatedAt{};
+    std::optional<std::uint64_t> resolvedByUserId;
+    std::string resolutionNote;
+};
+
+enum class SurveillanceUpdateResult {
+    Done,
+    NotFound,
+    AlreadyClosed
+};
+
+struct TradingSuspension {
+    std::uint64_t userId = 0;
+    std::string username;
+    std::string reason;
+    Timestamp since{};
+};
+
+struct SurveillanceDashboard {
+    std::size_t open = 0;
+    std::size_t investigating = 0;
+    std::size_t escalated = 0;
+    std::size_t closed = 0;
+    std::size_t last24Hours = 0;
+    // Alerts not closed, by type.
+    std::map<std::string, std::size_t> activeByType;
+    std::size_t asmStocks = 0;
+    std::size_t suspendedAccounts = 0;
 };
 
 struct PriceAlert {
@@ -709,6 +801,92 @@ public:
     // Returns false if no active alert with that ID belongs to the user.
     bool cancelPriceAlert(std::uint64_t userId, std::uint64_t alertId);
     void markAlertsTriggered(const std::vector<std::uint64_t>& alertIds, Paise price);
+
+    // ---------------- Market surveillance (Milestone 35) ----------------
+
+    // Customer orders (not the market maker's) created at or after `since`.
+    std::vector<ExchangeOrder> loadUserOrdersSince(Timestamp since) const;
+
+    // Stores the alert unless one with the same dedupe key exists.
+    // Returns the new alert's ID, or nothing if it was a duplicate.
+    std::optional<std::uint64_t> insertSurveillanceAlert(const NewSurveillanceAlert& alert);
+
+    // status: "" = all, "active" = not closed, or one status.
+    std::vector<SurveillanceAlert> loadSurveillanceAlerts(
+        const std::string& status, std::optional<std::uint64_t> userId, std::size_t limit) const;
+
+    std::optional<SurveillanceAlert> findSurveillanceAlert(std::uint64_t alertId) const;
+
+    // Move an alert to investigating, escalated or closed (with a note).
+    SurveillanceUpdateResult updateSurveillanceAlert(
+        std::uint64_t alertId,
+        const std::string& status,
+        std::optional<std::uint64_t> actorUserId,
+        const std::string& note,
+        SurveillanceAlert& updated
+    );
+
+    // Alerts that are not closed, per symbol, created at or after `since`.
+    std::map<std::string, std::size_t> countActiveSurveillanceAlertsBySymbol(Timestamp since) const;
+
+    // Set a stock's ASM stage ("none", "asm1", "asm2"). Returns false if
+    // the symbol is unknown. actorUserId is empty for automatic changes.
+    bool setSurveillanceStage(
+        const std::string& symbol,
+        const std::string& stage,
+        const std::string& reason,
+        std::optional<std::uint64_t> actorUserId
+    );
+
+    // Suspend (or lift the suspension of) a user's trading. Returns false
+    // if nothing changed. Throws std::out_of_range for an unknown user.
+    bool setTradingSuspension(
+        std::uint64_t userId,
+        bool suspended,
+        const std::string& reason,
+        std::optional<std::uint64_t> actorUserId
+    );
+
+    std::vector<TradingSuspension> loadTradingSuspensions() const;
+
+    // user ID -> linked UPI payment account, for every user that has one.
+    std::map<std::uint64_t, AccountId> loadUserPaymentAccounts() const;
+
+    SurveillanceDashboard loadSurveillanceDashboard() const;
+
+    // ---------------- Market integrity (Milestone 35) ----------------
+
+    // Halt or resume one stock. Returns false for an unknown symbol.
+    bool setInstrumentHalt(const std::string& symbol, bool halted, const std::string& reason,
+                           std::optional<std::uint64_t> actorUserId);
+
+    // Close or open a stock's trading window for its designated persons.
+    bool setTradingWindow(const std::string& symbol, bool closed, const std::string& reason,
+                          std::optional<std::uint64_t> actorUserId);
+
+    DesignatedPersonResult addDesignatedPerson(std::uint64_t userId, const std::string& symbol,
+                                               const std::string& relation,
+                                               std::optional<std::uint64_t> actorUserId);
+    bool removeDesignatedPerson(std::uint64_t userId, const std::string& symbol,
+                                std::optional<std::uint64_t> actorUserId);
+    std::vector<DesignatedPerson> loadDesignatedPersons() const;
+
+    // Market-wide halts.
+    std::uint64_t insertMarketHalt(Timestamp endsAt, const std::string& reason, int circuitLevel,
+                                   std::optional<std::uint64_t> actorUserId);
+    // End the running halt now. Returns false if none is running.
+    bool endMarketHalt(std::optional<std::uint64_t> actorUserId, const std::string& reason);
+    std::optional<MarketHalt> loadActiveMarketHalt() const;
+    // Highest circuit-breaker level triggered at or after `since` (0 if none).
+    int highestCircuitLevelSince(Timestamp since) const;
+
+    // Kill switch: block the user's trading until `until`.
+    void setKillSwitch(std::uint64_t userId, Timestamp until);
+    // Users whose kill switch is still on: user ID -> until.
+    std::map<std::uint64_t, Timestamp> loadActiveKillSwitches() const;
+
+    // Traded quantity per stock per IST day, for trades at or after `since`.
+    std::vector<DailyVolume> loadDailyVolumes(Timestamp since) const;
 
 private:
 

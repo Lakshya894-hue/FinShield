@@ -199,6 +199,27 @@ else()
 endif()
 
 # ==============================
+# Market Surveillance Library (Milestone 35)
+# ==============================
+
+add_library(finshield_surveillance STATIC
+    modules/surveillance/surveillance.cpp
+)
+
+target_include_directories(finshield_surveillance
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+)
+
+if(MSVC)
+    target_compile_options(finshield_surveillance PRIVATE /W4)
+else()
+    target_compile_options(finshield_surveillance
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+# ==============================
 # Scam Message Detection Library (Milestone 32)
 # ==============================
 
@@ -256,6 +277,7 @@ endif()
 
 add_library(finshield_exchange STATIC
     modules/exchange/exchange_service.cpp
+    modules/surveillance/surveillance_service.cpp
 )
 
 target_include_directories(finshield_exchange
@@ -266,6 +288,7 @@ target_include_directories(finshield_exchange
 target_link_libraries(finshield_exchange
     PUBLIC
         finshield_exchange_core
+        finshield_surveillance
         finshield_database
 )
 
@@ -1068,6 +1091,27 @@ endif()
 add_test(
     NAME OrderBookTests
     COMMAND order_book_test
+)
+
+add_executable(surveillance_test
+    tests/surveillance_test.cpp
+)
+
+target_link_libraries(surveillance_test
+    PRIVATE finshield_surveillance
+)
+
+if(MSVC)
+    target_compile_options(surveillance_test PRIVATE /W4)
+else()
+    target_compile_options(surveillance_test
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+add_test(
+    NAME SurveillanceTests
+    COMMAND surveillance_test
 )
 
     # ==============================

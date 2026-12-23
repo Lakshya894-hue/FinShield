@@ -22,11 +22,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -58,6 +60,16 @@ struct ExchangeConfig {
     Paise maximumOrderValue = 1'000'000'000;
     // Clock, replaceable in tests.
     std::function<Timestamp()> clock;
+    // Most orders (new or modified) one user may send in one second, like
+    // a broker's order-rate limit. 0 means no limit.
+    std::size_t maximumOrdersPerSecond = 0;
+};
+
+// A market-wide trading halt (Milestone 35).
+struct MarketHaltState {
+    Timestamp until{};
+    std::string reason;
+    int circuitLevel = 0;      // 10, 15 or 20 for a circuit breaker
 };
 
 struct PlaceOrderRequest {
@@ -109,6 +121,13 @@ struct InstrumentQuote {
     Paise turnover = 0;
     std::optional<Paise> bestBid;
     std::optional<Paise> bestAsk;
+    // ASM stage: "none", "asm1" or "asm2" (Milestone 35).
+    std::string surveillanceStage = "none";
+    std::string surveillanceReason;
+    // Trading halt and insiders' trading window (Milestone 35).
+    bool halted = false;
+    std::string haltReason;
+    bool tradingWindowClosed = false;
 };
 
 // An equal-weighted index: 10,000 x the average of price / base price over
@@ -202,6 +221,54 @@ public:
     // Last traded price, else the previous close.
     std::optional<Paise> referencePrice(const std::string& symbol);
 
+    // ---------------- Market surveillance (Milestone 35) ----------------
+
+    // Put a stock under ASM ("asm1": 5% band; "asm2": 2% band and limit
+    // orders only) or take it off ("none"). Saved to the database; the new
+    // band applies to new orders at once. Returns false for an unknown symbol.
+    bool setSurveillanceStage(const std::string& symbol, const std::string& stage,
+                              const std::string& reason, std::optional<UserId> actorUserId);
+
+    std::string surveillanceStage(const std::string& symbol);
+
+    // Suspend a user's trading (their open orders are cancelled) or lift
+    // the suspension. `changed` is false if nothing changed. Returns the
+    // number of orders cancelled.
+    std::size_t setTradingSuspended(UserId userId, bool suspended, const std::string& reason,
+                                    std::optional<UserId> actorUserId, bool& changed);
+
+    bool isSuspended(UserId userId);
+
+    // ---------------- Market integrity (Milestone 35) ----------------
+
+    // Market-wide halt (circuit breaker or administrator). While it runs
+    // no orders are accepted (MARKET_HALTED) and the session shows Halted.
+    void haltMarket(Timestamp until, const std::string& reason, int circuitLevel,
+                    std::optional<UserId> actorUserId);
+    // Returns false if the market was not halted.
+    bool resumeMarket(std::optional<UserId> actorUserId, const std::string& reason);
+    std::optional<MarketHaltState> marketHalt() const;
+
+    // Halt or resume one stock (TRADING_HALTED). False for an unknown symbol.
+    bool setInstrumentHalt(const std::string& symbol, bool halted, const std::string& reason,
+                           std::optional<UserId> actorUserId);
+
+    // Insider trading controls: designated persons may not trade a stock
+    // while its trading window is closed (TRADING_WINDOW_CLOSED); each
+    // attempt raises an insider_trading surveillance alert.
+    bool setTradingWindow(const std::string& symbol, bool closed, const std::string& reason,
+                          std::optional<UserId> actorUserId);
+    database::DesignatedPersonResult addDesignatedPerson(UserId userId, const std::string& symbol,
+                                                         const std::string& relation,
+                                                         std::optional<UserId> actorUserId);
+    bool removeDesignatedPerson(UserId userId, const std::string& symbol,
+                                std::optional<UserId> actorUserId);
+
+    // Kill switch: cancel all the user's open orders and block their
+    // trading until the next IST day. Returns the orders cancelled.
+    std::size_t activateKillSwitch(UserId userId, Timestamp& until, bool& alreadyActive);
+    std::optional<Timestamp> killSwitchUntil(UserId userId);
+
 private:
     struct Instrument {
         database::Instrument info;
@@ -254,6 +321,16 @@ private:
 
     PlaceOrderResult reject(const std::string& code, const std::string& message) const;
 
+    // Checks shared by placing and modifying an order: suspension, kill
+    // switch, order-rate limit, stock halt and insiders' trading window.
+    std::optional<PlaceOrderResult> tradingBlocked(UserId userId, Instrument& instrument,
+                                                   const std::string& side);
+    bool marketHaltedNow() const;
+
+    // cancelOrder without taking the lock.
+    CancelStatus cancelLocked(UserId userId, std::uint64_t orderId,
+                              const std::string& reason, database::ExchangeOrder& cancelled);
+
     Paise reservationPrice(const Instrument& instrument, const database::ExchangeOrder& order) const;
 
     database::Database& database_;
@@ -265,6 +342,17 @@ private:
     std::mt19937 random_{std::random_device{}()};
     std::map<std::string, Instrument> instruments_;
     std::string currentDay_;
+    // Users whose trading is suspended by surveillance.
+    std::set<UserId> suspended_;
+    // Designated persons: user -> stocks they are insiders of.
+    std::map<UserId, std::set<std::string>> insiders_;
+    // Kill switches: user -> blocked until.
+    std::map<UserId, Timestamp> killSwitches_;
+    // Recent order times per user, for the order-rate limit.
+    std::map<UserId, std::deque<Timestamp>> orderTimes_;
+    // Market-wide halt; read by session(), so it has its own lock.
+    mutable std::mutex haltMutex_;
+    std::optional<MarketHaltState> marketHalt_;
 };
 
 const char* toCode(Side side) noexcept;

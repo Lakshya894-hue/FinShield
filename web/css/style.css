@@ -2633,7 +2633,7 @@ tbody tr:last-child td {
 
 .funds-form {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 120px auto auto;
+    grid-template-columns: minmax(0, 1fr) 120px auto auto auto;
     gap: 8px;
 }
 
@@ -3146,4 +3146,83 @@ tbody tr:last-child td {
     .alert-form {
         flex-wrap: wrap;
     }
+}
+
+/* =============================================
+   Market Surveillance (Milestone 35)
+   ============================================= */
+
+.asm-badge {
+    margin-left: 6px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 9px;
+    font-weight: 700;
+    background: #f5ad6222;
+    color: var(--orange);
+}
+
+.surveillance-buttons {
+    display: flex;
+    gap: 8px;
+}
+
+#market-surveillance .watch-tabs {
+    margin-top: 12px;
+}
+
+#market-surveillance .case-actions {
+    display: flex;
+    flex-wrap: wrap;
+}
+
+#market-surveillance .case-actions input {
+    flex: 1 1 260px;
+}
+
+#market-surveillance .case-actions .secondary-button {
+    white-space: nowrap;
+}
+
+#instrumentAsm {
+    margin: 0 0 10px;
+}
+
+#market-surveillance .freeze-form h4 {
+    margin: 0 0 10px;
+    font-size: 14px;
+}
+
+#market-surveillance .insider-row {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+#market-surveillance .compact-list .secondary-button {
+    margin-left: 8px;
+    padding: 4px 10px;
+    font-size: 12px;
+}
+
+#marketHaltBanner {
+    margin-bottom: 12px;
+}
+
+#killSwitchNotice {
+    margin-top: 10px;
+}
+
+#market-surveillance .fraud-grid {
+    align-items: start;
+}
+
+#insiderList li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+}
+
+#insiderList li .secondary-button {
+    width: auto;
+    margin-left: auto;
 }

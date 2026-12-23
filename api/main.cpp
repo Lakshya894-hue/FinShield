@@ -7,6 +7,7 @@
 #include "finshield/exchange/exchange_service.hpp"
 #include "finshield/fraud/fraud_detection.hpp"
 #include "finshield/scam/scam_detector.hpp"
+#include "finshield/surveillance/surveillance_service.hpp"
 #include "crow/middlewares/cors.h"
 
 #include <crow.h>
@@ -406,6 +407,23 @@ unsigned int reviewExpiryHours() {
 
 // Optional JSON body for actions such as approve: an empty body is {}.
 // Returns false if the body is present but not a JSON object.
+// HTTP status for an order the exchange refused.
+int rejectionStatus(const std::string& code) {
+    if (code == "MARKET_CLOSED" || code == "MARKET_HALTED" || code == "TRADING_HALTED") {
+        return 409;
+    }
+    if (code == "UNKNOWN_SYMBOL") {
+        return 404;
+    }
+    if (code == "TRADING_SUSPENDED" || code == "KILL_SWITCH_ACTIVE" || code == "TRADING_WINDOW_CLOSED") {
+        return 403;
+    }
+    if (code == "RATE_LIMITED") {
+        return 429;
+    }
+    return 422;
+}
+
 bool loadOptionalBody(const crow::request& request, crow::json::rvalue& body) {
     if (request.body.empty()) {
         body = crow::json::load("{}");
@@ -1048,6 +1066,18 @@ int main() {
         maker != nullptr && std::string(maker) == "off") {
         exchangeConfig.marketMaker = false;
     }
+    // Order-rate limit per user (Milestone 35), like a broker's OPS limit:
+    // FINSHIELD_ORDER_RATE_LIMIT=off or 1-1000 orders per second (default 10).
+    exchangeConfig.maximumOrdersPerSecond = 10;
+    if (const char* text = std::getenv("FINSHIELD_ORDER_RATE_LIMIT")) {
+        std::uint64_t limit = 0;
+        if (std::string(text) == "off") {
+            exchangeConfig.maximumOrdersPerSecond = 0;
+        }
+        else if (parseUnsignedText(text, limit) && limit >= 1 && limit <= 1000) {
+            exchangeConfig.maximumOrdersPerSecond = static_cast<std::size_t>(limit);
+        }
+    }
 
     finshield::exchange::ExchangeService exchange(
         *database, databaseMutex, transactionIds, exchangeConfig);
@@ -1064,6 +1094,15 @@ int main() {
         std::cerr << "Stock exchange recovery failed: " << exception.what() << '\n';
         return 1;
     }
+
+    // Market surveillance (Milestone 35). Two customers are linked when
+    // their UPI accounts share a device (the fraud engine's device clusters).
+    finshield::surveillance::SurveillanceService surveillance(
+        *database, databaseMutex, exchange,
+        [](AccountId first, AccountId second) {
+            const auto cluster = fraudEngine.networkReport(first).deviceCluster;
+            return std::find(cluster.begin(), cluster.end(), second) != cluster.end();
+        });
 
     try {
         const auto expired = sweepExpiredReviews();
@@ -2970,6 +3009,16 @@ int main() {
         optionalPaise(json, "bestAskPaise", quote.bestAsk);
         json["volume"] = std::to_string(quote.volume);
         json["turnoverPaise"] = std::to_string(quote.turnover);
+        // Additional Surveillance Measure stage (Milestone 35).
+        json["surveillanceStage"] = quote.surveillanceStage;
+        if (!quote.surveillanceReason.empty()) {
+            json["surveillanceReason"] = quote.surveillanceReason;
+        }
+        json["halted"] = quote.halted;
+        if (quote.halted && !quote.haltReason.empty()) {
+            json["haltReason"] = quote.haltReason;
+        }
+        json["tradingWindowClosed"] = quote.tradingWindowClosed;
         return json;
     };
 
@@ -3032,6 +3081,16 @@ int main() {
             ? "nse" : "always";
         response["marketMaker"] = exchangeConfig.marketMaker;
         response["tickSizePaise"] = finshield::exchange::tickSizePaise;
+        response["orderRateLimitPerSecond"] = exchangeConfig.maximumOrdersPerSecond;
+        if (const auto halt = exchange.marketHalt()) {
+            response["halted"] = true;
+            response["haltReason"] = halt->reason;
+            response["haltUntilEpochMs"] = epochMsText(halt->until);
+            response["circuitLevel"] = halt->circuitLevel;
+        }
+        else {
+            response["halted"] = false;
+        }
         return crow::response(200, std::move(response));
     });
 
@@ -3225,6 +3284,10 @@ int main() {
             response["unrealizedPnlPaise"] = std::to_string(current - invested);
             response["realizedPnlPaise"] = std::to_string(realized);
             response["dayPnlPaise"] = std::to_string(dayChange);
+            response["suspended"] = exchange.isSuspended(identity->userId);
+            if (const auto until = exchange.killSwitchUntil(identity->userId)) {
+                response["killSwitchUntilEpochMs"] = epochMsText(*until);
+            }
             return crow::response(200, std::move(response));
         }
         catch (const std::exception&) {
@@ -3418,9 +3481,7 @@ int main() {
             const auto result = exchange.placeOrder(order);
 
             if (result.status == PlaceStatus::Rejected) {
-                const int status = result.code == "MARKET_CLOSED" ? 409
-                                 : result.code == "UNKNOWN_SYMBOL" ? 404
-                                                                   : 422;
+                const int status = rejectionStatus(result.code);
                 return errorWithCode(status, result.code, result.message);
             }
 
@@ -3898,8 +3959,8 @@ int main() {
             const auto result = exchange.modifyOrder(modify);
             if (result.status == finshield::exchange::PlaceStatus::Rejected) {
                 const int status = result.code == "NOT_FOUND" ? 404
-                                 : result.code == "NOT_WORKING" || result.code == "MARKET_CLOSED" ? 409
-                                                                                                   : 422;
+                                 : result.code == "NOT_WORKING" ? 409
+                                                                : rejectionStatus(result.code);
                 return errorWithCode(status, result.code, result.message);
             }
 
@@ -3944,6 +4005,693 @@ int main() {
         }
         catch (const std::exception&) {
             return errorResponse(500, "End of day failed.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 35: Market Surveillance (admin)
+    // =====================================================
+
+    auto surveillanceAlertJson = [](const finshield::database::SurveillanceAlert& alert) {
+        crow::json::wvalue json;
+        json["alertId"] = std::to_string(alert.alertId);
+        json["type"] = alert.type;
+        if (!alert.symbol.empty()) {
+            json["symbol"] = alert.symbol;
+        }
+        if (alert.userId.has_value()) {
+            json["userId"] = std::to_string(*alert.userId);
+            json["username"] = alert.username;
+        }
+        crow::json::wvalue::list related;
+        std::size_t start = 0;
+        while (start < alert.relatedUsers.size()) {
+            const std::size_t comma = alert.relatedUsers.find(',', start);
+            const std::size_t end = comma == std::string::npos ? alert.relatedUsers.size() : comma;
+            related.emplace_back(alert.relatedUsers.substr(start, end - start));
+            start = end + 1;
+        }
+        json["relatedUsers"] = std::move(related);
+        json["score"] = alert.score;
+        json["details"] = alert.details;
+        json["status"] = alert.status;
+        json["createdAtEpochMs"] = epochMsText(alert.createdAt);
+        json["updatedAtEpochMs"] = epochMsText(alert.updatedAt);
+        if (!alert.resolutionNote.empty()) {
+            json["note"] = alert.resolutionNote;
+        }
+        return json;
+    };
+
+    CROW_ROUTE(app, "/api/admin/surveillance/dashboard")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireAdmin(request, failure).has_value()) {
+            return failure;
+        }
+
+        try {
+            finshield::database::SurveillanceDashboard dashboard;
+            std::vector<finshield::database::TradingSuspension> suspensions;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                dashboard = database->loadSurveillanceDashboard();
+                suspensions = database->loadTradingSuspensions();
+            }
+
+            crow::json::wvalue response;
+            response["open"] = dashboard.open;
+            response["investigating"] = dashboard.investigating;
+            response["escalated"] = dashboard.escalated;
+            response["closed"] = dashboard.closed;
+            response["last24Hours"] = dashboard.last24Hours;
+
+            crow::json::wvalue byType;
+            for (const char* type : {"wash_trade", "circular_trading", "spoofing",
+                                     "high_order_to_trade", "pump_and_dump"}) {
+                const auto found = dashboard.activeByType.find(type);
+                byType[type] = found == dashboard.activeByType.end() ? 0 : found->second;
+            }
+            response["activeByType"] = std::move(byType);
+
+            crow::json::wvalue::list asmList;
+            for (const auto& quote : exchange.quotes()) {
+                if (quote.surveillanceStage == "none") {
+                    continue;
+                }
+                crow::json::wvalue item;
+                item["symbol"] = quote.symbol;
+                item["name"] = quote.name;
+                item["stage"] = quote.surveillanceStage;
+                item["reason"] = quote.surveillanceReason;
+                item["bandLowerPaise"] = std::to_string(quote.band.lower);
+                item["bandUpperPaise"] = std::to_string(quote.band.upper);
+                asmList.emplace_back(std::move(item));
+            }
+            response["asmStocks"] = std::move(asmList);
+
+            crow::json::wvalue::list suspended;
+            for (const auto& suspension : suspensions) {
+                crow::json::wvalue item;
+                item["userId"] = std::to_string(suspension.userId);
+                item["username"] = suspension.username;
+                item["reason"] = suspension.reason;
+                item["sinceEpochMs"] = epochMsText(suspension.since);
+                suspended.emplace_back(std::move(item));
+            }
+            response["suspendedAccounts"] = std::move(suspended);
+
+            // Milestone 35: halts, closed trading windows and insiders.
+            crow::json::wvalue::list haltedStocks;
+            crow::json::wvalue::list closedWindows;
+            for (const auto& quote : exchange.quotes()) {
+                if (quote.halted) {
+                    crow::json::wvalue item;
+                    item["symbol"] = quote.symbol;
+                    item["reason"] = quote.haltReason;
+                    haltedStocks.emplace_back(std::move(item));
+                }
+                if (quote.tradingWindowClosed) {
+                    closedWindows.emplace_back(quote.symbol);
+                }
+            }
+            response["haltedStocks"] = std::move(haltedStocks);
+            response["closedTradingWindows"] = std::move(closedWindows);
+            if (const auto halt = exchange.marketHalt()) {
+                crow::json::wvalue item;
+                item["reason"] = halt->reason;
+                item["untilEpochMs"] = epochMsText(halt->until);
+                item["circuitLevel"] = halt->circuitLevel;
+                response["marketHalt"] = std::move(item);
+            }
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Surveillance dashboard could not be loaded.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/surveillance/alerts")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireAdmin(request, failure).has_value()) {
+            return failure;
+        }
+
+        std::string status = "active";
+        if (const char* text = request.url_params.get("status")) {
+            status = text;
+            if (status == "all") {
+                status.clear();
+            }
+            else if (status != "active" && status != "open" && status != "investigating" &&
+                     status != "escalated" && status != "closed") {
+                return errorResponse(400,
+                    "status must be active, all, open, investigating, escalated or closed.");
+            }
+        }
+
+        std::optional<std::uint64_t> userId;
+        if (const char* text = request.url_params.get("userId")) {
+            std::uint64_t value = 0;
+            if (!parseUnsignedText(text, value) || value == 0) {
+                return errorResponse(400, "userId must be a positive integer.");
+            }
+            userId = value;
+        }
+
+        std::uint64_t limit = 100;
+        if (const char* text = request.url_params.get("limit")) {
+            if (!parseUnsignedText(text, limit) || limit == 0 || limit > 500) {
+                return errorResponse(400, "limit must be between 1 and 500.");
+            }
+        }
+
+        try {
+            std::vector<finshield::database::SurveillanceAlert> alerts;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                alerts = database->loadSurveillanceAlerts(status, userId, static_cast<std::size_t>(limit));
+            }
+
+            crow::json::wvalue::list items;
+            for (const auto& alert : alerts) {
+                items.emplace_back(surveillanceAlertJson(alert));
+            }
+            crow::json::wvalue response;
+            response["alerts"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Surveillance alerts could not be loaded.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/surveillance/alerts/<string>/<string>")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request,
+         const std::string& alertIdText,
+         const std::string& action) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+
+        const std::string status = action == "investigate" ? "investigating"
+                                 : action == "escalate" ? "escalated"
+                                 : action == "close" ? "closed" : "";
+        if (status.empty()) {
+            return errorResponse(404, "Unknown alert action. Use investigate, escalate or close.");
+        }
+
+        std::uint64_t alertId = 0;
+        if (!parseUnsignedText(alertIdText, alertId) || alertId == 0) {
+            return errorResponse(400, "Alert ID must be a positive integer.");
+        }
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        crow::json::rvalue body;
+        std::string note;
+        if (!loadOptionalBody(request, body) || !readOptionalString(body, "note", note, 500)) {
+            return errorResponse(400, "note must be a string of at most 500 bytes.");
+        }
+        if (status != "investigating" && note.empty()) {
+            return errorResponse(400, "A note of 1-500 bytes explaining the decision is required.");
+        }
+
+        try {
+            using finshield::database::SurveillanceUpdateResult;
+
+            finshield::database::SurveillanceAlert alert;
+            SurveillanceUpdateResult result;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                result = database->updateSurveillanceAlert(alertId, status, admin->userId, note, alert);
+            }
+
+            if (result == SurveillanceUpdateResult::NotFound) {
+                return errorResponse(404, "Alert was not found.");
+            }
+            if (result == SurveillanceUpdateResult::AlreadyClosed) {
+                return errorWithCode(409, "ALREADY_CLOSED", "This alert is already closed.");
+            }
+
+            crow::json::wvalue response;
+            response["message"] = status == "investigating" ? "Alert marked as under investigation."
+                                : status == "escalated" ? "Alert escalated to the exchange / regulator."
+                                                        : "Alert closed.";
+            response["alert"] = surveillanceAlertJson(alert);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Alert could not be updated.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/surveillance/scan")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+
+        try {
+            const auto result = surveillance.scan();
+
+            crow::json::wvalue::list newAlerts;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                for (const auto id : result.newAlertIds) {
+                    if (const auto alert = database->findSurveillanceAlert(id)) {
+                        newAlerts.emplace_back(surveillanceAlertJson(*alert));
+                    }
+                }
+            }
+
+            crow::json::wvalue::list changes;
+            for (const auto& change : result.stageChanges) {
+                crow::json::wvalue item;
+                item["symbol"] = change.symbol;
+                item["stage"] = change.stage;
+                item["reason"] = change.reason;
+                changes.emplace_back(std::move(item));
+            }
+
+            crow::json::wvalue response;
+            response["ordersScanned"] = result.ordersScanned;
+            response["tradesScanned"] = result.tradesScanned;
+            response["findings"] = result.findings;
+            response["newAlerts"] = std::move(newAlerts);
+            response["stageChanges"] = std::move(changes);
+            response["circuitBreakerLevel"] = result.circuitBreakerLevel;
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Surveillance scan failed.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/surveillance/asm")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        std::string symbol;
+        std::string stage;
+        std::string reason;
+        if (!body || !readStringField(body, "symbol", symbol, 16) ||
+            !readStringField(body, "stage", stage, 8)) {
+            return errorResponse(400, "symbol and stage are required.");
+        }
+        if (stage != "none" && stage != "asm1" && stage != "asm2") {
+            return errorResponse(400, "stage must be none, asm1 or asm2.");
+        }
+        if (!readOptionalString(body, "reason", reason, 200) || (stage != "none" && reason.empty())) {
+            return errorResponse(400, "A reason of 1-200 bytes is required.");
+        }
+
+        try {
+            if (!exchange.setSurveillanceStage(symbol, stage, reason, admin->userId)) {
+                return errorResponse(404, "No instrument with that symbol.");
+            }
+            const auto quote = exchange.quote(symbol);
+
+            crow::json::wvalue response;
+            response["message"] = stage == "none"
+                ? symbol + " is no longer under surveillance measures."
+                : symbol + " moved to ASM stage " + stage.substr(3) +
+                  (stage == "asm2" ? ": 2% band, limit orders only." : ": 5% band.");
+            response["instrument"] = quoteJson(*quote);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Surveillance stage could not be changed.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/surveillance/users/<string>/<string>")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request,
+         const std::string& userIdText,
+         const std::string& action) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+
+        if (action != "suspend" && action != "reinstate") {
+            return errorResponse(404, "Unknown action. Use suspend or reinstate.");
+        }
+
+        std::uint64_t userId = 0;
+        if (!parseUnsignedText(userIdText, userId) || userId == 0) {
+            return errorResponse(400, "User ID must be a positive integer.");
+        }
+        if (userId == admin->userId) {
+            return errorResponse(422, "You cannot change your own trading status.");
+        }
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        crow::json::rvalue body;
+        std::string reason;
+        if (!loadOptionalBody(request, body) || !readOptionalString(body, "reason", reason, 200) ||
+            reason.empty()) {
+            return errorResponse(400, "A reason of 1-200 bytes is required.");
+        }
+
+        try {
+            bool changed = false;
+            const auto cancelled = exchange.setTradingSuspended(
+                userId, action == "suspend", reason, admin->userId, changed);
+
+            if (!changed) {
+                return errorWithCode(409, action == "suspend" ? "ALREADY_SUSPENDED" : "NOT_SUSPENDED",
+                    action == "suspend" ? "This user's trading is already suspended."
+                                        : "This user's trading is not suspended.");
+            }
+
+            crow::json::wvalue response;
+            response["message"] = action == "suspend"
+                ? "Trading suspended. " + std::to_string(cancelled) + " open order(s) cancelled."
+                : "Trading reinstated.";
+            response["userId"] = std::to_string(userId);
+            response["suspended"] = action == "suspend";
+            response["cancelledOrders"] = cancelled;
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::out_of_range&) {
+            return errorResponse(404, "User was not found.");
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Trading status could not be changed.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 35: market integrity controls
+    // =====================================================
+
+    // Kill switch (customer): cancel every open order and block trading
+    // until the next trading day.
+    CROW_ROUTE(app, "/api/trading/kill-switch")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        const auto body = crow::json::load(request.body);
+        if (!body || !body.has("confirm") || body["confirm"].t() != crow::json::type::True) {
+            return errorResponse(400, "Send {\"confirm\": true} to turn on the kill switch.");
+        }
+
+        try {
+            finshield::Timestamp until{};
+            bool alreadyActive = false;
+            const auto cancelled = exchange.activateKillSwitch(identity->userId, until, alreadyActive);
+            if (alreadyActive) {
+                return errorWithCode(409, "KILL_SWITCH_ACTIVE", "The kill switch is already on.");
+            }
+
+            crow::json::wvalue response;
+            response["message"] = "Kill switch on: " + std::to_string(cancelled) +
+                                  " open order(s) cancelled. Trading is blocked until the next trading day.";
+            response["cancelledOrders"] = cancelled;
+            response["untilEpochMs"] = epochMsText(until);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Kill switch could not be turned on.");
+        }
+    });
+
+    // Halt a stock, or the whole market (no symbol) for some minutes.
+    CROW_ROUTE(app, "/api/admin/surveillance/halt")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        crow::json::rvalue body;
+        std::string symbol;
+        std::string reason;
+        if (!loadOptionalBody(request, body) || !readOptionalString(body, "symbol", symbol, 16) ||
+            !readOptionalString(body, "reason", reason, 200) || reason.empty()) {
+            return errorResponse(400, "A reason of 1-200 bytes is required.");
+        }
+
+        try {
+            if (!symbol.empty()) {
+                if (!exchange.setInstrumentHalt(symbol, true, reason, admin->userId)) {
+                    return errorResponse(404, "No instrument with that symbol.");
+                }
+                crow::json::wvalue response;
+                response["message"] = "Trading in " + symbol + " is halted.";
+                response["instrument"] = quoteJson(*exchange.quote(symbol));
+                return crow::response(200, std::move(response));
+            }
+
+            std::uint64_t minutes = 0;
+            std::string minutesText;
+            if (!readOptionalString(body, "minutes", minutesText, 4) ||
+                !parseUnsignedText(minutesText, minutes) || minutes < 1 || minutes > 375) {
+                return errorResponse(400, "A market-wide halt needs minutes (1-375).");
+            }
+
+            const auto until = std::chrono::time_point_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now()) + std::chrono::minutes(minutes);
+            exchange.haltMarket(until, reason, 0, admin->userId);
+
+            crow::json::wvalue response;
+            response["message"] = "The whole market is halted for " + std::to_string(minutes) + " minute(s).";
+            response["untilEpochMs"] = epochMsText(until);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Trading could not be halted.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/surveillance/resume")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        crow::json::rvalue body;
+        std::string symbol;
+        std::string reason;
+        if (!loadOptionalBody(request, body) || !readOptionalString(body, "symbol", symbol, 16) ||
+            !readOptionalString(body, "reason", reason, 200)) {
+            return errorResponse(400, "symbol and reason must be strings.");
+        }
+
+        try {
+            if (!symbol.empty()) {
+                const auto quote = exchange.quote(symbol);
+                if (!quote.has_value()) {
+                    return errorResponse(404, "No instrument with that symbol.");
+                }
+                if (!quote->halted) {
+                    return errorWithCode(409, "NOT_HALTED", symbol + " is not halted.");
+                }
+                exchange.setInstrumentHalt(symbol, false, reason, admin->userId);
+                crow::json::wvalue response;
+                response["message"] = "Trading in " + symbol + " resumed.";
+                response["instrument"] = quoteJson(*exchange.quote(symbol));
+                return crow::response(200, std::move(response));
+            }
+
+            if (!exchange.resumeMarket(admin->userId, reason)) {
+                return errorWithCode(409, "NOT_HALTED", "The market is not halted.");
+            }
+            crow::json::wvalue response;
+            response["message"] = "Market-wide trading resumed.";
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Trading could not be resumed.");
+        }
+    });
+
+    // Close or open a stock's trading window for its designated persons.
+    CROW_ROUTE(app, "/api/admin/surveillance/trading-window")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+
+        const auto body = crow::json::load(request.body);
+        std::string symbol;
+        std::string reason;
+        if (!body || !readStringField(body, "symbol", symbol, 16) || !body.has("closed") ||
+            (body["closed"].t() != crow::json::type::True && body["closed"].t() != crow::json::type::False)) {
+            return errorResponse(400, "symbol and closed (true or false) are required.");
+        }
+        const bool closed = body["closed"].t() == crow::json::type::True;
+        if (!readOptionalString(body, "reason", reason, 200) || (closed && reason.empty())) {
+            return errorResponse(400, "A reason of 1-200 bytes is required to close a window.");
+        }
+
+        try {
+            if (!exchange.setTradingWindow(symbol, closed, reason, admin->userId)) {
+                return errorResponse(404, "No instrument with that symbol.");
+            }
+            crow::json::wvalue response;
+            response["message"] = closed
+                ? symbol + " trading window closed: its designated persons cannot trade."
+                : symbol + " trading window opened.";
+            response["instrument"] = quoteJson(*exchange.quote(symbol));
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Trading window could not be changed.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/surveillance/insiders")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+
+        if (request.method == crow::HTTPMethod::Get) {
+            try {
+                std::vector<finshield::database::DesignatedPerson> people;
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    people = database->loadDesignatedPersons();
+                }
+                crow::json::wvalue::list items;
+                for (const auto& person : people) {
+                    crow::json::wvalue item;
+                    item["userId"] = std::to_string(person.userId);
+                    item["username"] = person.username;
+                    item["symbol"] = person.symbol;
+                    item["relation"] = person.relation;
+                    item["createdAtEpochMs"] = epochMsText(person.createdAt);
+                    items.emplace_back(std::move(item));
+                }
+                crow::json::wvalue response;
+                response["designatedPersons"] = std::move(items);
+                return crow::response(200, std::move(response));
+            }
+            catch (const std::exception&) {
+                return errorResponse(500, "Designated persons could not be loaded.");
+            }
+        }
+
+        if (request.body.size() > 8192) {
+            return errorResponse(413, "Request body is too large.");
+        }
+        const auto body = crow::json::load(request.body);
+        std::string userIdText;
+        std::string symbol;
+        std::string relation;
+        std::uint64_t userId = 0;
+        if (!body || !readStringField(body, "userId", userIdText, 20) ||
+            !parseUnsignedText(userIdText, userId) || userId == 0 ||
+            !readStringField(body, "symbol", symbol, 16) ||
+            !readStringField(body, "relation", relation, 100)) {
+            return errorResponse(400, "userId, symbol and relation (e.g. Director) are required.");
+        }
+
+        try {
+            using finshield::database::DesignatedPersonResult;
+            switch (exchange.addDesignatedPerson(userId, symbol, relation, admin->userId)) {
+                case DesignatedPersonResult::UnknownUser:
+                    return errorResponse(404, "User was not found.");
+                case DesignatedPersonResult::UnknownSymbol:
+                    return errorResponse(404, "No instrument with that symbol.");
+                case DesignatedPersonResult::AlreadyDesignated:
+                    return errorWithCode(409, "ALREADY_DESIGNATED",
+                                         "This user is already a designated person for " + symbol + ".");
+                case DesignatedPersonResult::Added:
+                    break;
+            }
+            crow::json::wvalue response;
+            response["message"] = "User " + userIdText + " is now a designated person for " + symbol + ".";
+            return crow::response(201, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(400, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Designated person could not be added.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/surveillance/insiders/remove")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+
+        const auto body = crow::json::load(request.body);
+        std::string userIdText;
+        std::string symbol;
+        std::uint64_t userId = 0;
+        if (request.body.size() > 8192 || !body || !readStringField(body, "userId", userIdText, 20) ||
+            !parseUnsignedText(userIdText, userId) || userId == 0 ||
+            !readStringField(body, "symbol", symbol, 16)) {
+            return errorResponse(400, "userId and symbol are required.");
+        }
+
+        try {
+            if (!exchange.removeDesignatedPerson(userId, symbol, admin->userId)) {
+                return errorResponse(404, "That user is not a designated person for " + symbol + ".");
+            }
+            crow::json::wvalue response;
+            response["message"] = "Designated person removed.";
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Designated person could not be removed.");
         }
     });
 
@@ -4536,6 +5284,16 @@ int main() {
         << "GET  /api/admin/ledger/reconcile (admin)\n"
         << "GET  /api/admin/blacklist (admin)\n"
         << "POST /api/admin/blacklist (admin)\n"
+        << "GET  /api/admin/surveillance/dashboard (admin)\n"
+        << "GET  /api/admin/surveillance/alerts (admin)\n"
+        << "POST /api/admin/surveillance/alerts/{id}/{investigate|escalate|close} (admin)\n"
+        << "POST /api/admin/surveillance/scan (admin)\n"
+        << "POST /api/admin/surveillance/asm (admin)\n"
+        << "POST /api/admin/surveillance/users/{id}/{suspend|reinstate} (admin)\n"
+        << "POST /api/admin/surveillance/halt, /resume (admin)\n"
+        << "POST /api/admin/surveillance/trading-window (admin)\n"
+        << "GET/POST /api/admin/surveillance/insiders, POST .../insiders/remove (admin)\n"
+        << "POST /api/trading/kill-switch (authenticated)\n"
         << "POST /api/analytics/transactions (authenticated)\n"
         << "GET  /api/analytics/summary (authenticated)\n"
         << "GET  /api/analytics/recipients/{id} (authenticated)\n\n";
@@ -4556,6 +5314,7 @@ int main() {
     }
 
     std::atomic<bool> simulationRunning{simulationSeconds > 0};
+    std::atomic<bool> stopBackground{false};
     std::thread simulation;
     if (simulationSeconds > 0) {
         simulation = std::thread([&] {
@@ -4574,7 +5333,47 @@ int main() {
         std::cout << "Simulated market activity every " << simulationSeconds << " s.\n";
     }
 
-    // Stop the simulation thread however main() exits.
+    // Market surveillance scan (Milestone 35): every minute the scanner
+    // looks at the last 24 hours of orders and trades and raises alerts.
+    // FINSHIELD_SURVEILLANCE_SCAN=off disables it, or sets the interval in
+    // seconds (10-3600, default 60).
+    unsigned int scanSeconds = 60;
+    if (const char* text = std::getenv("FINSHIELD_SURVEILLANCE_SCAN")) {
+        std::uint64_t seconds = 0;
+        if (std::string(text) == "off") {
+            scanSeconds = 0;
+        }
+        else if (parseUnsignedText(text, seconds) && seconds >= 10 && seconds <= 3600) {
+            scanSeconds = static_cast<unsigned int>(seconds);
+        }
+    }
+
+    std::thread scanner;
+    if (scanSeconds > 0) {
+        scanner = std::thread([&] {
+            while (!stopBackground.load()) {
+                for (unsigned int step = 0; step < scanSeconds * 10 && !stopBackground.load(); ++step) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (stopBackground.load()) {
+                    break;
+                }
+                try {
+                    const auto result = surveillance.scan();
+                    if (!result.newAlertIds.empty() || !result.stageChanges.empty()) {
+                        std::cout << "Surveillance: " << result.newAlertIds.size() << " new alert(s), "
+                                  << result.stageChanges.size() << " ASM change(s).\n";
+                    }
+                }
+                catch (const std::exception&) {
+                    // Database hiccup: try again on the next scan.
+                }
+            }
+        });
+        std::cout << "Market surveillance scan every " << scanSeconds << " s.\n";
+    }
+
+    // Stop the background threads however main() exits.
     struct SimulationStopper {
         std::atomic<bool>& running;
         std::thread& thread;
@@ -4585,6 +5384,17 @@ int main() {
             }
         }
     } simulationStopper{simulationRunning, simulation};
+
+    struct ScannerStopper {
+        std::atomic<bool>& stop;
+        std::thread& thread;
+        ~ScannerStopper() {
+            stop.store(true);
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } scannerStopper{stopBackground, scanner};
 
     std::cout << "Starting server...\n";
 

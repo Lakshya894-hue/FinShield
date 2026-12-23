@@ -16,6 +16,12 @@ $script:deviceId = $null
 # Milestone 34: no simulated trading during the tests, so prices only move
 # when the tests trade.
 $env:FINSHIELD_MARKET_SIMULATION = "off"
+# Milestone 35: scans run on demand in this test.
+$env:FINSHIELD_SURVEILLANCE_SCAN = "off"
+# The order-rate limit (10 orders a second) is off until the restart: the
+# earlier sections send orders faster than a person would. It is switched
+# on for the restarted API and tested in the Milestone 35 section.
+$env:FINSHIELD_ORDER_RATE_LIMIT = "off"
 
 # Always use isolated API integration data. This process does not touch finshield_db.
 $env:FINSHIELD_DB_NAME = "finshield_api_test_db"
@@ -66,56 +72,73 @@ function Invoke-ApiRequest {
         [System.Net.Http.HttpMethod]::Get
     }
 
-    $request = [System.Net.Http.HttpRequestMessage]::new(
-        $httpMethod,
-        "$baseUrl$Path"
-    )
+    # Now and then the embedded web server resets a connection before it
+    # reads the request ("An error occurred while sending the request").
+    # Such a request never reached the API, so it is sent once more.
+    for ($attempt = 1; ; $attempt++) {
+        $request = [System.Net.Http.HttpRequestMessage]::new(
+            $httpMethod,
+            "$baseUrl$Path"
+        )
 
-    try {
-        if ($null -ne $Body) {
-            $json = ConvertTo-Json -InputObject $Body -Compress
-            $request.Content = [System.Net.Http.StringContent]::new(
-                $json,
-                [System.Text.Encoding]::UTF8,
-                "application/json"
-            )
-        }
-
-        # Milestone 32: the app's device ID, when a test sets one.
-        if (-not [string]::IsNullOrWhiteSpace($script:deviceId)) {
-            $request.Headers.TryAddWithoutValidation("X-Device-Id", $script:deviceId) | Out-Null
-        }
-
-        if (-not [string]::IsNullOrWhiteSpace($script:authToken)) {
-            $request.Headers.Authorization =
-                [System.Net.Http.Headers.AuthenticationHeaderValue]::new(
-                    "Bearer",
-                    $script:authToken
-                )
-        }
-
-        $response = $client.SendAsync($request).GetAwaiter().GetResult()
         try {
-            $statusCode = [int]$response.StatusCode
-            $content = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            $script:lastResponseText = "$Method $Path -> HTTP $statusCode $content"
-            $data = $null
-
-            if (-not [string]::IsNullOrWhiteSpace($content)) {
-                $data = ConvertFrom-Json -InputObject $content
+            if ($null -ne $Body) {
+                $json = ConvertTo-Json -InputObject $Body -Compress
+                $request.Content = [System.Net.Http.StringContent]::new(
+                    $json,
+                    [System.Text.Encoding]::UTF8,
+                    "application/json"
+                )
             }
 
-            return [pscustomobject]@{
-                StatusCode = $statusCode
-                Data       = $data
+            # Milestone 32: the app's device ID, when a test sets one.
+            if (-not [string]::IsNullOrWhiteSpace($script:deviceId)) {
+                $request.Headers.TryAddWithoutValidation("X-Device-Id", $script:deviceId) | Out-Null
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($script:authToken)) {
+                $request.Headers.Authorization =
+                    [System.Net.Http.Headers.AuthenticationHeaderValue]::new(
+                        "Bearer",
+                        $script:authToken
+                    )
+            }
+
+            try {
+                $response = $client.SendAsync($request).GetAwaiter().GetResult()
+            }
+            catch {
+                $inner = $_.Exception.InnerException
+                if ($attempt -lt 2 -and $inner -is [System.Net.Http.HttpRequestException] -and
+                    "$($inner.InnerException)" -match "reset by peer|forcibly closed|closed the connection") {
+                    Write-Host "Connection reset by the server; sending $Method $Path again."
+                    continue
+                }
+                throw
+            }
+
+            try {
+                $statusCode = [int]$response.StatusCode
+                $content = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                $script:lastResponseText = "$Method $Path -> HTTP $statusCode $content"
+                $data = $null
+
+                if (-not [string]::IsNullOrWhiteSpace($content)) {
+                    $data = ConvertFrom-Json -InputObject $content
+                }
+
+                return [pscustomobject]@{
+                    StatusCode = $statusCode
+                    Data       = $data
+                }
+            }
+            finally {
+                $response.Dispose()
             }
         }
         finally {
-            $response.Dispose()
+            $request.Dispose()
         }
-    }
-    finally {
-        $request.Dispose()
     }
 }
 
@@ -381,7 +404,10 @@ try {
     $result = Invoke-ApiRequest GET "/api/analytics/recipients/$recipientId"
     Assert-Equal $result.StatusCode 200 "Recipient HTTP status"
     Assert-Equal $result.Data.recipientId $recipientId "Recipient ID"
-    Assert-Equal $result.Data.estimatedTransactionCount "2" "Recipient frequency"
+    # A count-min sketch never underestimates, but as the test database
+    # grows, hash collisions can add a little on top of the true count of 2.
+    $estimate = [long]$result.Data.estimatedTransactionCount
+    Assert-True ($estimate -ge 2 -and $estimate -le 12) "Recipient frequency (count-min estimate >= 2)"
     Assert-True $result.Data.possiblySeen "Recipient Bloom Filter membership"
 
     # -------------------------------------------------
@@ -1161,6 +1187,21 @@ try {
     # ------------------------------------------------------------
     # Milestone 34: stock exchange
     # ------------------------------------------------------------
+    # An earlier, interrupted run may have left SBIN under surveillance
+    # (Milestone 35) or its alerts open: start from a normal market.
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/asm" @{ symbol = "SBIN"; stage = "none" }
+    Assert-Equal $result.StatusCode 200 "SBIN starts without surveillance measures"
+    # Close SBIN alerts an earlier, interrupted run may have left open, so
+    # they do not count towards ASM here.
+    $result = Invoke-ApiRequest GET "/api/admin/surveillance/alerts?status=active&limit=500"
+    foreach ($alert in @($result.Data.alerts | Where-Object { $_.symbol -eq "SBIN" })) {
+        Invoke-ApiRequest POST "/api/admin/surveillance/alerts/$($alert.alertId)/close" @{ note = "Earlier test run" } | Out-Null
+    }
+    Invoke-ApiRequest POST "/api/admin/surveillance/resume" @{ reason = "Earlier test run" } | Out-Null
+    Invoke-ApiRequest POST "/api/admin/surveillance/resume" @{ symbol = "ITC"; reason = "Earlier test run" } | Out-Null
+    Invoke-ApiRequest POST "/api/admin/surveillance/trading-window" @{ symbol = "INFY"; closed = $false } | Out-Null
+
     $script:authToken = $null
     $result = Invoke-ApiRequest GET "/api/market/instruments"
     Assert-Equal $result.StatusCode 401 "Market data needs a session"
@@ -1334,6 +1375,7 @@ try {
     Assert-True $released "Previous API process stopped"
 
     Write-Host "`nRestarting FinShield API..."
+    $env:FINSHIELD_ORDER_RATE_LIMIT = "10"
     Start-FinShieldApi
 
     $afterRestartResult = Invoke-ApiRequest GET "/api/analytics/summary"
@@ -1356,7 +1398,8 @@ try {
 
     $recipientAfterRestart = Invoke-ApiRequest GET "/api/analytics/recipients/$recipientId"
     Assert-Equal $recipientAfterRestart.StatusCode 200 "Recipient recovery HTTP status"
-    Assert-Equal $recipientAfterRestart.Data.estimatedTransactionCount "2" "Recipient frequency after restart"
+    $estimate = [long]$recipientAfterRestart.Data.estimatedTransactionCount
+    Assert-True ($estimate -ge 2 -and $estimate -le 12) "Recipient frequency after restart (count-min estimate >= 2)"
     Assert-True $recipientAfterRestart.Data.possiblySeen "Recipient Bloom Filter recovery"
 
     # Fraud history recovery includes pending/held transactions as well as successful ones.
@@ -1476,6 +1519,292 @@ try {
     Assert-Equal ([long]$result.Data.account.balancePaise) ($oneBalanceBefore + 10000) "Victim receives the refund"
     $result = Invoke-ApiRequest GET "/api/complaints/mine"
     Assert-Equal @($result.Data.complaints)[0].status "refunded" "Customer sees the refund"
+
+    # ------------------------------------------------------------
+    # Milestone 35: market surveillance. The three ring accounts share
+    # a device ("farm"), so trades among them are wash trades, and
+    # passing SBIN one -> two -> three -> one is circular trading.
+    # ------------------------------------------------------------
+
+    $ringUserIds = @{}
+    foreach ($name in @("one", "two", "three")) {
+        $script:authToken = $ringTokens[$name]
+        $ringUserIds[$name] = [string](Invoke-ApiRequest GET "/api/auth/me").Data.user.userId
+        $result = Invoke-ApiRequest POST "/api/trading/funds" @{ direction = "add"; amountPaise = "300000"; upiPin = $ringPin }
+        Assert-Equal $result.StatusCode 200 "Ring '$name' adds trading funds"
+        $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "SBIN"; side = "buy"; orderType = "market"; quantity = "2" }
+        Assert-Equal $result.Data.order.status "filled" "Ring '$name' buys SBIN"
+    }
+
+    # Each pair trades at a price inside the market maker's spread, so
+    # the two ring members trade with each other.
+    function Invoke-RingTrade {
+        param([string]$Seller, [string]$Buyer)
+        $script:authToken = $ringTokens[$Seller]
+        $quote = (Invoke-ApiRequest GET "/api/market/instruments/SBIN").Data
+        $price = [long]$quote.bestBidPaise + 5
+        Assert-True ($price -lt [long]$quote.bestAskPaise) "Free price inside the spread"
+        $sell = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "SBIN"; side = "sell"; orderType = "limit"; quantity = "1"; limitPricePaise = [string]$price }
+        Assert-Equal $sell.Data.order.status "open" "Ring '$Seller' offers one share"
+        $script:authToken = $ringTokens[$Buyer]
+        $buy = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "SBIN"; side = "buy"; orderType = "limit"; quantity = "1"; limitPricePaise = [string]$price }
+        Assert-Equal $buy.Data.order.status "filled" "Ring '$Buyer' buys it from ring '$Seller'"
+    }
+    Invoke-RingTrade "one" "two"
+    Invoke-RingTrade "two" "three"
+    Invoke-RingTrade "three" "one"
+
+    # Ring three floods the book with orders it cancels: 33 orders, 3 traded.
+    $script:authToken = $ringTokens.three
+    $sbinBand = [long](Invoke-ApiRequest GET "/api/market/instruments/SBIN").Data.bandLowerPaise
+    for ($index = 0; $index -lt 30; $index++) {
+        $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "SBIN"; side = "buy"; orderType = "limit"; quantity = "1"; limitPricePaise = [string]$sbinBand }
+        Invoke-ApiRequest POST "/api/trading/orders/$($result.Data.order.orderId)/cancel" | Out-Null
+        # Stay under the order-rate limit (10 orders per second).
+        Start-Sleep -Milliseconds 200
+    }
+
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/scan"
+    Assert-Equal $result.StatusCode 403 "Customer cannot run a surveillance scan"
+    $result = Invoke-ApiRequest GET "/api/admin/surveillance/alerts"
+    Assert-Equal $result.StatusCode 403 "Customer cannot list surveillance alerts"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/scan"
+    Assert-Equal $result.StatusCode 200 "Administrator runs a surveillance scan"
+    $newAlerts = @($result.Data.newAlerts)
+    $ourIds = @($ringUserIds.one, $ringUserIds.two, $ringUserIds.three)
+    $wash = @($newAlerts | Where-Object { $_.type -eq "wash_trade" -and $_.symbol -eq "SBIN" -and $ourIds -contains $_.userId })
+    Assert-Equal $wash.Count 3 "Wash trades between each linked pair"
+    $circle = @($newAlerts | Where-Object { $_.type -eq "circular_trading" -and $ourIds -contains $_.userId })
+    Assert-Equal $circle.Count 1 "Circular trading found by Tarjan SCC"
+    Assert-Equal @($circle[0].relatedUsers).Count 2 "Circle has three members"
+    $otr = @($newAlerts | Where-Object { $_.type -eq "high_order_to_trade" -and $_.userId -eq $ringUserIds.three })
+    Assert-Equal $otr.Count 1 "High order-to-trade ratio flagged"
+    $sbinChange = @($result.Data.stageChanges | Where-Object { $_.symbol -eq "SBIN" })
+    Assert-Equal $sbinChange[0].stage "asm1" "SBIN moved to ASM stage 1 automatically"
+
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/scan"
+    $repeat = @($result.Data.newAlerts | Where-Object { $ourIds -contains $_.userId })
+    Assert-Equal $repeat.Count 0 "A second scan raises no duplicate alerts"
+
+    $result = Invoke-ApiRequest GET "/api/admin/surveillance/alerts?status=open&limit=500"
+    Assert-Equal $result.StatusCode 200 "Administrator lists open alerts"
+    Assert-True (@($result.Data.alerts | Where-Object { $_.alertId -eq $wash[0].alertId }).Count -eq 1) "Open alerts include the wash trade"
+    $result = Invoke-ApiRequest GET "/api/admin/surveillance/alerts?status=bogus"
+    Assert-Equal $result.StatusCode 400 "Unknown alert status rejected"
+    $result = Invoke-ApiRequest GET "/api/admin/surveillance/alerts?userId=$($ringUserIds.three)&status=all"
+    Assert-True (@($result.Data.alerts | Where-Object { $_.userId -ne $ringUserIds.three }).Count -eq 0 -and @($result.Data.alerts).Count -ge 1) "Alerts filtered by user"
+
+    $washId = [string]$wash[0].alertId
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/alerts/$washId/investigate"
+    Assert-Equal $result.Data.alert.status "investigating" "Alert under investigation"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/alerts/$washId/close"
+    Assert-Equal $result.StatusCode 400 "Closing needs a note"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/alerts/$washId/escalate" @{ note = "Reported to the exchange" }
+    Assert-Equal $result.Data.alert.status "escalated" "Alert escalated"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/alerts/$washId/close" @{ note = "Accounts suspended" }
+    Assert-Equal $result.Data.alert.status "closed" "Alert closed"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/alerts/$washId/close" @{ note = "Again" }
+    Assert-Equal $result.StatusCode 409 "Closed alert cannot change"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/alerts/$washId/delete"
+    Assert-Equal $result.StatusCode 404 "Unknown alert action"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/alerts/99999999999/investigate"
+    Assert-Equal $result.StatusCode 404 "Unknown alert"
+
+    # ASM: customers see the stage; stage 2 allows limit orders only.
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest GET "/api/market/instruments/SBIN"
+    # ASM 1, or ASM 2 if alerts from an earlier interrupted run were raised too.
+    Assert-True (@("asm1", "asm2") -contains $result.Data.surveillanceStage) "Customers see the ASM stage"
+    $close = [long]$result.Data.previousClosePaise
+    Assert-True (([long]$result.Data.bandUpperPaise - $close) -le ($close * 5 / 100)) "ASM 1 narrows the band to 5%"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/asm" @{ symbol = "SBIN"; stage = "asm2" }
+    Assert-Equal $result.StatusCode 400 "ASM needs a reason"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/asm" @{ symbol = "SBIN"; stage = "asm9"; reason = "x" }
+    Assert-Equal $result.StatusCode 400 "Unknown ASM stage rejected"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/asm" @{ symbol = "NOPE"; stage = "asm1"; reason = "x" }
+    Assert-Equal $result.StatusCode 404 "ASM for an unknown stock"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/asm" @{ symbol = "SBIN"; stage = "asm2"; reason = "Wash and circular trading" }
+    Assert-Equal $result.Data.instrument.surveillanceStage "asm2" "Administrator moves SBIN to ASM stage 2"
+
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "SBIN"; side = "buy"; orderType = "market"; quantity = "1" }
+    Assert-Equal $result.Data.code "LIMIT_ONLY" "ASM 2: market orders rejected"
+    $result = Invoke-ApiRequest GET "/api/market/instruments/SBIN"
+    Assert-True (([long]$result.Data.bandUpperPaise - $close) -le ($close * 2 / 100)) "ASM 2 narrows the band to 2%"
+
+    # Suspension: open orders are cancelled and new ones refused.
+    $script:authToken = $ringTokens.three
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "SBIN"; side = "buy"; orderType = "limit"; quantity = "1"; limitPricePaise = [string]$result.Data.bandLowerPaise }
+    Assert-Equal $result.Data.order.status "open" "Ring three has an open order"
+    $suspectOrderId = [string]$result.Data.order.orderId
+
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/users/$($ringUserIds.one)/suspend" @{ reason = "x" }
+    Assert-Equal $result.StatusCode 403 "Customer cannot suspend trading"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/users/$($ringUserIds.three)/suspend"
+    Assert-Equal $result.StatusCode 400 "Suspension needs a reason"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/users/$($ringUserIds.three)/suspend" @{ reason = "Circular trading in SBIN" }
+    Assert-Equal $result.StatusCode 200 "Administrator suspends trading"
+    Assert-Equal ([int]$result.Data.cancelledOrders) 1 "Suspension cancels open orders"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/users/$($ringUserIds.three)/suspend" @{ reason = "Again" }
+    Assert-Equal $result.StatusCode 409 "Already suspended"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/users/99999999999/suspend" @{ reason = "x" }
+    Assert-Equal $result.StatusCode 404 "Unknown user"
+
+    $script:authToken = $ringTokens.three
+    $result = Invoke-ApiRequest GET "/api/trading/orders?status=all"
+    $suspect = @($result.Data.orders | Where-Object { $_.orderId -eq $suspectOrderId })[0]
+    Assert-Equal $suspect.status "cancelled" "Open order cancelled on suspension"
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "ITC"; side = "buy"; orderType = "market"; quantity = "1" }
+    Assert-Equal $result.StatusCode 403 "Suspended account cannot place orders"
+    Assert-Equal $result.Data.code "TRADING_SUSPENDED" "TRADING_SUSPENDED code"
+    $result = Invoke-ApiRequest GET "/api/trading/account"
+    Assert-True ([bool]$result.Data.suspended) "Customer sees the suspension"
+    $result = Invoke-ApiRequest POST "/api/trading/funds" @{ direction = "withdraw"; amountPaise = "10000"; upiPin = $ringPin }
+    Assert-Equal $result.StatusCode 200 "Suspended account can still withdraw funds"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest GET "/api/admin/surveillance/dashboard"
+    Assert-Equal $result.StatusCode 200 "Surveillance dashboard"
+    Assert-True (@($result.Data.suspendedAccounts | Where-Object { $_.userId -eq $ringUserIds.three }).Count -eq 1) "Dashboard lists the suspended account"
+    Assert-True (@($result.Data.asmStocks | Where-Object { $_.symbol -eq "SBIN" -and $_.stage -eq "asm2" }).Count -eq 1) "Dashboard lists ASM stocks"
+    Assert-True ([int]$result.Data.activeByType.circular_trading -ge 1) "Dashboard counts alerts by type"
+
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/users/$($ringUserIds.three)/reinstate" @{ reason = "Investigation complete" }
+    Assert-Equal $result.StatusCode 200 "Trading reinstated"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/users/$($ringUserIds.three)/reinstate" @{ reason = "Again" }
+    Assert-Equal $result.StatusCode 409 "Not suspended"
+
+    # Market integrity: stock halt, market-wide halt, insiders' trading
+    # window, order-rate limit and kill switch.
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/halt" @{ symbol = "ITC"; reason = "x" }
+    Assert-Equal $result.StatusCode 403 "Customer cannot halt trading"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/halt" @{ symbol = "ITC" }
+    Assert-Equal $result.StatusCode 400 "Halt needs a reason"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/halt" @{ symbol = "NOPE"; reason = "x" }
+    Assert-Equal $result.StatusCode 404 "Halt of an unknown stock"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/halt" @{ symbol = "ITC"; reason = "Pending announcement" }
+    Assert-Equal $result.StatusCode 200 "Administrator halts ITC"
+    Assert-True ([bool]$result.Data.instrument.halted) "ITC shows as halted"
+
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "ITC"; side = "buy"; orderType = "market"; quantity = "1" }
+    Assert-Equal $result.StatusCode 409 "Orders in a halted stock refused"
+    Assert-Equal $result.Data.code "TRADING_HALTED" "TRADING_HALTED code"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/resume" @{ symbol = "ITC"; reason = "Announcement out" }
+    Assert-Equal $result.StatusCode 200 "ITC resumed"
+    Assert-True (-not [bool]$result.Data.instrument.halted) "ITC no longer halted"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/resume" @{ symbol = "ITC" }
+    Assert-Equal $result.StatusCode 409 "ITC was not halted"
+
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/halt" @{ reason = "Test halt" }
+    Assert-Equal $result.StatusCode 400 "Market-wide halt needs minutes"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/halt" @{ reason = "Test halt"; minutes = "5" }
+    Assert-Equal $result.StatusCode 200 "Administrator halts the whole market"
+
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest GET "/api/market/status"
+    Assert-True ([bool]$result.Data.halted -and $result.Data.session -eq "Halted") "Market status shows the halt"
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "ITC"; side = "buy"; orderType = "market"; quantity = "1" }
+    Assert-Equal $result.Data.code "MARKET_HALTED" "Market-wide halt refuses orders"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest GET "/api/admin/surveillance/dashboard"
+    Assert-Equal $result.Data.marketHalt.reason "Test halt" "Dashboard shows the market halt"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/resume" @{ reason = "Test over" }
+    Assert-Equal $result.StatusCode 200 "Market resumed"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/resume" @{ reason = "Again" }
+    Assert-Equal $result.StatusCode 409 "Market was not halted"
+    $script:authToken = $payerToken
+    $result = Invoke-ApiRequest GET "/api/market/status"
+    Assert-True (-not [bool]$result.Data.halted -and [bool]$result.Data.open) "Market open again"
+
+    # Insider trading: ring two becomes a designated person of INFY.
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/insiders" @{ userId = $ringUserIds.two; symbol = "INFY"; relation = "Director" }
+    Assert-Equal $result.StatusCode 201 "Designated person added"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/insiders" @{ userId = $ringUserIds.two; symbol = "INFY"; relation = "Director" }
+    Assert-Equal $result.StatusCode 409 "Designated only once"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/insiders" @{ userId = "99999999999"; symbol = "INFY"; relation = "Director" }
+    Assert-Equal $result.StatusCode 404 "Unknown user cannot be designated"
+    $result = Invoke-ApiRequest GET "/api/admin/surveillance/insiders"
+    Assert-True (@($result.Data.designatedPersons | Where-Object { $_.userId -eq $ringUserIds.two -and $_.symbol -eq "INFY" }).Count -eq 1) "Designated persons listed"
+
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/trading-window" @{ symbol = "INFY"; closed = $true }
+    Assert-Equal $result.StatusCode 400 "Closing a window needs a reason"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/trading-window" @{ symbol = "INFY"; closed = $true; reason = "Quarterly results" }
+    Assert-Equal $result.StatusCode 200 "INFY trading window closed"
+
+    $script:authToken = $ringTokens.two
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "INFY"; side = "buy"; orderType = "market"; quantity = "1" }
+    Assert-Equal $result.StatusCode 403 "Insider cannot trade during the closed window"
+    Assert-Equal $result.Data.code "TRADING_WINDOW_CLOSED" "TRADING_WINDOW_CLOSED code"
+    $result = Invoke-ApiRequest GET "/api/market/instruments/INFY"
+    Assert-True ([bool]$result.Data.tradingWindowClosed) "Quote shows the closed window"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest GET "/api/admin/surveillance/alerts?userId=$($ringUserIds.two)&status=active"
+    Assert-True (@($result.Data.alerts | Where-Object { $_.type -eq "insider_trading" -and $_.symbol -eq "INFY" }).Count -eq 1) "Insider trading attempt raised an alert"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/trading-window" @{ symbol = "INFY"; closed = $false }
+    Assert-True (-not [bool]$result.Data.instrument.tradingWindowClosed) "INFY trading window opened"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/insiders/remove" @{ userId = $ringUserIds.two; symbol = "INFY" }
+    Assert-Equal $result.StatusCode 200 "Designated person removed"
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/insiders/remove" @{ userId = $ringUserIds.two; symbol = "INFY" }
+    Assert-Equal $result.StatusCode 404 "Not a designated person any more"
+
+    # Order-rate limit: at most 10 orders a second.
+    $script:authToken = $ringTokens.one
+    $cheapBand = [long](Invoke-ApiRequest GET "/api/market/instruments/IDFCFIRSTB").Data.bandLowerPaise
+    $accepted = 0
+    $limited = 0
+    for ($index = 0; $index -lt 15; $index++) {
+        $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "IDFCFIRSTB"; side = "buy"; orderType = "limit"; quantity = "1"; limitPricePaise = [string]$cheapBand }
+        if ($result.StatusCode -eq 201) { $accepted++ }
+        if ($result.StatusCode -eq 429 -and $result.Data.code -eq "RATE_LIMITED") { $limited++ }
+    }
+    Assert-True ($accepted -le 10 -and $limited -ge 5) "Order-rate limit refuses the 11th order in a second (429)"
+
+    # Kill switch: cancel everything and stop trading for the day.
+    $result = Invoke-ApiRequest POST "/api/trading/kill-switch" @{ confirm = $false }
+    Assert-Equal $result.StatusCode 400 "Kill switch needs confirmation"
+    $result = Invoke-ApiRequest POST "/api/trading/kill-switch" @{ confirm = $true }
+    Assert-Equal $result.StatusCode 200 "Customer turns on the kill switch"
+    Assert-Equal ([int]$result.Data.cancelledOrders) $accepted "Kill switch cancels every open order"
+    $result = Invoke-ApiRequest POST "/api/trading/kill-switch" @{ confirm = $true }
+    Assert-Equal $result.StatusCode 409 "Kill switch already on"
+    Start-Sleep -Milliseconds 1100
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "IDFCFIRSTB"; side = "buy"; orderType = "limit"; quantity = "1"; limitPricePaise = [string]$cheapBand }
+    Assert-Equal $result.StatusCode 403 "Kill switch blocks new orders"
+    Assert-Equal $result.Data.code "KILL_SWITCH_ACTIVE" "KILL_SWITCH_ACTIVE code"
+    $result = Invoke-ApiRequest GET "/api/trading/account"
+    Assert-True ([long]$result.Data.killSwitchUntilEpochMs -gt [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) "Account shows the kill switch"
+
+    # Leave the test database as it was: SBIN off ASM, our alerts closed.
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/surveillance/asm" @{ symbol = "SBIN"; stage = "none" }
+    Assert-Equal $result.Data.instrument.surveillanceStage "none" "SBIN taken off ASM"
+    $result = Invoke-ApiRequest GET "/api/admin/surveillance/alerts?status=active&limit=500"
+    foreach ($alert in @($result.Data.alerts | Where-Object { $ourIds -contains $_.userId })) {
+        Invoke-ApiRequest POST "/api/admin/surveillance/alerts/$($alert.alertId)/close" @{ note = "Test run complete" } | Out-Null
+    }
+
+    $result = Invoke-ApiRequest GET "/api/admin/audit?limit=200"
+    $actions = @($result.Data.entries | ForEach-Object { $_.action })
+    foreach ($action in @("surveillance.alert_raised", "surveillance.alert_escalated", "surveillance.stage_asm2",
+                          "trading.suspended", "trading.reinstated", "market.stock_halted", "market.halted",
+                          "market.resumed", "insider.designated", "insider.window_closed", "trading.kill_switch")) {
+        Assert-True ($actions -contains $action) "Audit log records $action"
+    }
 
     $script:authToken = $ringTokens.two
     $result = Invoke-ApiRequest GET "/api/admin/audit"
