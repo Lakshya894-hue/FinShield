@@ -1,0 +1,908 @@
+<!DOCTYPE html>
+<html lang="en-IN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#070a12">
+    <meta name="description" content="FinShield: UPI payments, stock trading and fraud protection in one place. An educational simulation.">
+    <title>FinShield · Operations console</title>
+    <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/theme.css">
+    <script>window.FINSHIELD_PORTAL = "admin";</script>
+    <script src="js/common.js" defer></script>
+    <script src="js/wallpaper.js" defer></script>
+    <script src="js/admin.js" defer></script>
+</head>
+
+<body class="grain portal-admin">
+    <canvas class="live-wallpaper" data-palette="steel" data-density="0.7" aria-hidden="true"></canvas>
+
+    <section id="authScreen" class="auth-screen" aria-labelledby="authTitle">
+        <div class="auth-layout">
+            <section class="auth-story">
+                <a href="index.html" class="auth-brand" aria-label="FinShield home page">
+                    <img src="assets/logo.svg" alt="">
+                    <span class="brand-copy">
+                        <strong>FinShield</strong>
+                        <small>OPERATIONS CONSOLE</small>
+                    </span>
+                </a>
+
+                <div class="auth-story-copy">
+                    <span class="banner-eyebrow">RISK · SURVEILLANCE · OPERATIONS</span>
+                    <h1 id="authTitle">The control room for <em>every rupee</em> on the platform.</h1>
+                    <p>
+                        Review held payments, work fraud and market-surveillance alerts, halt trading,
+                        run corporate actions and watch the platform in real time.
+                    </p>
+
+                    <div class="auth-feature-list">
+                        <div><span class="auth-feature-icon">◉</span><span>Fraud review queue, complaints and account freezes</span></div>
+                        <div><span class="auth-feature-icon">◈</span><span>Wash trades, spoofing, ASM, halts and circuit breakers</span></div>
+                        <div><span class="auth-feature-icon">✓</span><span>Every action written to the audit log</span></div>
+                    </div>
+                </div>
+
+                <div class="auth-story-foot">
+                    <span class="pulse-dot"></span>
+                    <span>AUTHORISED STAFF ONLY · ACCESS IS AUDITED</span>
+                </div>
+            </section>
+
+            <section class="auth-card" aria-label="Staff sign-in">
+                <a href="index.html" class="back-home">← Back to finshield home</a>
+                <div class="auth-card-heading">
+                    <span class="staff-ribbon">● STAFF ACCESS</span>
+                    <h2 id="authFormTitle">Operations console</h2>
+                    <p id="authFormSubtitle">Sign in with your FinShield staff account.</p>
+                </div>
+
+                <form id="loginForm" class="auth-form" autocomplete="on">
+                    <div class="form-group">
+                        <label for="loginEmail">Staff email</label>
+                        <input id="loginEmail" name="email" type="email"
+                               placeholder="name@finshield.example" autocomplete="username"
+                               maxlength="254" required>
+                    </div>
+
+                    <div class="form-group password-field">
+                        <label for="loginPassword">Password</label>
+                        <input id="loginPassword" name="password" type="password"
+                               placeholder="Enter your password"
+                               autocomplete="current-password" maxlength="1024" required>
+                        <button type="button" class="reveal-button" data-reveal="loginPassword" aria-pressed="false">Show</button>
+                    </div>
+
+                    <button id="loginSubmit" class="primary-button auth-submit" type="submit">
+                        Enter the console <span>→</span>
+                    </button>
+                </form>
+
+                <div id="authFeedback" class="auth-feedback" role="status" aria-live="polite"></div>
+                <p id="wrongPortalLink" class="portal-switch is-hidden">
+                    <a href="app.html">Go to the customer portal →</a>
+                </p>
+
+                <p class="auth-security-note">
+                    <span>◈</span>
+                    Staff accounts are created with the admin bootstrap tool, not by sign-up.
+                    Customer accounts cannot open this console.
+                </p>
+                <p class="portal-switch">Customer? <a href="app.html">Sign in to your account</a></p>
+            </section>
+        </div>
+    </section>
+
+
+<div class="app-shell is-hidden" id="appShell">
+
+    <aside class="sidebar">
+        <a href="index.html" class="brand" aria-label="FinShield home page">
+            <img class="brand-logo" src="assets/logo.svg" alt="">
+            <span class="brand-copy">
+                <strong>FinShield</strong>
+                <small>OPERATIONS CONSOLE</small>
+            </span>
+        </a>
+
+        <div class="sidebar-label">MENU</div>
+
+        <nav class="navigation">
+            <a href="#overview" class="nav-item" data-view="overview">
+                <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19V11M10 19V5M15 19v-6M20 19V9"/></svg></span>
+                Overview
+            </a>
+            <a href="#watch" class="nav-item" data-view="watch">
+                <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></svg></span>
+                Market watch
+            </a>
+            <a href="#fraud" class="nav-item" data-view="fraud">
+                <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/><path d="M11 8v3.5M11 14h.01"/></svg></span>
+                Fraud monitoring
+            </a>
+            <a href="#surveillance" class="nav-item" data-view="surveillance">
+                <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><path d="M12 12l6-6"/></svg></span>
+                Surveillance
+            </a>
+            <a href="#controls" class="nav-item" data-view="controls">
+                <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4v6M5 14v6M12 4v10M12 18v2M19 4v2M19 10v10"/><path d="M3 10h4M10 14h4M17 6h4"/></svg></span>
+                Market controls
+            </a>
+            <a href="#corporate" class="nav-item" data-view="corporate">
+                <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3.5" width="16" height="17" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span>
+                Corporate actions
+            </a>
+        </nav>
+
+        <div class="sidebar-label">SYSTEM</div>
+
+        <div class="system-card">
+            <div class="system-indicator">
+                <span class="pulse-dot"></span>
+                FinShield API
+            </div>
+            <p id="sidebarApiStatus">Checking connection…</p>
+            <small>127.0.0.1:8080</small>
+        </div>
+
+        <div class="sidebar-footer">
+            <span class="footer-logo">FS</span>
+            <div>
+                <strong>Operations console</strong>
+                <small>Staff only · audited</small>
+            </div>
+        </div>
+        
+    </aside>
+
+    <main class="main-content">
+
+        <header class="topbar">
+            <div>
+                <button type="button" id="menuToggle" class="menu-toggle" aria-label="Open the menu">☰</button>
+                <div>
+                    <div class="breadcrumb" id="pageEyebrow"></div>
+                    <h1 id="pageTitle">FinShield</h1>
+                </div>
+            </div>
+
+            <div class="topbar-actions">
+                <span class="environment-tag">
+                    <span class="pulse-dot"></span>
+                    LIVE OPERATIONS
+                </span>
+
+                <span id="apiStatus" class="api-status checking">
+                    <span class="status-dot"></span>
+                    Connecting
+                </span>
+
+                <button id="refreshButton" class="refresh-button" type="button">
+                    <span>↻</span>
+                    Refresh
+                </button>
+
+                <div class="user-identity" id="userIdentity" aria-live="polite">
+                    <span class="user-avatar" id="userAvatar">U</span>
+                    <span class="user-identity-copy">
+                        <strong id="userDisplayName">User</strong>
+                        <small id="userRoleBadge">CUSTOMER</small>
+                    </span>
+                </div>
+
+                <button id="logoutButton" class="logout-button" type="button">
+                    <span aria-hidden="true">↪</span>
+                    Sign out
+                </button>
+            </div>
+        </header>
+
+        <section class="view view-hidden" data-view-section="overview" data-view-title="Overview" data-view-eyebrow="Operations console">
+        <section class="fraud-section">
+            <div class="fraud-header">
+                <div>
+                    <span class="section-eyebrow">PLATFORM ANALYTICS</span>
+                    <h2>Payments flowing through FinShield</h2>
+                    <p>Live figures from the analytics engine: sliding windows, a running median, a HyperLogLog of recipients and a Bloom filter.</p>
+                </div>
+            </div>
+        <section id="overview" class="metrics-grid">
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    <span class="metric-label">Successful transactions</span>
+                    <span class="metric-icon icon-blue">⇄</span>
+                </div>
+
+                <h3 id="totalTransactions">—</h3>
+
+                <p>Accepted by analytics engine</p>
+            </article>
+
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    <span class="metric-label">Recent transactions</span>
+                    <span class="metric-icon icon-purple">◷</span>
+                </div>
+
+                <h3 id="recentTransactions">—</h3>
+
+                <p>Current sliding window</p>
+            </article>
+
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    <span class="metric-label">Recent volume</span>
+                    <span class="metric-icon icon-green">₹</span>
+                </div>
+
+                <h3 id="recentVolume">—</h3>
+
+                <p>Sum of recent transaction amounts</p>
+            </article>
+
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    <span class="metric-label">Lifetime median</span>
+                    <span class="metric-icon icon-orange">⌁</span>
+                </div>
+
+                <h3 id="lifetimeMedian">—</h3>
+
+                <p>Median accepted transaction amount</p>
+            </article>
+
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    <span class="metric-label">Unique recipients</span>
+                    <span class="metric-icon icon-cyan">◎</span>
+                </div>
+
+                <h3 id="uniqueRecipients">—</h3>
+
+                <p>HyperLogLog estimate</p>
+            </article>
+
+        </section>
+        <section class="dashboard-grid">
+
+            <!-- Left Column -->
+            <div class="primary-column">
+
+                <!-- Activity Chart -->
+                <article class="panel activity-panel">
+
+                    <div class="panel-heading">
+
+                        <div>
+                            <span class="section-eyebrow">TRANSACTION MONITORING</span>
+                            <h3>Transaction Activity</h3>
+                            <p>Amounts submitted from this browser tab</p>
+                        </div>
+
+                        <span class="session-tag">
+                            CURRENT SESSION
+                        </span>
+
+                    </div>
+
+                    <div id="activityChart" class="activity-chart">
+
+                        <div class="empty-chart">
+                            Transactions will appear here after submission.
+                        </div>
+
+                    </div>
+
+                    <div class="chart-footer">
+                    <span>
+                    <span class="legend-dot"></span>
+                        Accepted transactions
+                    </span>
+
+                    <span id="recentAverageLine">
+                        Recent average: —
+                    </span>
+
+                    <span id="sessionTransactionCount">
+                        0 submissions
+                    </span>
+                    </div>
+
+                </article>
+
+
+                <!-- Recent Transactions -->
+                <article id="transactions" class="panel transactions-panel">
+
+                    <div class="panel-heading">
+
+                        <div>
+                            <span class="section-eyebrow">ACTIVITY LOG</span>
+                            <h3>Recent Submissions</h3>
+                            <p>Requests submitted during this browser session</p>
+                        </div>
+
+                        <span class="session-tag">LOCAL SESSION</span>
+
+                    </div>
+
+                    <div class="table-wrapper">
+
+                        <table>
+
+                            <thead>
+                                <tr>
+                                    <th>Transaction ID</th>
+                                    <th>Recipient</th>
+                                    <th>Amount</th>
+                                    <th>Result</th>
+                                </tr>
+                            </thead>
+
+                            <tbody id="transactionRows">
+
+                                <tr>
+                                    <td colspan="4" class="empty-table">
+                                        No submissions yet.
+                                    </td>
+                                </tr>
+
+                            </tbody>
+
+                        </table>
+
+                    </div>
+
+                </article>
+
+            </div>
+
+
+            <!-- Right Column -->
+            <div class="secondary-column">
+
+                <!-- Add Transaction -->
+                <article class="panel form-panel">
+
+                    <div class="panel-heading">
+
+                        <div>
+                            <span class="section-eyebrow">TRANSACTION SIMULATOR</span>
+                            <h3>Submit Transaction</h3>
+
+                            <p>
+                                Send a simulated transaction event to FinShield.
+                            </p>
+                        </div>
+
+                    </div>
+
+
+                    <form id="transactionForm">
+
+                        <div class="form-group">
+
+                            <label for="transactionId">
+                                Transaction ID
+                            </label>
+
+                            <input
+                                type="text"
+                                id="transactionId"
+                                placeholder="Enter transaction ID"
+                                inputmode="numeric"
+                                required
+                            >
+
+                        </div>
+
+
+                        <div class="form-row">
+
+                            <div class="form-group">
+                                <label for="senderId">Sender ID</label>
+
+                                <input
+                                    type="text"
+                                    id="senderId"
+                                    value="501"
+                                    inputmode="numeric"
+                                    required
+                                >
+                            </div>
+
+                            <div class="form-group">
+                                <label for="receiverId">Receiver ID</label>
+
+                                <input
+                                    type="text"
+                                    id="receiverId"
+                                    value="9001"
+                                    inputmode="numeric"
+                                    required
+                                >
+                            </div>
+
+                        </div>
+
+
+                        <div class="form-group">
+
+                            <label for="amount">
+                                Transaction Amount
+                            </label>
+
+                            <div class="amount-input">
+
+                                <span>₹</span>
+
+                                <input
+                                    type="text"
+                                    id="amount"
+                                    placeholder="0.00"
+                                    inputmode="decimal"
+                                    required
+                                >
+
+                            </div>
+
+                            <small>Amount entered in INR, sent to API in paise.</small>
+
+                        </div>
+
+
+                        <p class="form-hint">
+                            FinShield automatically assesses transaction risk and determines whether the payment is recorded or held for review.
+                        </p>
+
+
+                        <button
+                            type="submit"
+                            id="submitTransaction"
+                            class="primary-button"
+                        >
+                            Submit Transaction
+                            <span>→</span>
+                        </button>
+
+
+                        <div
+                            id="transactionFeedback"
+                            class="form-feedback"
+                            role="status"
+                            aria-live="polite"
+                        ></div>
+
+                    </form>
+
+                </article>
+
+
+                <!-- Recipient Analytics -->
+                <article
+                    id="recipient-lookup"
+                    class="panel recipient-panel"
+                >
+
+                    <div class="panel-heading">
+
+                        <div>
+                            <span class="section-eyebrow">RECIPIENT INTELLIGENCE</span>
+                            <h3>Recipient Lookup</h3>
+                            <p>Explore recipient activity estimates.</p>
+                        </div>
+
+                    </div>
+
+
+                    <form id="recipientForm">
+
+                        <div class="form-group">
+
+                            <label for="lookupRecipientId">
+                                Recipient Account ID
+                            </label>
+
+                            <input
+                                type="text"
+                                id="lookupRecipientId"
+                                placeholder="Enter recipient ID"
+                                inputmode="numeric"
+                                required
+                            >
+
+                        </div>
+
+                        <button type="submit" class="secondary-button">
+                            Analyse Recipient
+                            <span>→</span>
+                        </button>
+
+                    </form>
+
+
+                    <div
+                        id="recipientResult"
+                        class="recipient-result"
+                        aria-live="polite"
+                    >
+
+                        <div class="recipient-placeholder">
+                            Recipient analytics will appear here.
+                        </div>
+
+                    </div>
+
+                </article>
+
+            </div>
+
+        </section>
+        </section>
+        </section>
+
+
+        <section class="view view-hidden" data-view-section="watch" data-view-title="Market watch" data-view-eyebrow="Exchange status">
+        <section class="fraud-section">
+            <div class="fraud-header">
+                <div>
+                    <span class="section-eyebrow">MARKET WATCH</span>
+                    <h2>Every stock, every measure</h2>
+                    <p id="marketWatchSummary">—</p>
+                </div>
+                <span id="marketSession" class="market-session">—</span>
+            </div>
+            <article class="panel">
+                <div class="table-scroll">
+                    <table class="market-table">
+                        <thead><tr><th>Symbol</th><th>Company</th><th>Sector</th><th>Last</th><th>Change</th><th>Price band</th><th>Measures</th></tr></thead>
+                        <tbody id="marketWatchBody"></tbody>
+                    </table>
+                </div>
+            </article>
+        </section>
+        </section>
+
+
+        <section class="view view-hidden" data-view-section="fraud" data-view-title="Fraud monitoring" data-view-eyebrow="Payments risk">
+        <section id="fraud-monitoring" class="fraud-section">
+
+            <div class="fraud-header">
+                <div>
+                    <span class="section-eyebrow">FRAUD OPERATIONS</span>
+                    <h2>Fraud Monitoring</h2>
+                    <p>Review held payments, handle customer complaints and freeze mule accounts. Every action is recorded in the audit log.</p>
+                </div>
+                <button type="button" id="fraudRefreshButton" class="secondary-button">Refresh</button>
+            </div>
+
+            <div class="fraud-kpis">
+                <article class="metric-card"><span class="metric-label">Waiting for review</span><h3 id="kpiPending">—</h3><p id="kpiPendingAmount">—</p></article>
+                <article class="metric-card"><span class="metric-label">Held in last 24 h</span><h3 id="kpiHeld">—</h3><p id="kpiHeldRate">—</p></article>
+                <article class="metric-card"><span class="metric-label">Open complaints</span><h3 id="kpiComplaints">—</h3><p id="kpiLien">—</p></article>
+                <article class="metric-card"><span class="metric-label">Refunded (30 days)</span><h3 id="kpiRefunded">—</h3><p>Recovered from money on hold</p></article>
+                <article class="metric-card"><span class="metric-label">Frozen accounts</span><h3 id="kpiFrozen">—</h3><p id="kpiRings">—</p></article>
+            </div>
+
+            <div class="fraud-grid">
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">LAST 24 HOURS</span>
+                        <h3>Payments and holds per hour</h3>
+                    </div></div>
+                    <div id="fraudHourly" class="fraud-hourly" aria-label="Payments and held payments per hour"></div>
+                    <div class="fraud-legend"><span class="legend-total">Payments</span><span class="legend-held">Held</span></div>
+                </article>
+
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">LAST 7 DAYS</span>
+                        <h3>Rules triggered most</h3>
+                    </div></div>
+                    <ul id="fraudTopRules" class="fraud-bars"></ul>
+                    <p id="fraudDecisions" class="fraud-note"></p>
+                </article>
+            </div>
+
+            <article class="panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">REVIEW QUEUE</span>
+                    <h3>Held payments</h3>
+                    <p id="reviewQueueNote">Highest risk first. Unreviewed payments are declined automatically.</p>
+                </div></div>
+                <div id="reviewFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                <div id="reviewQueue" class="case-list"></div>
+            </article>
+
+            <article class="panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">CUSTOMER REPORTS</span>
+                    <h3>Open fraud complaints</h3>
+                    <p>Money still in the receiver's account was put on hold when the complaint was filed.</p>
+                </div></div>
+                <div id="complaintFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                <div id="complaintQueue" class="case-list"></div>
+            </article>
+
+            <div class="fraud-grid">
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">ACCOUNT CONTROLS</span>
+                        <h3>Freeze an account</h3>
+                        <p>A frozen account can neither send nor receive money.</p>
+                    </div></div>
+                    <form id="freezeForm" class="freeze-form">
+                        <div class="form-group">
+                            <label for="freezeAccountId">Account number</label>
+                            <input id="freezeAccountId" type="text" inputmode="numeric" placeholder="e.g. 868201550708" required>
+                        </div>
+                        <div class="form-group">
+                            <label for="freezeReason">Reason</label>
+                            <input id="freezeReason" type="text" maxlength="255" placeholder="Suspected mule account">
+                        </div>
+                        <div class="freeze-actions">
+                            <button type="submit" class="secondary-button danger" data-action="freeze">Freeze</button>
+                            <button type="submit" class="secondary-button" data-action="unfreeze">Unfreeze</button>
+                        </div>
+                        <div id="freezeFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                    </form>
+                    <ul id="frozenList" class="compact-list"></ul>
+                </article>
+
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">AUDIT TRAIL</span>
+                        <h3>Recent actions</h3>
+                    </div></div>
+                    <ul id="auditList" class="compact-list audit-list"></ul>
+                </article>
+            </div>
+
+        </section>
+        </section>
+
+
+        <section class="view view-hidden" data-view-section="surveillance" data-view-title="Surveillance" data-view-eyebrow="Market abuse alerts">
+        <section id="market-surveillance" class="fraud-section">
+
+            <div class="fraud-header">
+                <div>
+                    <span class="section-eyebrow">MARKET SURVEILLANCE</span>
+                    <h2>Market Surveillance</h2>
+                    <p>Wash trades, circular trading, spoofing, order-to-trade ratio and pump-and-dump. Stocks under ASM get narrower price bands.</p>
+                </div>
+                <div class="surveillance-buttons">
+                    <button type="button" id="surveillanceScanButton" class="secondary-button approve">Run scan now</button>
+                    <button type="button" id="surveillanceRefreshButton" class="secondary-button">Refresh</button>
+                </div>
+            </div>
+
+            <div class="fraud-kpis">
+                <article class="metric-card"><span class="metric-label">Open alerts</span><h3 id="survOpen">—</h3><p id="survLast24">—</p></article>
+                <article class="metric-card"><span class="metric-label">Under investigation</span><h3 id="survInvestigating">—</h3><p>Being looked into</p></article>
+                <article class="metric-card"><span class="metric-label">Escalated</span><h3 id="survEscalated">—</h3><p>Reported to the exchange</p></article>
+                <article class="metric-card"><span class="metric-label">Stocks under ASM</span><h3 id="survAsm">—</h3><p>Narrower price bands</p></article>
+                <article class="metric-card"><span class="metric-label">Suspended traders</span><h3 id="survSuspended">—</h3><p id="survClosed">—</p></article>
+            </div>
+
+
+            <div class="fraud-grid">
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">ACTIVE ALERTS</span>
+                        <h3>Alerts by pattern</h3>
+                    </div></div>
+                    <ul id="surveillanceByType" class="fraud-bars"></ul>
+                </article>
+
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">ADDITIONAL SURVEILLANCE MEASURE</span>
+                        <h3>ASM stocks</h3>
+                        <p>Stage 1: 5% band. Stage 2: 2% band, limit orders only.</p>
+                    </div></div>
+                    <form id="asmForm" class="freeze-form">
+                        <div class="ticket-row">
+                            <div class="form-group">
+                                <label for="asmSymbol">Symbol</label>
+                                <input id="asmSymbol" type="text" maxlength="16" placeholder="e.g. SBIN" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="asmStage">Stage</label>
+                                <select id="asmStage">
+                                    <option value="asm1">ASM stage 1</option>
+                                    <option value="asm2">ASM stage 2</option>
+                                    <option value="none">Remove from ASM</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label for="asmReason">Reason</label>
+                            <input id="asmReason" type="text" maxlength="200" placeholder="Unusual price movement">
+                        </div>
+                        <div class="freeze-actions">
+                            <button type="submit" class="secondary-button">Apply</button>
+                        </div>
+                    </form>
+                    <ul id="asmList" class="compact-list"></ul>
+                </article>
+            </div>
+
+            <article class="panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">CASES</span>
+                    <h3>Surveillance alerts</h3>
+                    <p>Newest first. Investigate, escalate to the exchange, or close with a note.</p>
+                </div></div>
+                <div class="watch-tabs" role="tablist" aria-label="Alert status">
+                    <button type="button" class="watch-tab surveillance-tab active" data-status="active">Active</button>
+                    <button type="button" class="watch-tab surveillance-tab" data-status="closed">Closed</button>
+                    <button type="button" class="watch-tab surveillance-tab" data-status="all">All</button>
+                </div>
+                <div id="surveillanceAlerts" class="case-list"></div>
+            </article>
+        </section>
+        </section>
+
+
+        <section class="view view-hidden" data-view-section="controls" data-view-title="Market controls" data-view-eyebrow="Halts · insiders · traders">
+        <section class="fraud-section">
+            <article class="panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">MARKET CONTROLS</span>
+                    <h3>Halts and insider trading</h3>
+                    <p>Halt a stock, or leave the symbol empty to halt the whole market. The circuit breaker halts the market by itself on a 10%, 15% or 20% index move.</p>
+                </div></div>
+                <div id="marketHaltBanner" class="account-alert frozen is-hidden" role="status"></div>
+
+                <div class="fraud-grid">
+                    <form id="haltForm" class="freeze-form">
+                        <h4>Trading halt</h4>
+                        <div class="ticket-row">
+                            <div class="form-group">
+                                <label for="haltSymbol">Symbol (empty = whole market)</label>
+                                <input id="haltSymbol" type="text" maxlength="16" placeholder="e.g. ITC">
+                            </div>
+                            <div class="form-group">
+                                <label for="haltMinutes">Minutes (whole market)</label>
+                                <input id="haltMinutes" type="text" inputmode="numeric" placeholder="45">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label for="haltReason">Reason</label>
+                            <input id="haltReason" type="text" maxlength="200" placeholder="Pending announcement">
+                        </div>
+                        <div class="freeze-actions">
+                            <button type="submit" class="secondary-button danger" data-action="halt">Halt</button>
+                            <button type="submit" class="secondary-button" data-action="resume">Resume</button>
+                        </div>
+                        <ul id="haltedList" class="compact-list"></ul>
+                    </form>
+
+                    <form id="windowForm" class="freeze-form">
+                        <h4>Insiders' trading window</h4>
+                        <div class="ticket-row">
+                            <div class="form-group">
+                                <label for="windowSymbol">Symbol</label>
+                                <input id="windowSymbol" type="text" maxlength="16" placeholder="e.g. INFY" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="windowReason">Reason</label>
+                                <input id="windowReason" type="text" maxlength="200" placeholder="Quarterly results">
+                            </div>
+                        </div>
+                        <div class="freeze-actions">
+                            <button type="submit" class="secondary-button danger" data-action="close">Close window</button>
+                            <button type="submit" class="secondary-button" data-action="open">Open window</button>
+                        </div>
+                        <ul id="windowList" class="compact-list"></ul>
+                    </form>
+                </div>
+
+                <form id="insiderForm" class="freeze-form">
+                    <h4>Designated persons</h4>
+                    <div class="ticket-row insider-row">
+                        <div class="form-group">
+                            <label for="insiderUserId">User ID</label>
+                            <input id="insiderUserId" type="text" inputmode="numeric" placeholder="e.g. 42" required>
+                        </div>
+                        <div class="form-group">
+                            <label for="insiderSymbol">Symbol</label>
+                            <input id="insiderSymbol" type="text" maxlength="16" placeholder="e.g. INFY" required>
+                        </div>
+                        <div class="form-group">
+                            <label for="insiderRelation">Relation</label>
+                            <input id="insiderRelation" type="text" maxlength="100" placeholder="Director" required>
+                        </div>
+                    </div>
+                    <div class="freeze-actions">
+                        <button type="submit" class="secondary-button">Add designated person</button>
+                    </div>
+                </form>
+                <ul id="insiderList" class="compact-list"></ul>
+            </article>
+
+            <article class="panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">TRADER CONTROLS</span>
+                    <h3>Suspend trading</h3>
+                    <p>A suspended trader's open orders are cancelled. They can still withdraw funds.</p>
+                </div></div>
+                <form id="suspendForm" class="freeze-form">
+                    <div class="ticket-row">
+                        <div class="form-group">
+                            <label for="suspendUserId">User ID</label>
+                            <input id="suspendUserId" type="text" inputmode="numeric" placeholder="e.g. 42" required>
+                        </div>
+                        <div class="form-group">
+                            <label for="suspendReason">Reason</label>
+                            <input id="suspendReason" type="text" maxlength="200" placeholder="Wash trading in SBIN">
+                        </div>
+                    </div>
+                    <div class="freeze-actions">
+                        <button type="submit" class="secondary-button danger" data-action="suspend">Suspend</button>
+                        <button type="submit" class="secondary-button" data-action="reinstate">Reinstate</button>
+                    </div>
+                </form>
+                <ul id="suspendedList" class="compact-list"></ul>
+            </article>
+        </section>
+        </section>
+
+
+        <section class="view view-hidden" data-view-section="corporate" data-view-title="Corporate actions" data-view-eyebrow="Dividends · splits · bonus">
+        <section class="fraud-section">
+            <article class="panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">CORPORATE ACTIONS</span>
+                    <h3>Dividends, splits and bonus issues</h3>
+                    <p>Announce an action, then run it on the record date. A split or bonus cancels open orders and GTTs in the stock and adjusts holdings and the price.</p>
+                </div></div>
+                <form id="corporateForm" class="freeze-form">
+                    <div class="ticket-row insider-row">
+                        <div class="form-group"><label for="corporateSymbol">Symbol</label><input id="corporateSymbol" type="text" maxlength="16" placeholder="e.g. ITC" required></div>
+                        <div class="form-group"><label for="corporateType">Action</label>
+                            <select id="corporateType"><option value="dividend">Dividend</option><option value="split">Stock split</option><option value="bonus">Bonus issue</option></select></div>
+                        <div class="form-group"><label for="corporateDate">Record date</label><input id="corporateDate" type="date" required></div>
+                    </div>
+                    <div class="ticket-row insider-row">
+                        <div class="form-group dividend-only"><label for="corporateDividend">Dividend per share (₹)</label><input id="corporateDividend" type="text" inputmode="decimal" placeholder="5"></div>
+                        <div class="form-group ratio-only is-hidden"><label for="corporateFrom">For every (shares)</label><input id="corporateFrom" type="text" inputmode="numeric" value="1"></div>
+                        <div class="form-group ratio-only is-hidden"><label for="corporateTo" id="corporateToLabel">Become (shares)</label><input id="corporateTo" type="text" inputmode="numeric" value="2"></div>
+                        <div class="form-group"><label for="corporateNotes">Notes</label><input id="corporateNotes" type="text" maxlength="200" placeholder="Interim dividend"></div>
+                    </div>
+                    <div class="freeze-actions">
+                        <button type="submit" class="secondary-button">Announce</button>
+                        <button type="button" id="runScheduledButton" class="secondary-button">Run SIP &amp; GTT jobs now</button>
+                    </div>
+                </form>
+                <ul id="corporateList" class="compact-list"></ul>
+            </article>
+        </section>
+        </section>
+
+        <!-- Results of actions, shown above every screen -->
+        <div id="surveillanceFeedback" class="form-feedback toast-feedback" role="status" aria-live="polite"></div>
+
+        <footer class="main-footer">
+            <span>FINSHIELD © 2026</span>
+            <span>An educational simulation · not a bank or a broker · prices are simulated</span>
+            <span class="footer-live">
+                <span class="pulse-dot"></span>
+                <a href="index.html">finshield home</a>
+            </span>
+        </footer>
+
+    </main>
+</div>
+
+</body>
+</html>

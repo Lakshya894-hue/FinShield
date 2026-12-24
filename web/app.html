@@ -1,0 +1,861 @@
+<!DOCTYPE html>
+<html lang="en-IN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#070a12">
+    <meta name="description" content="FinShield: UPI payments, stock trading and fraud protection in one place. An educational simulation.">
+    <title>FinShield · Customer portal</title>
+    <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/theme.css">
+    <script>window.FINSHIELD_PORTAL = "customer";</script>
+    <script src="js/common.js" defer></script>
+    <script src="js/wallpaper.js" defer></script>
+    <script src="js/app.js" defer></script>
+</head>
+
+<body class="grain portal-customer">
+    <canvas class="live-wallpaper" data-palette="gold" data-density="0.8" aria-hidden="true"></canvas>
+
+    <section id="authScreen" class="auth-screen" aria-labelledby="authTitle">
+        <div class="auth-layout">
+            <section class="auth-story">
+                <a href="index.html" class="auth-brand" aria-label="FinShield home page">
+                    <img src="assets/logo.svg" alt="">
+                    <span class="brand-copy">
+                        <strong>FinShield</strong>
+                        <small>BANK · INVEST · PROTECT</small>
+                    </span>
+                </a>
+
+                <div class="auth-story-copy">
+                    <span class="banner-eyebrow">PERSONAL BANKING &amp; INVESTING</span>
+                    <h1 id="authTitle">Your money, <em>beautifully</em> protected.</h1>
+                    <p>
+                        Send money over UPI, trade 87 NSE-style stocks and grow your wealth
+                        with SIPs, while eleven fraud checks watch every payment.
+                    </p>
+
+                    <div class="auth-feature-list">
+                        <div><span class="auth-feature-icon">₹</span><span>Instant UPI payments with a PIN and daily limits</span></div>
+                        <div><span class="auth-feature-icon">▲</span><span>Stocks, GTT orders, SIPs and a tax P&amp;L</span></div>
+                        <div><span class="auth-feature-icon">◈</span><span>Real-time fraud and scam protection</span></div>
+                    </div>
+                </div>
+
+                <div class="auth-story-foot">
+                    <span class="pulse-dot"></span>
+                    <span>EDUCATIONAL SIMULATION · NO REAL MONEY</span>
+                </div>
+            </section>
+
+            <section class="auth-card" aria-label="Account access">
+                <a href="index.html" class="back-home">← Back to finshield home</a>
+                <div class="auth-card-heading">
+                    <span class="auth-kicker">CUSTOMER SIGN-IN</span>
+                    <h2 id="authFormTitle">Welcome back</h2>
+                    <p id="authFormSubtitle">Sign in to bank, invest and stay safe.</p>
+                </div>
+
+                <div class="auth-tabs" role="tablist" aria-label="Sign in or open an account">
+                    <button id="loginTab" class="auth-tab active" type="button"
+                            role="tab" aria-selected="true" aria-controls="loginForm">
+                        Sign in
+                    </button>
+                    <button id="registerTab" class="auth-tab" type="button"
+                            role="tab" aria-selected="false" aria-controls="registerForm">
+                        Open an account
+                    </button>
+                </div>
+
+                <form id="loginForm" class="auth-form" autocomplete="on">
+                    <div class="form-group">
+                        <label for="loginEmail">Email address</label>
+                        <input id="loginEmail" name="email" type="email"
+                               placeholder="you@example.com" autocomplete="username"
+                               maxlength="254" required>
+                    </div>
+
+                    <div class="form-group password-field">
+                        <label for="loginPassword">Password</label>
+                        <input id="loginPassword" name="password" type="password"
+                               placeholder="Enter your password"
+                               autocomplete="current-password" maxlength="1024" required>
+                        <button type="button" class="reveal-button" data-reveal="loginPassword" aria-pressed="false">Show</button>
+                    </div>
+
+                    <button id="loginSubmit" class="primary-button auth-submit" type="submit">
+                        Sign in securely <span>→</span>
+                    </button>
+                </form>
+
+                <form id="registerForm" class="auth-form is-hidden" autocomplete="on">
+                    <div class="form-group">
+                        <label for="registerUsername">Username</label>
+                        <input id="registerUsername" name="username" type="text"
+                               placeholder="Choose a username" autocomplete="username"
+                               minlength="3" maxlength="50" required>
+                        <small>3–50 characters; letters, numbers, dots, hyphens and underscores.</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="registerEmail">Email address</label>
+                        <input id="registerEmail" name="email" type="email"
+                               placeholder="you@example.com" autocomplete="email"
+                               maxlength="254" required>
+                    </div>
+
+                    <div class="form-group password-field">
+                        <label for="registerPassword">Password</label>
+                        <input id="registerPassword" name="password" type="password"
+                               placeholder="At least 12 characters"
+                               autocomplete="new-password" minlength="12" maxlength="1024" required>
+                        <button type="button" class="reveal-button" data-reveal="registerPassword" aria-pressed="false">Show</button>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="registerPasswordConfirm">Confirm password</label>
+                        <input id="registerPasswordConfirm" name="passwordConfirm" type="password"
+                               placeholder="Enter your password again"
+                               autocomplete="new-password" minlength="12" maxlength="1024" required>
+                    </div>
+
+                    <button id="registerSubmit" class="primary-button auth-submit" type="submit">
+                        Open my account <span>→</span>
+                    </button>
+                </form>
+
+                <div id="authFeedback" class="auth-feedback" role="status" aria-live="polite"></div>
+                <p id="wrongPortalLink" class="portal-switch is-hidden">
+                    <a href="admin.html">Go to the operations console →</a>
+                </p>
+
+                <p class="auth-security-note">
+                    <span>◈</span>
+                    Passwords are hashed with Argon2id and every session is checked by the server.
+                    FinShield is an educational simulation and does not move real money.
+                </p>
+                <p class="portal-switch">FinShield staff? <a href="admin.html">Sign in to the operations console</a></p>
+            </section>
+        </div>
+    </section>
+
+
+<div class="app-shell is-hidden" id="appShell">
+
+    <aside class="sidebar">
+        <a href="index.html" class="brand" aria-label="FinShield home page">
+            <img class="brand-logo" src="assets/logo.svg" alt="">
+            <span class="brand-copy">
+                <strong>FinShield</strong>
+                <small>BANK · INVEST · PROTECT</small>
+            </span>
+        </a>
+
+        <div class="sidebar-label">MENU</div>
+
+        <nav class="navigation">
+            <a href="#home" class="nav-item" data-view="home">
+                <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10v9.5h13V10"/><path d="M10 19.5v-5h4v5"/></svg></span>
+                Home
+            </a>
+            <a href="#payments" class="nav-item" data-view="payments">
+                <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="2.5"/><path d="M3 10h18"/><path d="M7 15h4"/></svg></span>
+                Payments
+            </a>
+            <a href="#markets" class="nav-item" data-view="markets">
+                <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M7 15l4-5 3 3 5-6"/></svg></span>
+                Markets
+            </a>
+            <a href="#investments" class="nav-item" data-view="investments">
+                <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v10M9.5 9.5c0-1.2 1.1-2 2.5-2s2.5.8 2.5 2-1.1 1.7-2.5 2-2.5.8-2.5 2 1.1 2 2.5 2 2.5-.8 2.5-2"/></svg></span>
+                Investments
+            </a>
+            <a href="#safety" class="nav-item" data-view="safety">
+                <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 20 6v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg></span>
+                Safety
+            </a>
+        </nav>
+
+        <div class="sidebar-label">SYSTEM</div>
+
+        <div class="system-card">
+            <div class="system-indicator">
+                <span class="pulse-dot"></span>
+                FinShield API
+            </div>
+            <p id="sidebarApiStatus">Checking connection…</p>
+            <small>127.0.0.1:8080</small>
+        </div>
+
+        <div class="sidebar-footer">
+            <span class="footer-logo">FS</span>
+            <div>
+                <strong>Customer portal</strong>
+                <small>Educational simulation</small>
+            </div>
+        </div>
+        
+    </aside>
+
+    <main class="main-content">
+
+        <header class="topbar">
+            <div>
+                <button type="button" id="menuToggle" class="menu-toggle" aria-label="Open the menu">☰</button>
+                <div>
+                    <div class="breadcrumb" id="pageEyebrow"></div>
+                    <h1 id="pageTitle">FinShield</h1>
+                </div>
+            </div>
+
+            <div class="topbar-actions">
+                <span class="environment-tag">
+                    <span class="pulse-dot"></span>
+                    SIMULATION
+                </span>
+
+                <span id="apiStatus" class="api-status checking">
+                    <span class="status-dot"></span>
+                    Connecting
+                </span>
+
+                <button id="refreshButton" class="refresh-button" type="button">
+                    <span>↻</span>
+                    Refresh
+                </button>
+
+                <div class="user-identity" id="userIdentity" aria-live="polite">
+                    <span class="user-avatar" id="userAvatar">U</span>
+                    <span class="user-identity-copy">
+                        <strong id="userDisplayName">User</strong>
+                        <small id="userRoleBadge">CUSTOMER</small>
+                    </span>
+                </div>
+
+                <button id="logoutButton" class="logout-button" type="button">
+                    <span aria-hidden="true">↪</span>
+                    Sign out
+                </button>
+            </div>
+        </header>
+
+        <section class="view view-hidden" data-view-section="home" data-view-title="Home" data-view-eyebrow="Your money at a glance">
+            <div class="home-hero">
+                <div>
+                    <span class="section-eyebrow">YOUR MONEY TODAY</span>
+                    <h2 id="homeGreeting">Welcome</h2>
+                    <p class="home-date" id="homeDate">—</p>
+
+                    <p class="wealth-label">Total wealth with FinShield</p>
+                    <div class="wealth-amount" id="homeWealth">—</div>
+
+                    <div class="quick-actions">
+                        <button type="button" class="primary-button" data-go="payments">Send money</button>
+                        <button type="button" class="secondary-button" data-go="markets">Trade stocks</button>
+                        <button type="button" class="secondary-button" data-go="investments">Start a SIP</button>
+                        <button type="button" id="homeOpenAccount" class="secondary-button is-hidden" data-go="payments">Open a UPI account</button>
+                    </div>
+                </div>
+                <img class="home-card-art" src="assets/card.svg" alt="FinShield Black debit card">
+            </div>
+
+            <div class="home-stats">
+                <article class="home-card">
+                    <span class="label">UPI balance</span>
+                    <strong id="homeBalance">—</strong>
+                    <small id="homeUpi">—</small>
+                </article>
+                <article class="home-card">
+                    <span class="label">Trading cash</span>
+                    <strong id="homeCash">—</strong>
+                    <small>Ready to invest</small>
+                </article>
+                <article class="home-card">
+                    <span class="label">Portfolio value</span>
+                    <strong id="homePortfolio">—</strong>
+                    <small id="homeDayPnl">—</small>
+                </article>
+                <article class="home-card">
+                    <span class="label">Protection</span>
+                    <strong>11 checks</strong>
+                    <small>Run on every payment you send</small>
+                </article>
+            </div>
+
+            <div class="home-grid">
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">RECENT ACTIVITY</span>
+                        <h3>Payments</h3>
+                    </div>
+                    <button type="button" class="link-button" data-go="payments">See all →</button></div>
+                    <ul id="homeActivity" class="activity-list"></ul>
+                </article>
+
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">MARKET PULSE</span>
+                        <h3>Indices &amp; movers</h3>
+                    </div>
+                    <button type="button" class="link-button" data-go="markets">Markets →</button></div>
+                    <ul id="homeIndices" class="pulse-list"></ul>
+                    <ul id="homeMovers" class="mover-list"></ul>
+                </article>
+
+                <article class="panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">SECURITY CENTRE</span>
+                        <h3>Your protection</h3>
+                    </div></div>
+                    <ul id="homeSecurity" class="security-list"></ul>
+                    <p class="safety-tip"><strong>Remember:</strong> FinShield will never ask for your UPI PIN or a one-time password.
+                        You only enter your PIN to <em>send</em> money, never to receive it.</p>
+                    <button type="button" class="secondary-button" data-go="safety" style="margin-top:14px">Check a suspicious message</button>
+                </article>
+            </div>
+        </section>
+
+
+        <section class="view view-hidden" data-view-section="payments" data-view-title="Payments" data-view-eyebrow="UPI · send, receive and track">
+        <section id="payments" class="payments-grid">
+
+            <!-- My Account -->
+            <article class="panel account-panel">
+
+                <div class="panel-heading">
+                    <div>
+                        <span class="section-eyebrow">MY UPI ACCOUNT</span>
+                        <h3>Account &amp; Balance</h3>
+                        <p>Your linked payment account</p>
+                    </div>
+                </div>
+
+                <div id="accountDetails" class="account-details is-hidden">
+                    <span class="balance-label">Available balance</span>
+                    <strong id="accountBalance" class="balance-amount">—</strong>
+                    <div id="accountAlert" class="account-alert is-hidden" role="status"></div>
+                    <dl class="account-facts">
+                        <div><dt>UPI ID</dt><dd id="accountUpiId">—</dd></div>
+                        <div><dt>Account holder</dt><dd id="accountHolder">—</dd></div>
+                        <div><dt>Account number</dt><dd id="accountNumber">—</dd></div>
+                    </dl>
+
+                    <div class="limit-meter">
+                        <div class="limit-text">
+                            <span>Sent in the last 24 hours</span>
+                            <strong id="limitUsage">—</strong>
+                        </div>
+                        <div class="limit-bar"><span id="limitBar"></span></div>
+                        <small id="limitNote"></small>
+                    </div>
+
+                    <div class="pin-row">
+                        <span>UPI PIN</span>
+                        <strong id="pinStatus">—</strong>
+                        <button type="button" id="pinToggleButton" class="link-button">Set PIN</button>
+                    </div>
+
+                    <form id="pinForm" class="pin-form is-hidden">
+                        <div class="form-group" id="currentPinGroup">
+                            <label for="currentPin">Current PIN</label>
+                            <input id="currentPin" type="password" inputmode="numeric"
+                                   autocomplete="off" maxlength="6">
+                        </div>
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label for="newPin">New PIN</label>
+                                <input id="newPin" type="password" inputmode="numeric"
+                                       autocomplete="off" maxlength="6" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="confirmPin">Confirm PIN</label>
+                                <input id="confirmPin" type="password" inputmode="numeric"
+                                       autocomplete="off" maxlength="6" required>
+                            </div>
+                        </div>
+                        <small class="pin-help">4 or 6 digits. Avoid easy PINs like 123456 or 000000.</small>
+                        <button type="submit" id="savePinButton" class="secondary-button">Save PIN</button>
+                    </form>
+
+                    <div class="receive-box">
+                        <span>Receive money: share your payment link</span>
+                        <code id="receiveLink">—</code>
+                        <button type="button" id="copyLinkButton" class="link-button">Copy link</button>
+                    </div>
+                </div>
+
+                <form id="createAccountForm" class="is-hidden">
+                    <p class="form-hint">
+                        Create a UPI ID to start sending money. New accounts get a
+                        simulated opening balance of ₹10,000.
+                    </p>
+
+                    <div class="form-group">
+                        <label for="newUpiId">UPI ID</label>
+                        <input id="newUpiId" type="text" placeholder="yourname@finbank"
+                               autocomplete="off" maxlength="100" required>
+                        <small>Letters, digits, dots, hyphens or underscores, then @bank.</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="newFullName">Account holder name</label>
+                        <input id="newFullName" type="text" placeholder="Full name"
+                               maxlength="120" required>
+                    </div>
+
+                    <button type="submit" id="createAccountButton" class="primary-button">
+                        Create UPI account <span>→</span>
+                    </button>
+                </form>
+
+                <div id="accountFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+            </article>
+
+            <!-- Send Money -->
+            <article class="panel send-panel">
+
+                <div class="panel-heading">
+                    <div>
+                        <span class="section-eyebrow">SEND MONEY</span>
+                        <h3>Pay by UPI ID</h3>
+                        <p>Verify the payee's name before you pay</p>
+                    </div>
+                </div>
+
+                <form id="paymentForm">
+
+                    <div class="form-group">
+                        <label for="payeeUpiId">Payee UPI ID</label>
+                        <div class="input-with-button">
+                            <input id="payeeUpiId" type="text" placeholder="friend@finbank or upi://pay link"
+                                   autocomplete="off" maxlength="300" required>
+                            <button type="button" id="verifyPayeeButton" class="secondary-button">
+                                Verify
+                            </button>
+                        </div>
+                        <div id="payeeName" class="payee-chip is-hidden" aria-live="polite"></div>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="paymentAmount">Amount</label>
+                        <div class="amount-input">
+                            <span>₹</span>
+                            <input id="paymentAmount" type="text" placeholder="0.00"
+                                   inputmode="decimal" required>
+                        </div>
+                        <small>Up to ₹1,00,000 per payment (UPI limit).</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="paymentPin">UPI PIN</label>
+                        <input id="paymentPin" type="password" inputmode="numeric"
+                               autocomplete="off" maxlength="6" placeholder="••••••" required>
+                        <small>Never share your UPI PIN. You only need it to send money, never to receive it.</small>
+                    </div>
+
+                    <button type="submit" id="payButton" class="primary-button" disabled>
+                        Pay <span>→</span>
+                    </button>
+
+                    <div id="paymentFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+                </form>
+
+            </article>
+
+            <!-- Payment History -->
+            <article class="panel history-panel">
+
+                <div class="panel-heading">
+                    <div>
+                        <span class="section-eyebrow">STATEMENT</span>
+                        <h3>Payment History</h3>
+                        <p>Your last 10 payments</p>
+                    </div>
+                </div>
+
+                <ul id="paymentHistory" class="payment-history">
+                    <li class="empty-table">No payments yet.</li>
+                </ul>
+
+            </article>
+
+        </section>
+        </section>
+
+
+        <section class="view view-hidden" data-view-section="markets" data-view-title="Markets" data-view-eyebrow="Simulated NSE-style exchange">
+        <section id="markets" class="markets-section">
+
+            <div class="fraud-header">
+                <div>
+                    <span class="section-eyebrow">STOCK MARKET · SIMULATED</span>
+                    <h2>Stock Market</h2>
+                    <p>Equity delivery on a simulated NSE-style exchange. Prices are simulated, not live market data.</p>
+                </div>
+                <span id="marketSession" class="market-session">—</span>
+            </div>
+
+            <!-- Indices -->
+            <div id="indexStrip" class="index-strip" aria-label="Market indices"></div>
+
+            <!-- Price alert notifications -->
+            <div id="alertToasts" class="alert-toasts" aria-live="polite"></div>
+
+            <!-- Trading account -->
+            <article class="panel trading-account">
+                <div class="trading-figures">
+                    <div><span class="metric-label">Available to trade</span><strong id="tradeAvailable">—</strong></div>
+                    <div><span class="metric-label">Blocked for orders</span><strong id="tradeBlocked">—</strong></div>
+                    <div><span class="metric-label">Invested</span><strong id="tradeInvested">—</strong></div>
+                    <div><span class="metric-label">Current value</span><strong id="tradeCurrent">—</strong></div>
+                    <div><span class="metric-label">Today's P&amp;L</span><strong id="tradeDayPnl">—</strong></div>
+                    <div><span class="metric-label">Unrealised P&amp;L</span><strong id="tradePnl">—</strong></div>
+                    <div><span class="metric-label">Realised P&amp;L</span><strong id="tradeRealized">—</strong></div>
+                </div>
+                <form id="fundsForm" class="funds-form">
+                    <input id="fundsAmount" type="text" inputmode="decimal" placeholder="Amount (₹)" aria-label="Amount in rupees">
+                    <input id="fundsPin" type="password" inputmode="numeric" maxlength="6" placeholder="UPI PIN" aria-label="UPI PIN" autocomplete="off">
+                    <button type="submit" class="secondary-button approve" data-direction="add">Add funds</button>
+                    <button type="submit" class="secondary-button" data-direction="withdraw">Withdraw</button>
+                    <button type="button" id="killSwitchButton" class="secondary-button danger"
+                            title="Cancel all your open orders and stop trading until the next trading day">Kill switch</button>
+                </form>
+                <div id="fundsFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                <div id="tradingSuspendedNotice" class="account-alert frozen is-hidden" role="status">
+                    Your trading account is suspended by market surveillance. You can cancel orders and
+                    withdraw funds, but you cannot place new orders. Contact support for details.
+                </div>
+                <div id="killSwitchNotice" class="account-alert is-hidden" role="status"></div>
+            </article>
+
+            <div class="market-grid">
+
+                <!-- Watchlist -->
+                <article class="panel watchlist-panel">
+                    <div class="panel-heading"><div>
+                        <span class="section-eyebrow">MARKET WATCH</span>
+                        <h3>Instruments</h3>
+                    </div></div>
+                    <div class="watch-tabs" role="tablist">
+                        <button type="button" class="watch-tab active" data-view="all">All</button>
+                        <button type="button" class="watch-tab" data-view="mine">★ Mine</button>
+                        <button type="button" class="watch-tab" data-view="gainers">Gainers</button>
+                        <button type="button" class="watch-tab" data-view="losers">Losers</button>
+                        <button type="button" class="watch-tab" data-view="active">Active</button>
+                    </div>
+                    <div class="watch-filters">
+                        <input id="watchSearch" type="search" placeholder="Search" aria-label="Search stocks">
+                        <select id="sectorFilter" aria-label="Sector"><option value="">All sectors</option></select>
+                    </div>
+                    <table class="market-table watchlist">
+                        <thead><tr><th>Symbol</th><th>LTP</th><th>Change</th></tr></thead>
+                        <tbody id="watchlistBody"></tbody>
+                    </table>
+                </article>
+
+                <!-- Selected instrument -->
+                <article class="panel instrument-panel">
+                    <div class="instrument-head">
+                        <div>
+                            <span class="section-eyebrow" id="instrumentSymbol">—</span>
+                            <h3 id="instrumentName">Select an instrument</h3>
+                        </div>
+                        <div class="instrument-price">
+                            <strong id="instrumentLtp">—</strong>
+                            <span id="instrumentChange">—</span>
+                        </div>
+                    </div>
+                    <div class="instrument-actions">
+                        <button type="button" id="watchToggle" class="link-button">☆ Add to watchlist</button>
+                        <form id="alertForm" class="alert-form">
+                            <span>Alert me when price goes</span>
+                            <select id="alertDirection" aria-label="Direction">
+                                <option value="above">above</option>
+                                <option value="below">below</option>
+                            </select>
+                            <input id="alertPrice" type="text" inputmode="decimal" placeholder="₹" aria-label="Alert price">
+                            <button type="submit" class="secondary-button">Set alert</button>
+                        </form>
+                    </div>
+                    <div id="alertFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                    <p id="instrumentStats" class="instrument-stats">—</p>
+                    <p id="instrumentAsm" class="account-alert is-hidden" role="status"></p>
+                    <div id="candleChart" class="candle-chart" role="img" aria-label="One-minute price chart"></div>
+
+                    <div class="depth-and-ticket">
+                        <div>
+                            <h4 class="mini-heading">Market depth</h4>
+                            <table class="market-table depth">
+                                <thead><tr><th>Bid qty</th><th>Bid</th><th>Ask</th><th>Ask qty</th></tr></thead>
+                                <tbody id="depthBody"></tbody>
+                            </table>
+                            <p id="depthTotals" class="depth-totals"></p>
+                            <h4 class="mini-heading">Recent trades</h4>
+                            <ul id="tapeList" class="tape-list"></ul>
+                        </div>
+
+                        <form id="orderForm" class="order-ticket">
+                            <div class="side-toggle" role="group" aria-label="Buy or sell">
+                                <button type="button" id="sideBuy" class="side-button buy active">Buy</button>
+                                <button type="button" id="sideSell" class="side-button sell">Sell</button>
+                            </div>
+                            <div class="form-group">
+                                <label for="orderType">Order type</label>
+                                <select id="orderType">
+                                    <option value="limit">Limit</option>
+                                    <option value="market">Market</option>
+                                    <option value="stop_limit">Stop-loss limit (SL)</option>
+                                    <option value="stop_market">Stop-loss market (SL-M)</option>
+                                </select>
+                            </div>
+                            <div class="ticket-row">
+                                <div class="form-group">
+                                    <label for="orderQuantity">Quantity</label>
+                                    <input id="orderQuantity" type="number" min="1" step="1" value="1">
+                                </div>
+                                <div class="form-group" id="limitPriceGroup">
+                                    <label for="orderPrice">Price (₹)</label>
+                                    <input id="orderPrice" type="text" inputmode="decimal">
+                                </div>
+                            </div>
+                            <div class="ticket-row">
+                                <div class="form-group is-hidden" id="triggerGroup">
+                                    <label for="orderTrigger">Trigger (₹)</label>
+                                    <input id="orderTrigger" type="text" inputmode="decimal">
+                                </div>
+                                <div class="form-group">
+                                    <label for="orderValidity">Validity</label>
+                                    <select id="orderValidity">
+                                        <option value="day">DAY</option>
+                                        <option value="ioc">IOC</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <p id="orderEstimate" class="order-estimate">—</p>
+                            <button type="submit" id="orderSubmit" class="primary-button">Buy</button>
+                            <div id="orderFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                        </form>
+                    </div>
+                </article>
+            </div>
+
+            <!-- Portfolio -->
+            <article class="panel">
+                <div id="portfolioTabs" class="portfolio-tabs" role="tablist">
+                    <button type="button" class="tab-button active" data-tab="holdingsTab">Holdings</button>
+                    <button type="button" class="tab-button" data-tab="ordersTab">Orders</button>
+                    <button type="button" class="tab-button" data-tab="tradesTab">Trades &amp; charges</button>
+                    <button type="button" class="tab-button" data-tab="alertsTab">Alerts</button>
+                </div>
+                <div id="holdingsTab" class="portfolio-pane">
+                    <div id="allocationBar" class="allocation-bar" aria-label="Allocation by sector"></div>
+                    <ul id="allocationLegend" class="allocation-legend"></ul>
+                    <table class="market-table">
+                        <thead><tr><th>Symbol</th><th>Qty</th><th>Avg price</th><th>LTP</th><th>Current value</th><th>Day's P&amp;L</th><th>P&amp;L</th></tr></thead>
+                        <tbody id="holdingsBody"></tbody>
+                    </table>
+                </div>
+                <div id="ordersTab" class="portfolio-pane is-hidden">
+                    <table class="market-table">
+                        <thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Type</th><th>Qty</th><th>Price</th><th>Status</th><th></th></tr></thead>
+                        <tbody id="ordersBody"></tbody>
+                    </table>
+                </div>
+                <div id="tradesTab" class="portfolio-pane is-hidden">
+                    <table class="market-table">
+                        <thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Qty × Price</th><th>Charges</th><th>Net</th><th>Settles</th></tr></thead>
+                        <tbody id="tradesBody"></tbody>
+                    </table>
+                </div>
+                <div id="alertsTab" class="portfolio-pane is-hidden">
+                    <table class="market-table">
+                        <thead><tr><th>Symbol</th><th>Condition</th><th>Status</th><th>Set</th><th></th></tr></thead>
+                        <tbody id="alertsBody"></tbody>
+                    </table>
+                </div>
+            </article>
+
+        </section>
+        </section>
+
+
+        <section class="view view-hidden" data-view-section="investments" data-view-title="Investments" data-view-eyebrow="GTT · SIP · dividends · tax">
+        <section class="markets-section">
+            <!-- Investor tools (Milestone 36) -->
+            <article class="panel investor-panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">INVESTOR TOOLS</span>
+                    <h3>GTT, SIP, dividends and tax</h3>
+                </div></div>
+                <div id="investorTabs" class="portfolio-tabs" role="tablist">
+                    <button type="button" class="tab-button active" data-tab="gttPane">GTT orders</button>
+                    <button type="button" class="tab-button" data-tab="sipPane">SIP</button>
+                    <button type="button" class="tab-button" data-tab="actionsPane">Dividends &amp; actions</button>
+                    <button type="button" class="tab-button" data-tab="taxPane">Tax P&amp;L</button>
+                    <button type="button" class="tab-button" data-tab="notePane">Contract note</button>
+                </div>
+                <div id="investorFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+                <div id="gttPane" class="investor-pane">
+                    <p class="pane-help">A GTT (Good Till Triggered) waits up to a year and places a limit order when the price reaches the trigger. Nothing is blocked until then. An OCO exits a holding at a stop-loss or a target, whichever comes first.</p>
+                    <form id="gttForm" class="investor-form">
+                        <div class="form-group"><label for="gttSymbol">Symbol</label><input id="gttSymbol" type="text" maxlength="16" placeholder="e.g. ITC" required></div>
+                        <div class="form-group"><label for="gttType">Type</label>
+                            <select id="gttType"><option value="single">Single trigger</option><option value="oco">OCO (stop-loss + target)</option></select></div>
+                        <div class="form-group"><label for="gttSide">Side</label>
+                            <select id="gttSide"><option value="buy">Buy</option><option value="sell">Sell</option></select></div>
+                        <div class="form-group"><label for="gttQuantity">Quantity</label><input id="gttQuantity" type="text" inputmode="numeric" value="1"></div>
+                        <div class="form-group"><label for="gttTrigger" id="gttTriggerLabel">Trigger (₹)</label><input id="gttTrigger" type="text" inputmode="decimal"></div>
+                        <div class="form-group"><label for="gttLimit" id="gttLimitLabel">Limit price (₹)</label><input id="gttLimit" type="text" inputmode="decimal"></div>
+                        <div class="form-group oco-only is-hidden"><label for="gttTargetTrigger">Target trigger (₹)</label><input id="gttTargetTrigger" type="text" inputmode="decimal"></div>
+                        <div class="form-group oco-only is-hidden"><label for="gttTargetLimit">Target limit (₹)</label><input id="gttTargetLimit" type="text" inputmode="decimal"></div>
+                        <button type="submit" class="secondary-button approve">Create GTT</button>
+                    </form>
+                    <table class="market-table">
+                        <thead><tr><th>Symbol</th><th>Type</th><th>Side · Qty</th><th>Trigger → limit</th><th>Status</th><th>Expires</th><th></th></tr></thead>
+                        <tbody id="gttBody"></tbody>
+                    </table>
+                </div>
+
+                <div id="sipPane" class="investor-pane is-hidden">
+                    <p class="pane-help">A stock SIP buys whole shares for a fixed amount every day, week or month, at the market price. The first instalment is bought on the next scheduled run.</p>
+                    <form id="sipForm" class="investor-form">
+                        <div class="form-group"><label for="sipSymbol">Symbol</label><input id="sipSymbol" type="text" maxlength="16" placeholder="e.g. ITC" required></div>
+                        <div class="form-group"><label for="sipAmount">Amount (₹)</label><input id="sipAmount" type="text" inputmode="decimal" placeholder="1000"></div>
+                        <div class="form-group"><label for="sipFrequency">Every</label>
+                            <select id="sipFrequency"><option value="monthly">Month</option><option value="weekly">Week</option><option value="daily">Day</option></select></div>
+                        <button type="submit" class="secondary-button approve">Start SIP</button>
+                    </form>
+                    <table class="market-table">
+                        <thead><tr><th>Symbol</th><th>Amount</th><th>Every</th><th>Instalments</th><th>Invested</th><th>Next</th><th>Status</th><th></th></tr></thead>
+                        <tbody id="sipBody"></tbody>
+                    </table>
+                </div>
+
+                <div id="actionsPane" class="investor-pane is-hidden">
+                    <p id="dividendSummary" class="pane-help">—</p>
+                    <table class="market-table">
+                        <thead><tr><th>Date</th><th>Symbol</th><th>Action</th><th>Held</th><th>Received</th><th>TDS</th></tr></thead>
+                        <tbody id="entitlementBody"></tbody>
+                    </table>
+                    <h4 class="pane-subheading">Announced</h4>
+                    <ul id="announcedList" class="compact-list"></ul>
+                </div>
+
+                <div id="taxPane" class="investor-pane is-hidden">
+                    <div class="tax-controls">
+                        <label for="taxYear">Financial year</label>
+                        <select id="taxYear"></select>
+                        <button type="button" id="taxCsvButton" class="secondary-button">Download CSV</button>
+                    </div>
+                    <div class="tax-cards">
+                        <div><span class="metric-label">Short-term gain</span><strong id="taxShort">—</strong></div>
+                        <div><span class="metric-label">Long-term gain</span><strong id="taxLong">—</strong></div>
+                        <div><span class="metric-label">LTCG exemption used</span><strong id="taxExempt">—</strong></div>
+                        <div><span class="metric-label">Estimated tax</span><strong id="taxEstimate">—</strong></div>
+                    </div>
+                    <p id="taxNote" class="pane-help">—</p>
+                    <table class="market-table">
+                        <thead><tr><th>Symbol</th><th>Qty</th><th>Bought</th><th>Sold</th><th>Term</th><th>Cost</th><th>Sale value</th><th>Gain</th></tr></thead>
+                        <tbody id="taxBody"></tbody>
+                    </table>
+                </div>
+
+                <div id="notePane" class="investor-pane is-hidden">
+                    <div class="tax-controls">
+                        <label for="noteDate">Trade date</label>
+                        <input id="noteDate" type="date">
+                        <span id="noteNumber" class="pane-help"></span>
+                    </div>
+                    <div class="tax-cards">
+                        <div><span class="metric-label">Bought</span><strong id="noteBought">—</strong></div>
+                        <div><span class="metric-label">Sold</span><strong id="noteSold">—</strong></div>
+                        <div><span class="metric-label">Charges</span><strong id="noteCharges">—</strong></div>
+                        <div><span class="metric-label">Net</span><strong id="noteNet">—</strong></div>
+                    </div>
+                    <p id="noteBreakdown" class="pane-help">—</p>
+                    <table class="market-table">
+                        <thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Qty × Price</th><th>Value</th><th>Charges</th><th>Settles</th></tr></thead>
+                        <tbody id="noteBody"></tbody>
+                    </table>
+                </div>
+            </article>
+        </section>
+        </section>
+
+
+        <section class="view view-hidden" data-view-section="safety" data-view-title="Safety" data-view-eyebrow="Scam check and safety tips">
+        <section id="scam-check" class="scam-section">
+            <article class="panel scam-panel">
+
+                <div class="panel-heading">
+                    <div>
+                        <span class="section-eyebrow">SCAM CHECK</span>
+                        <h3>Is this message a scam?</h3>
+                        <p>Paste an SMS, WhatsApp or e-mail message. FinShield looks for scam phrases, fake bank links and lookalike UPI IDs.</p>
+                    </div>
+                </div>
+
+                <form id="scamForm" class="scam-form">
+                    <div class="form-group">
+                        <label for="scamMessage">Message</label>
+                        <textarea id="scamMessage" rows="4" maxlength="2000"
+                                  placeholder="Dear customer, your KYC has expired. Update immediately at ..."></textarea>
+                    </div>
+                    <button type="submit" id="scamCheckButton" class="secondary-button">Check message</button>
+                    <div id="scamFeedback" class="form-feedback" role="status" aria-live="polite"></div>
+                </form>
+
+                <div id="scamResult" class="scam-result is-hidden" aria-live="polite">
+                    <strong id="scamVerdict" class="scam-verdict">—</strong>
+                    <p id="scamHighlighted" class="scam-highlighted"></p>
+                    <div class="scam-columns">
+                        <div>
+                            <h4>What we found</h4>
+                            <ul id="scamFindings" class="scam-list"></ul>
+                        </div>
+                        <div>
+                            <h4>What to do</h4>
+                            <ul id="scamAdvice" class="scam-list"></ul>
+                        </div>
+                    </div>
+                    <small>Suspected fraud? Call the national cyber-crime helpline 1930 or report at cybercrime.gov.in.</small>
+                </div>
+
+            </article>
+        </section>
+            <article class="panel safety-panel">
+                <div class="panel-heading"><div>
+                    <span class="section-eyebrow">STAY SAFE</span>
+                    <h3>Five rules that stop most UPI frauds</h3>
+                </div></div>
+                <ol class="safety-rules">
+                    <li><strong>Your PIN is only for paying.</strong> You never need it to receive money: a "collect request" asking for your PIN is a scam.</li>
+                    <li><strong>No bank asks for your PIN or OTP</strong> by call, SMS or WhatsApp, and no one needs your screen shared.</li>
+                    <li><strong>Check the name</strong> FinShield shows before you pay. Lookalike UPI IDs (paytm-kyc@, sbi-help@) are traps.</li>
+                    <li><strong>Urgency is a red flag.</strong> "Account blocked", "KYC expires today" and prize messages are designed to rush you.</li>
+                    <li><strong>Report quickly.</strong> Raise a complaint on a payment in Payments: money still with the receiver can be put on hold.</li>
+                </ol>
+            </article>
+        </section>
+
+        <footer class="main-footer">
+            <span>FINSHIELD © 2026</span>
+            <span>An educational simulation · not a bank or a broker · prices are simulated</span>
+            <span class="footer-live">
+                <span class="pulse-dot"></span>
+                <a href="index.html">finshield home</a>
+            </span>
+        </footer>
+
+    </main>
+</div>
+
+</body>
+</html>

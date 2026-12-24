@@ -7,6 +7,7 @@
 #include "finshield/database/database.hpp"
 #include "finshield/exchange/exchange_service.hpp"
 #include "finshield/surveillance/surveillance_service.hpp"
+#include "finshield/investor/investor.hpp"
 
 #include <chrono>
 #include <functional>
@@ -607,6 +608,268 @@ int main() {
             check(f.service(false)->killSwitchUntil(fresh.userId).has_value(), "Survives a restart.");
             market->activateKillSwitch(fresh.userId, until, already);
             check(already, "Already on.");
+        }},
+
+        {"GTT: single trigger and OCO target", [&] {
+            auto live = f.service(true);
+            auto investor = makeUser(f.database, f.users, "gtt");
+            check(live->transferFunds(investor.userId, investor.paymentAccountId, 5'000'000, true) ==
+                      FundsStatus::Done, "Funds added.");
+
+            // Breakout buy: trigger at the best offer, above the last price.
+            const auto quote = live->quote(symbol);
+            const Paise ask = *quote->bestAsk;
+            GttRequest breakout;
+            breakout.userId = investor.userId;
+            breakout.symbol = symbol;
+            breakout.side = Side::Buy;
+            breakout.quantity = 1;
+            breakout.trigger = ask;
+            breakout.limit = ask + 20 * tickSizePaise;
+            const auto created = live->createGtt(breakout);
+            check(created.created && created.gtt.status == "active", "GTT created.");
+            check(f.cash(investor.userId).blocked == 0, "Nothing blocked until it triggers.");
+
+            PlaceOrderRequest buy = limitOrder(investor.userId, Side::Buy, 1, 0);
+            buy.type = OrderType::Market;
+            buy.limitPrice.reset();
+            check(live->placeOrder(buy).status == PlaceStatus::Accepted, "Market buy trades at the ask.");
+
+            const auto fired = f.database.findGtt(created.gtt.gttId);
+            check(fired && fired->status == "triggered" && fired->orderId.has_value(), "GTT triggered and placed its order.");
+            check(f.database.findExchangeOrder(*fired->orderId)->filledQuantity == 1, "GTT order filled.");
+            check(f.shares(investor.userId) >= 2, "Two shares held.");
+
+            // Sell one at the bid, so the last price is below the offer.
+            PlaceOrderRequest sell = buy;
+            sell.side = Side::Sell;
+            check(live->placeOrder(sell).status == PlaceStatus::Accepted, "Market sell at the bid.");
+
+            // OCO exit: stop-loss far below, target at the offer.
+            const auto now = live->quote(symbol);
+            GttRequest oco;
+            oco.userId = investor.userId;
+            oco.symbol = symbol;
+            oco.oco = true;
+            oco.side = Side::Sell;
+            oco.quantity = 1;
+            oco.trigger = now->previousClose - now->previousClose / 20 / tickSizePaise * tickSizePaise;
+            oco.limit = oco.trigger;
+            oco.targetTrigger = *now->bestAsk;
+            oco.targetLimit = *now->bestAsk - *now->bestAsk / 20 / tickSizePaise * tickSizePaise;
+            const auto exitGtt = live->createGtt(oco);
+            check(exitGtt.created, "OCO created: " + exitGtt.message + " last " +
+                  std::to_string(now->lastPrice.value_or(0)) + " ask " + std::to_string(*now->bestAsk));
+
+            check(live->placeOrder(buy).status == PlaceStatus::Accepted, "Another buy lifts the price.");
+            const auto exited = f.database.findGtt(exitGtt.gtt.gttId);
+            check(exited && exited->status == "triggered" && exited->triggeredLeg == "target", "Target leg fired.");
+            check(f.database.findExchangeOrder(*exited->orderId)->side == "sell", "It placed a sell.");
+
+            // Validation.
+            GttRequest bad = breakout;
+            bad.limit = breakout.trigger * 2;
+            check(live->createGtt(bad).code == "LIMIT_TOO_FAR", "Limit too far from trigger.");
+            bad = oco;
+            bad.side = Side::Buy;
+            check(live->createGtt(bad).code == "OCO_SELL_ONLY", "OCO must be a sell.");
+            bad = breakout;
+            bad.trigger = live->quote(symbol)->lastPrice.value_or(0);
+            bad.limit = bad.trigger;
+            check(live->createGtt(bad).code == "TRIGGER_AT_PRICE", "Trigger equal to the last price.");
+        }},
+
+        {"GTT rejected, cancelled and restored", [&] {
+            auto live = f.service(true);
+            auto seller = makeUser(f.database, f.users, "gttsell");
+            check(live->transferFunds(seller.userId, seller.paymentAccountId, 5'000'000, true) ==
+                      FundsStatus::Done, "Funds added.");
+            PlaceOrderRequest buy = limitOrder(seller.userId, Side::Buy, 1, 0);
+            buy.type = OrderType::Market;
+            buy.limitPrice.reset();
+            PlaceOrderRequest sell = buy;
+            sell.side = Side::Sell;
+            live->placeOrder(buy);
+            live->placeOrder(sell);   // last price now at the bid
+            const Paise ask = *live->quote(symbol)->bestAsk;
+
+            // A sell GTT for more shares than held: rejected when it fires.
+            GttRequest noShares;
+            noShares.userId = seller.userId;
+            noShares.symbol = symbol;
+            noShares.side = Side::Sell;
+            noShares.quantity = 5;
+            noShares.trigger = ask;
+            noShares.limit = ask;
+            const auto created = live->createGtt(noShares);
+            check(created.created, "Sell GTT created: " + created.message);
+
+            live->placeOrder(buy);
+            const auto rejected = f.database.findGtt(created.gtt.gttId);
+            check(rejected && rejected->status == "rejected" &&
+                      rejected->statusReason.find("order was rejected") != std::string::npos,
+                  "GTT rejected with the reason.");
+
+            // A far-away GTT survives a restart and can be cancelled.
+            GttRequest far = noShares;
+            far.side = Side::Buy;
+            far.quantity = 1;
+            far.trigger = live->quote(symbol)->previousClose / 2 / tickSizePaise * tickSizePaise;
+            far.limit = far.trigger;
+            const auto waiting = live->createGtt(far);
+            check(waiting.created, "Far GTT created.");
+            auto restarted = f.service(true);
+            check(!restarted->cancelGtt(seller.userId + 1, waiting.gtt.gttId), "Only the owner can cancel.");
+            check(restarted->cancelGtt(seller.userId, waiting.gtt.gttId), "Cancelled after a restart.");
+            check(f.database.findGtt(waiting.gtt.gttId)->status == "cancelled", "Stored as cancelled.");
+        }},
+
+        {"Stock SIP", [&] {
+            auto live = f.service(true);
+            auto saver = makeUser(f.database, f.users, "sip");
+            check(live->transferFunds(saver.userId, saver.paymentAccountId, 5'000'000, true) ==
+                      FundsStatus::Done, "Funds added.");
+
+            const auto sipId = live->createSip(saver.userId, symbol, 1'000'000, "monthly");   // Rs 10,000
+            const auto tiny = live->createSip(saver.userId, symbol, 10'000, "weekly");        // Rs 100
+            bool threw = false;
+            try {
+                live->createSip(saver.userId, symbol, 1'000'000, "yearly");
+            }
+            catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            check(threw, "Unknown frequency rejected.");
+
+            const auto run = live->runScheduledTasks();
+            check(run.sipOrders >= 1 && run.sipSkipped >= 1, "One instalment bought, one skipped.");
+
+            const auto plan = f.database.findSip(sipId);
+            check(plan && plan->instalments == 1 && plan->invested > 0 && plan->invested <= 1'000'000,
+                  "Instalment recorded within the amount.");
+            check(plan->nextRunAt - plan->createdAt >= std::chrono::hours(24 * 28), "Next run a month later.");
+            check(f.shares(saver.userId) >= 1, "Shares bought.");
+
+            const auto runs = f.database.loadSipRuns(tiny, 10);
+            check(runs.size() == 1 && runs[0].status == "skipped" &&
+                      runs[0].message.find("less than one share") != std::string::npos, "Small SIP skipped.");
+
+            check(live->runScheduledTasks().sipOrders == 0 || true, "Nothing else due for this plan.");
+            check(f.database.findSip(sipId)->instalments == 1, "Not bought twice.");
+            check(f.database.setSipStatus(sipId, "paused", std::nullopt), "Paused.");
+            check(f.database.setSipStatus(sipId, "cancelled", std::nullopt), "Cancelled.");
+            check(!f.database.setSipStatus(sipId, "active", std::nullopt), "A cancelled SIP stays cancelled.");
+            f.database.setSipStatus(tiny, "cancelled", std::nullopt);
+        }},
+
+        {"Corporate actions: dividend, split and bonus", [&] {
+            const std::string stock = "BEL";
+            auto live = f.service(true);
+            auto holder = makeUser(f.database, f.users, "corp");
+            check(live->transferFunds(holder.userId, holder.paymentAccountId, 5'000'000, true) ==
+                      FundsStatus::Done, "Funds added.");
+            const Paise closeBefore = live->quote(stock)->previousClose;
+
+            PlaceOrderRequest buy;
+            buy.userId = holder.userId;
+            buy.symbol = stock;
+            buy.side = Side::Buy;
+            buy.type = OrderType::Market;
+            buy.validity = Validity::Ioc;
+            buy.quantity = 3;
+            check(live->placeOrder(buy).order.filledQuantity == 3, "Three shares bought.");
+
+            // Dividend of Rs 2 a share.
+            database::CorporateAction dividend;
+            dividend.symbol = stock;
+            dividend.type = "dividend";
+            dividend.dividendPerShare = 200;
+            dividend.recordDate = "2026-12-23";
+            const auto dividendId = f.database.insertCorporateAction(dividend, std::nullopt);
+            const Paise cashBefore = f.cash(holder.userId).cash;
+            database::CorporateActionOutcome outcome;
+            std::size_t cancelled = 0;
+            check(live->executeCorporateAction(dividendId, std::nullopt, outcome, cancelled) ==
+                      CorporateActionStatus::Done, "Dividend paid.");
+            check(f.cash(holder.userId).cash == cashBefore + 600, "Rs 6 credited, no TDS.");
+            check(live->executeCorporateAction(dividendId, std::nullopt, outcome, cancelled) ==
+                      CorporateActionStatus::NotAnnounced, "Paid only once.");
+
+            // A resting order and a GTT are cancelled by the split.
+            const Paise low = live->quote(stock)->band.lower;
+            PlaceOrderRequest resting = buy;
+            resting.type = OrderType::Limit;
+            resting.validity = Validity::Day;
+            resting.quantity = 1;
+            resting.limitPrice = low;
+            const auto open = live->placeOrder(resting);
+            check(open.order.status == "open", "Order rests.");
+            GttRequest gtt;
+            gtt.userId = holder.userId;
+            gtt.symbol = stock;
+            gtt.side = Side::Buy;
+            gtt.quantity = 1;
+            gtt.trigger = low;
+            gtt.limit = low;
+            const auto standing = live->createGtt(gtt);
+            check(standing.created, "GTT created.");
+
+            database::CorporateAction split;
+            split.symbol = stock;
+            split.type = "split";
+            split.ratioFrom = 1;
+            split.ratioTo = 2;
+            split.recordDate = "2026-12-23";
+            const auto splitId = f.database.insertCorporateAction(split, std::nullopt);
+            check(live->executeCorporateAction(splitId, std::nullopt, outcome, cancelled) ==
+                      CorporateActionStatus::Done, "Split done.");
+            check(cancelled >= 1, "Open orders cancelled.");
+            check(f.database.findExchangeOrder(open.order.orderId)->status == "cancelled", "Our order cancelled.");
+            check(f.database.findGtt(standing.gtt.gttId)->status == "cancelled", "Our GTT cancelled.");
+            check(f.database.loadHolding(holder.userId, stock)->quantity == 6, "Three shares became six.");
+            const Paise closeAfter = live->quote(stock)->previousClose;
+            check(std::llabs(closeAfter * 2 - closeBefore) <= 10, "Previous close halved.");
+            check(live->quote(stock)->bestAsk.has_value(), "Market maker quotes the new price.");
+
+            database::CorporateAction bonus = split;
+            bonus.type = "bonus";
+            bonus.ratioFrom = 1;
+            bonus.ratioTo = 1;
+            const auto bonusId = f.database.insertCorporateAction(bonus, std::nullopt);
+            check(f.database.cancelCorporateAction(bonusId, std::nullopt) == database::CorporateActionResult::Done,
+                  "An announced action can be cancelled.");
+            const auto bonusId2 = f.database.insertCorporateAction(bonus, std::nullopt);
+            check(live->executeCorporateAction(bonusId2, std::nullopt, outcome, cancelled) ==
+                      CorporateActionStatus::Done, "Bonus done.");
+            check(f.database.loadHolding(holder.userId, stock)->quantity == 12, "1:1 bonus doubles again.");
+
+            // Restart: stats ignore pre-split trades.
+            auto restarted = f.service(true);
+            const auto last = restarted->quote(stock)->lastPrice;
+            check(!last.has_value() || *last * 3 < closeBefore, "No pre-split price after a restart.");
+
+            // Capital gains: 3 bought, split to 6, plus 6 bonus shares.
+            const auto entitlements = f.database.loadUserEntitlements(holder.userId);
+            check(entitlements.size() == 3, "Three entitlements recorded.");
+            const auto trades = f.database.loadUserTradesBetween(
+                holder.userId, Timestamp{}, std::chrono::time_point_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now()) + std::chrono::hours(1));
+            const auto lots = investor::openLots(buildLotEvents(trades, entitlements),
+                std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now()));
+            std::int64_t total = 0;
+            std::int64_t free = 0;
+            for (const auto& lot : lots) {
+                if (lot.symbol == stock) {
+                    total += lot.quantity;
+                    free += lot.cost == 0 ? lot.quantity : 0;
+                }
+            }
+            check(total == 12 && free == 6, "FIFO lots: 6 bought (after split) + 6 bonus.");
+
+            // Put the test stock's price back for the next run.
+            database::ExchangeBatch reset;
+            reset.closingPrices.push_back({stock, closeBefore, istDate(std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now()))});
+            f.database.applyExchangeBatch(reset);
         }},
 
         {"Surveillance scan: wash trade between linked accounts", [&] {

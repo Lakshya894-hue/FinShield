@@ -1,4 +1,5 @@
 #include "finshield/exchange/exchange_service.hpp"
+#include "finshield/investor/investor.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -148,12 +149,23 @@ void ExchangeService::recover() {
     std::vector<ExchangeOrder> working;
     std::vector<database::ExchangeTrade> trades;
     std::vector<database::PriceAlert> alerts;
+    std::vector<database::GttOrder> gtts;
+    std::map<std::string, Timestamp> priceCutoffs;
     {
         std::lock_guard<std::mutex> databaseLock(databaseMutex_);
         infos = database_.loadInstruments();
         working = database_.loadWorkingOrders();
         alerts = database_.loadActiveAlerts();
+        gtts = database_.loadActiveGtts();
         trades = database_.loadTradesSince(now() - std::chrono::hours(24 * 7));
+        // Prices before a split or bonus are not comparable with later
+        // ones (Milestone 36): those trades are left out of the stats.
+        for (const auto& action : database_.loadCorporateActions("", "executed")) {
+            if (action.type != "dividend" && action.executedAt.has_value()) {
+                auto& cutoff = priceCutoffs[action.symbol];
+                cutoff = std::max(cutoff, *action.executedAt);
+            }
+        }
         suspended_.clear();
         for (const auto& suspension : database_.loadTradingSuspensions()) {
             suspended_.insert(suspension.userId);
@@ -181,6 +193,10 @@ void ExchangeService::recover() {
     }
 
     for (const auto& trade : trades) {
+        if (const auto cutoff = priceCutoffs.find(trade.symbol);
+            cutoff != priceCutoffs.end() && trade.executedAt < cutoff->second) {
+            continue;
+        }
         const auto found = instruments_.find(trade.symbol);
         if (found != instruments_.end()) {
             found->second.stats.recordTrade(trade.price, trade.quantity, trade.executedAt);
@@ -193,6 +209,14 @@ void ExchangeService::recover() {
             found->second.alerts.push_back(alert);
         }
     }
+
+    for (const auto& gtt : gtts) {
+        const auto found = instruments_.find(gtt.symbol);
+        if (found != instruments_.end()) {
+            found->second.gtts.push_back(gtt);
+        }
+    }
+    gttPending_.clear();
 
     for (const auto& order : working) {
         const auto found = instruments_.find(order.symbol);
@@ -639,6 +663,9 @@ void ExchangeService::commit(
 
     if (!step.trades.empty()) {
         checkAlerts(instrument);
+        if (!instrument.gtts.empty()) {
+            gttPending_.insert(instrument.info.symbol);
+        }
     }
 }
 
@@ -801,6 +828,12 @@ PlaceOrderResult ExchangeService::placeOrder(const PlaceOrderRequest& request) {
     std::lock_guard<std::mutex> lock(mutex_);
     endOfDayIfNeeded();
 
+    PlaceOrderResult result = placeOrderLocked(request);
+    runPendingGtts();
+    return result;
+}
+
+PlaceOrderResult ExchangeService::placeOrderLocked(const PlaceOrderRequest& request) {
     if (marketHaltedNow()) {
         return reject("MARKET_HALTED", session().message);
     }
@@ -1216,6 +1249,7 @@ PlaceOrderResult ExchangeService::modifyOrder(const ModifyOrderRequest& request)
     catch (const std::exception&) {
     }
 
+    runPendingGtts();
     return result;
 }
 
@@ -1337,6 +1371,7 @@ std::size_t ExchangeService::simulateActivity() {
     }
     catch (const std::exception&) {
     }
+    runPendingGtts();
 
     return step.trades.size();
 }
@@ -1801,6 +1836,469 @@ std::optional<Timestamp> ExchangeService::killSwitchUntil(UserId userId) {
         return std::nullopt;
     }
     return found->second;
+}
+
+// =====================================================
+// Investor features (Milestone 36)
+// =====================================================
+
+namespace {
+
+std::string rupeesText(Paise paise) {
+    const Paise whole = paise / 100;
+    const Paise part = paise % 100;
+    return "Rs " + std::to_string(whole) + "." + (part < 10 ? "0" : "") + std::to_string(part);
+}
+
+GttResult gttRejected(const std::string& code, const std::string& message) {
+    GttResult result;
+    result.code = code;
+    result.message = message;
+    return result;
+}
+
+} // namespace
+
+std::vector<investor::LotEvent> buildLotEvents(
+    const std::vector<database::UserTrade>& trades,
+    const std::vector<database::Entitlement>& entitlements
+) {
+    std::vector<investor::LotEvent> events;
+    for (const auto& item : trades) {
+        investor::LotEvent event;
+        event.kind = item.side == "buy" ? investor::LotEventKind::Buy : investor::LotEventKind::Sell;
+        event.symbol = item.trade.symbol;
+        event.at = item.trade.executedAt;
+        event.quantity = item.trade.quantity;
+        event.price = item.trade.price;
+        event.deductibleCharges = item.charges.total - item.charges.stt;
+        event.reference = item.trade.tradeId;
+        events.push_back(event);
+    }
+    for (const auto& entitlement : entitlements) {
+        if (entitlement.action.type == "dividend" || !entitlement.action.executedAt.has_value()) {
+            continue;
+        }
+        investor::LotEvent event;
+        event.kind = entitlement.action.type == "split" ? investor::LotEventKind::Split
+                                                        : investor::LotEventKind::Bonus;
+        event.symbol = entitlement.action.symbol;
+        event.at = *entitlement.action.executedAt;
+        event.quantity = entitlement.sharesAdded;
+        event.ratioFrom = entitlement.action.ratioFrom;
+        event.ratioTo = entitlement.action.ratioTo;
+        events.push_back(event);
+    }
+    return events;
+}
+
+GttResult ExchangeService::createGtt(const GttRequest& request) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const auto found = instruments_.find(request.symbol);
+    if (found == instruments_.end()) {
+        return gttRejected("UNKNOWN_SYMBOL", "No instrument with that symbol.");
+    }
+    Instrument& instrument = found->second;
+
+    if (request.userId == 0) {
+        return gttRejected("INVALID_USER", "A user is required.");
+    }
+    if (request.quantity <= 0 || request.quantity > 100'000) {
+        return gttRejected("INVALID_QUANTITY", "Quantity must be 1-100000.");
+    }
+
+    const auto onTick = [](Paise price) { return price > 0 && price % tickSizePaise == 0; };
+    if (!onTick(request.trigger) || !onTick(request.limit) ||
+        (request.oco && (!request.targetTrigger || !request.targetLimit ||
+                         !onTick(*request.targetTrigger) || !onTick(*request.targetLimit)))) {
+        return gttRejected("INVALID_PRICE",
+            "Trigger and limit prices must be positive multiples of 5 paise (an OCO needs both legs).");
+    }
+
+    // The limit price may differ from its trigger by at most 10%.
+    const auto limitNear = [](Paise trigger, Paise limit) {
+        return std::llabs(limit - trigger) * 10 <= trigger;
+    };
+    if (!limitNear(request.trigger, request.limit) ||
+        (request.oco && !limitNear(*request.targetTrigger, *request.targetLimit))) {
+        return gttRejected("LIMIT_TOO_FAR", "Each limit price must be within 10% of its trigger price.");
+    }
+
+    const Paise last = instrument.stats.lastPrice().value_or(instrument.info.previousClose);
+    if (request.oco) {
+        if (request.side != Side::Sell) {
+            return gttRejected("OCO_SELL_ONLY", "An OCO GTT exits a holding: it must be a sell.");
+        }
+        if (!(request.trigger < last && last < *request.targetTrigger)) {
+            return gttRejected("TRIGGER_AT_PRICE",
+                "The stop-loss trigger must be below the last price (" + rupeesText(last) +
+                ") and the target trigger above it.");
+        }
+    }
+    else if (request.trigger == last) {
+        return gttRejected("TRIGGER_AT_PRICE", "The trigger must differ from the last price (" + rupeesText(last) + ").");
+    }
+
+    database::GttOrder gtt;
+    gtt.userId = request.userId;
+    gtt.symbol = request.symbol;
+    gtt.type = request.oco ? "oco" : "single";
+    gtt.side = toCode(request.side);
+    gtt.quantity = request.quantity;
+    gtt.trigger = request.trigger;
+    gtt.limit = request.limit;
+    if (request.oco) {
+        gtt.targetTrigger = request.targetTrigger;
+        gtt.targetLimit = request.targetLimit;
+    }
+    gtt.reference = last;
+    gtt.status = "active";
+    gtt.createdAt = now();
+    gtt.updatedAt = gtt.createdAt;
+    gtt.expiresAt = gtt.createdAt + std::chrono::hours(24 * 365);
+
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        std::size_t active = 0;
+        for (const auto& existing : database_.loadUserGtts(request.userId, 500)) {
+            active += existing.status == "active" ? 1 : 0;
+        }
+        if (active >= 50) {
+            return gttRejected("TOO_MANY_GTTS", "You can have at most 50 active GTTs.");
+        }
+        gtt.gttId = database_.insertGtt(gtt);
+    }
+
+    instrument.gtts.push_back(gtt);
+
+    GttResult result;
+    result.created = true;
+    result.gtt = gtt;
+    return result;
+}
+
+bool ExchangeService::cancelGtt(UserId userId, std::uint64_t gttId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    for (auto& [symbol, instrument] : instruments_) {
+        for (auto it = instrument.gtts.begin(); it != instrument.gtts.end(); ++it) {
+            if (it->gttId != gttId) {
+                continue;
+            }
+            if (it->userId != userId) {
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+                if (!database_.closeGtt(gttId, "cancelled", "Cancelled by you", std::nullopt, "")) {
+                    return false;
+                }
+            }
+            instrument.gtts.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+void ExchangeService::runPendingGtts() {
+    if (runningGtts_) {
+        return;   // a GTT's own order traded; the outer loop checks again
+    }
+    runningGtts_ = true;
+
+    try {
+        for (int round = 0; round < 200 && !gttPending_.empty(); ++round) {
+            const std::string symbol = *gttPending_.begin();
+            gttPending_.erase(gttPending_.begin());
+
+            const auto found = instruments_.find(symbol);
+            if (found == instruments_.end()) {
+                continue;
+            }
+            Instrument& instrument = found->second;
+            const auto last = instrument.stats.lastPrice();
+            if (!last.has_value()) {
+                continue;
+            }
+
+            // Take the triggered GTTs out first: placing their orders may
+            // change the list.
+            std::vector<std::pair<database::GttOrder, investor::GttLeg>> fired;
+            for (auto it = instrument.gtts.begin(); it != instrument.gtts.end();) {
+                const auto leg = investor::gttTriggered(it->reference, it->trigger, it->targetTrigger, *last);
+                if (leg == investor::GttLeg::None) {
+                    ++it;
+                    continue;
+                }
+                fired.emplace_back(*it, leg);
+                it = instrument.gtts.erase(it);
+            }
+
+            for (const auto& [gtt, leg] : fired) {
+                const bool target = leg == investor::GttLeg::Target;
+
+                PlaceOrderRequest request;
+                request.userId = gtt.userId;
+                request.symbol = gtt.symbol;
+                request.side = gtt.side == "buy" ? Side::Buy : Side::Sell;
+                request.type = OrderType::Limit;
+                request.validity = Validity::Day;
+                request.quantity = gtt.quantity;
+                request.limitPrice = target ? gtt.targetLimit.value_or(gtt.limit) : gtt.limit;
+
+                const PlaceOrderResult placed = placeOrderLocked(request);
+                const bool accepted = placed.status == PlaceStatus::Accepted;
+                const std::string legName = gtt.type == "oco" ? (target ? "target" : "stoploss") : "";
+
+                std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+                database_.closeGtt(gtt.gttId, accepted ? "triggered" : "rejected",
+                    accepted ? "Triggered at " + rupeesText(*last) + "; order placed"
+                             : "Triggered at " + rupeesText(*last) + " but the order was rejected: " + placed.message,
+                    accepted ? std::optional<std::uint64_t>(placed.order.orderId) : std::nullopt,
+                    legName);
+            }
+        }
+    }
+    catch (const std::exception&) {
+        // The orders already placed stand; anything left is checked again
+        // after the next trade.
+    }
+
+    runningGtts_ = false;
+}
+
+std::uint64_t ExchangeService::createSip(
+    UserId userId,
+    const std::string& symbol,
+    Paise amount,
+    const std::string& frequency
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (instruments_.count(symbol) == 0) {
+        throw std::invalid_argument("No instrument with that symbol.");
+    }
+    if (amount < 10'000 || amount > 100'000'000) {
+        throw std::invalid_argument("The SIP amount must be Rs 100 - Rs 10,00,000.");
+    }
+    if (frequency != "daily" && frequency != "weekly" && frequency != "monthly") {
+        throw std::invalid_argument("Frequency must be daily, weekly or monthly.");
+    }
+
+    std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+    std::size_t active = 0;
+    for (const auto& sip : database_.loadUserSips(userId)) {
+        active += sip.status != "cancelled" ? 1 : 0;
+    }
+    if (active >= 20) {
+        throw std::invalid_argument("You can have at most 20 SIPs.");
+    }
+    return database_.insertSip(userId, symbol, amount, frequency, now());
+}
+
+ScheduledRun ExchangeService::runScheduledTasks() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    endOfDayIfNeeded();
+
+    ScheduledRun run;
+    const Timestamp current = now();
+
+    std::vector<std::uint64_t> expired;
+    std::vector<database::SipPlan> due;
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        expired = database_.expireGtts(current);
+        due = database_.loadDueSips(current);
+    }
+
+    for (const auto id : expired) {
+        for (auto& [symbol, instrument] : instruments_) {
+            auto& list = instrument.gtts;
+            list.erase(std::remove_if(list.begin(), list.end(),
+                                      [id](const database::GttOrder& gtt) { return gtt.gttId == id; }),
+                       list.end());
+        }
+    }
+    run.gttsExpired = expired.size();
+
+    // Instalments wait while the market is closed or halted.
+    if (!session().open) {
+        return run;
+    }
+
+    for (const auto& sip : due) {
+        const auto found = instruments_.find(sip.symbol);
+        if (found == instruments_.end()) {
+            continue;
+        }
+        Instrument& instrument = found->second;
+
+        // Buy as many whole shares as the amount covers at the best offer.
+        const Paise price = instrument.book.bestAsk().value_or(
+            instrument.stats.lastPrice().value_or(instrument.info.previousClose));
+        const Quantity quantity = price > 0 ? sip.amount / price : 0;
+
+        std::string status = "skipped";
+        std::string message;
+        std::optional<std::uint64_t> orderId;
+
+        if (quantity <= 0) {
+            message = rupeesText(sip.amount) + " is less than one share (" + rupeesText(price) + ")";
+        }
+        else {
+            PlaceOrderRequest request;
+            request.userId = sip.userId;
+            request.symbol = sip.symbol;
+            request.side = Side::Buy;
+            request.type = OrderType::Market;
+            request.validity = Validity::Ioc;
+            request.quantity = quantity;
+
+            const PlaceOrderResult placed = placeOrderLocked(request);
+            if (placed.status == PlaceStatus::Accepted) {
+                status = "placed";
+                orderId = placed.order.orderId;
+                message = "Bought " + std::to_string(placed.order.filledQuantity) + " of " +
+                          std::to_string(quantity) + " share(s)";
+            }
+            else {
+                message = placed.message;
+            }
+        }
+
+        // The next date; instalments missed while the server was down are
+        // not bought all at once.
+        Timestamp next = investor::nextSipRun(sip.nextRunAt, sip.frequency);
+        while (next <= current) {
+            next = investor::nextSipRun(next, sip.frequency);
+        }
+
+        try {
+            std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+            database_.recordSipRun(sip.sipId, status, orderId, status == "placed" ? quantity : 0, message, next);
+        }
+        catch (const std::exception&) {
+            // Retried on the next run only if the date did not move; the
+            // order (if any) is already placed.
+        }
+        (status == "placed" ? run.sipOrders : run.sipSkipped) += 1;
+    }
+
+    runPendingGtts();
+    return run;
+}
+
+std::size_t ExchangeService::cancelSymbolOrdersLocked(Instrument& instrument, const std::string& reason) {
+    std::vector<ExchangeOrder> working;
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        for (auto& order : database_.loadWorkingOrders()) {
+            if (order.symbol == instrument.info.symbol) {
+                working.push_back(std::move(order));
+            }
+        }
+    }
+
+    StepState step;
+    for (const auto& stored : working) {
+        step.orders.emplace(stored.orderId, stored);
+        releaseAndClose(step, step.orders.at(stored.orderId), "cancelled", reason);
+    }
+    for (auto& [id, order] : step.orders) {
+        database::ExchangeOrderUpdate update;
+        update.orderId = id;
+        update.quantity = order.quantity;
+        update.limitPrice = order.limitPrice;
+        update.triggerPrice = order.triggerPrice;
+        update.filledQuantity = order.filledQuantity;
+        update.status = order.status;
+        update.statusReason = order.statusReason;
+        update.blocked = order.blocked;
+        update.blockedQuantity = order.blockedQuantity;
+        update.filledValue = order.filledValue;
+        step.batch.orderUpdates.push_back(update);
+    }
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        database_.applyExchangeBatch(step.batch);
+    }
+
+    instrument.book.clear();
+    instrument.stops.clear();
+
+    std::size_t customerOrders = 0;
+    for (const auto& order : working) {
+        customerOrders += order.userId.has_value() ? 1 : 0;
+    }
+    return customerOrders;
+}
+
+CorporateActionStatus ExchangeService::executeCorporateAction(
+    std::uint64_t actionId,
+    std::optional<UserId> actorUserId,
+    database::CorporateActionOutcome& outcome,
+    std::size_t& cancelledOrders
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cancelledOrders = 0;
+
+    std::optional<database::CorporateAction> action;
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        action = database_.findCorporateAction(actionId);
+    }
+    if (!action.has_value()) {
+        return CorporateActionStatus::NotFound;
+    }
+    if (action->status != "announced") {
+        return CorporateActionStatus::NotAnnounced;
+    }
+    const auto found = instruments_.find(action->symbol);
+    if (found == instruments_.end()) {
+        return CorporateActionStatus::UnknownSymbol;
+    }
+    Instrument& instrument = found->second;
+    const bool adjustsPrice = action->type != "dividend";
+
+    if (adjustsPrice) {
+        const std::string reason = "Cancelled: " + action->type + " of " + action->symbol + " (ex-date)";
+        cancelledOrders = cancelSymbolOrdersLocked(instrument, reason);
+
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        for (const auto& gtt : instrument.gtts) {
+            database_.closeGtt(gtt.gttId, "cancelled", reason, std::nullopt, "");
+        }
+        instrument.gtts.clear();
+    }
+
+    database::CorporateActionResult result;
+    {
+        std::lock_guard<std::mutex> databaseLock(databaseMutex_);
+        result = database_.executeCorporateAction(actionId, actorUserId, outcome);
+    }
+    if (result == database::CorporateActionResult::NotFound) {
+        return CorporateActionStatus::NotFound;
+    }
+    if (result == database::CorporateActionResult::NotAnnounced) {
+        return CorporateActionStatus::NotAnnounced;
+    }
+
+    if (adjustsPrice) {
+        instrument.info.previousClose = outcome.newPreviousClose;
+        instrument.info.basePrice = outcome.newBasePrice;
+        instrument.band = priceBand(outcome.newPreviousClose, effectiveBandPercent(instrument.info));
+        // Prices before the split are not comparable: the chart restarts.
+        instrument.stats = MarketStats(outcome.newPreviousClose);
+        try {
+            replenishMarketMaker(instrument);
+        }
+        catch (const std::exception&) {
+        }
+    }
+
+    return CorporateActionStatus::Done;
 }
 
 } // namespace finshield::exchange

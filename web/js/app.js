@@ -1,972 +1,9 @@
 "use strict";
 
 // =============================================
-// Configuration
+// FinShield customer portal (app.html)
+// Needs common.js. Payments, markets, investments and safety tools.
 // =============================================
-
-const API_BASE = "http://127.0.0.1:8080";
-const AUTH_TOKEN_KEY = "finshield.sessionToken";
-const DEVICE_ID_KEY = "finshield.deviceId";
-
-let currentUser = null;
-let dashboardPollingId = null;
-
-const MAX_UINT64 = 18446744073709551615n;
-const MAX_SIGNED_INT64 = 9223372036854775807n;
-
-const sessionTransactions = [];
-
-let dashboardRefreshInProgress = false;
-
-// =============================================
-// DOM Helpers
-// =============================================
-
-function element(id) {
-    return document.getElementById(id);
-}
-
-function setText(id, value) {
-    element(id).textContent = value;
-}
-
-// =============================================
-// API Client
-// =============================================
-
-// A random ID for this browser, sent as X-Device-Id so the fraud engine
-// can spot many accounts run from one device. It identifies nothing else.
-function deviceId() {
-    let id = null;
-    try {
-        id = localStorage.getItem(DEVICE_ID_KEY);
-    }
-    catch {
-        // Storage can be blocked; a per-page ID still works.
-    }
-
-    if (!id || !/^[A-Za-z0-9_-]{8,64}$/.test(id)) {
-        id = crypto.randomUUID ? crypto.randomUUID()
-            : Array.from(crypto.getRandomValues(new Uint8Array(16)),
-                (b) => b.toString(16).padStart(2, "0")).join("");
-        try {
-            localStorage.setItem(DEVICE_ID_KEY, id);
-        }
-        catch {
-            // ignore
-        }
-    }
-    return id;
-}
-
-async function apiRequest(path, options = {}) {
-    const headers = {
-        ...(options.body ? {
-            "Content-Type": "application/json"
-        } : {}),
-        ...options.headers
-    };
-
-    headers["X-Device-Id"] = deviceId();
-
-    const token = sessionStorage.getItem(AUTH_TOKEN_KEY);
-    if (token && !headers.Authorization) {
-        headers.Authorization = `Bearer ${token}`;
-    }
-
-    const response = await fetch(`${API_BASE}${path}`, {
-        ...options,
-        headers
-    });
-
-    const responseText = await response.text();
-
-    let data = {};
-
-    if (responseText) {
-        try {
-            data = JSON.parse(responseText);
-        }
-        catch {
-            throw new Error("The API returned an invalid JSON response.");
-        }
-    }
-
-    if (!response.ok) {
-        const error = new Error(
-            data.error || `API request failed: HTTP ${response.status}`
-        );
-        // Callers can tell an HTTP error (has a status) from a network failure.
-        error.status = response.status;
-        error.data = data;
-        throw error;
-    }
-
-    return {
-        status: response.status,
-        data
-    };
-}
-
-
-// =============================================
-// Authentication UI and API
-// =============================================
-
-function authFeedback(message = "", type = "") {
-    const feedback = element("authFeedback");
-    feedback.textContent = message;
-    feedback.className = type ? `auth-feedback ${type}` : "auth-feedback";
-}
-
-function setAuthView(view) {
-    const isLogin = view === "login";
-
-    element("loginForm").classList.toggle("is-hidden", !isLogin);
-    element("registerForm").classList.toggle("is-hidden", isLogin);
-
-    element("loginTab").classList.toggle("active", isLogin);
-    element("registerTab").classList.toggle("active", !isLogin);
-
-    element("loginTab").setAttribute("aria-selected", String(isLogin));
-    element("registerTab").setAttribute("aria-selected", String(!isLogin));
-
-    setText(
-        "authFormTitle",
-        isLogin ? "Sign in to your workspace" : "Create your FinShield account"
-    );
-
-    setText(
-        "authFormSubtitle",
-        isLogin
-            ? "Use your registered email and password to continue."
-            : "Create a customer account to access the analytics workspace."
-    );
-
-    authFeedback("");
-}
-
-function showAuthScreen(message = "", type = "info") {
-    currentUser = null;
-    resetPaymentsUi();
-
-    if (dashboardPollingId !== null) {
-        clearInterval(dashboardPollingId);
-        dashboardPollingId = null;
-    }
-
-    element("appShell").classList.add("is-hidden");
-    element("authScreen").classList.remove("is-hidden");
-    element("fraud-monitoring").classList.add("is-hidden");
-    element("fraudNavItem").classList.add("is-hidden");
-    element("market-surveillance").classList.add("is-hidden");
-    element("surveillanceNavItem").classList.add("is-hidden");
-
-    if (message) {
-        authFeedback(message, type);
-    }
-}
-
-function showDashboard(user) {
-    if (!user || !user.userId || !user.role) {
-        throw new Error("The API returned an incomplete user identity.");
-    }
-
-    currentUser = user;
-
-    const username = user.username || "FinShield user";
-    const role = String(user.role).toLowerCase();
-
-    setText("userDisplayName", username);
-    setText("userRoleBadge", role.toUpperCase());
-    setText("userAvatar", username.trim().charAt(0).toUpperCase() || "U");
-
-    element("userRoleBadge").classList.toggle("admin", role === "admin");
-
-    // Customer requests are bound to the account linked by an administrator.
-    // The backend still enforces ownership; readonly fields are only a UX aid.
-    const senderInput = element("senderId");
-    const recipientInput = element("lookupRecipientId");
-    const submitButton = element("submitTransaction");
-
-    if (role === "customer") {
-        senderInput.readOnly = true;
-        recipientInput.readOnly = true;
-
-        if (user.accountId) {
-            senderInput.value = String(user.accountId);
-            recipientInput.value = String(user.accountId);
-            submitButton.disabled = false;
-            showFeedback(
-                "Transactions will be submitted from your linked payment account.",
-                "info"
-            );
-        }
-        else {
-            senderInput.value = "";
-            recipientInput.value = "";
-            submitButton.disabled = true;
-            showFeedback(
-                "Your customer profile is not linked to a payment account. Contact an administrator before submitting transactions.",
-                "info"
-            );
-        }
-    }
-    else {
-        senderInput.readOnly = false;
-        recipientInput.readOnly = false;
-        submitButton.disabled = false;
-        element("transactionFeedback").textContent = "";
-        element("transactionFeedback").className = "form-feedback";
-    }
-
-    element("authScreen").classList.add("is-hidden");
-    element("appShell").classList.remove("is-hidden");
-
-    // Milestone 33: fraud monitoring is for administrators only (the API
-    // enforces this too).
-    const isAdmin = role === "admin";
-    element("fraud-monitoring").classList.toggle("is-hidden", !isAdmin);
-    element("fraudNavItem").classList.toggle("is-hidden", !isAdmin);
-    element("market-surveillance").classList.toggle("is-hidden", !isAdmin);
-    element("surveillanceNavItem").classList.toggle("is-hidden", !isAdmin);
-
-    refreshDashboard();
-    loadMyAccount();
-    loadMarkets();
-
-    if (isAdmin) {
-        loadFraudMonitoring();
-        loadSurveillance();
-    }
-
-    if (dashboardPollingId === null) {
-        dashboardPollingId = setInterval(() => {
-            refreshDashboard();
-            refreshMarkets();
-        }, 5000);
-    }
-}
-
-async function handleLogin(event) {
-    event.preventDefault();
-
-    const button = element("loginSubmit");
-    const email = element("loginEmail").value.trim();
-    const password = element("loginPassword").value;
-
-    button.disabled = true;
-    authFeedback("Authenticating with FinShield...", "info");
-
-    try {
-        const result = await apiRequest("/api/auth/login", {
-            method: "POST",
-            body: JSON.stringify({ email, password })
-        });
-
-        const token = result.data.sessionToken;
-        if (typeof token !== "string" || token.length !== 64) {
-            throw new Error("The API did not return a valid session token.");
-        }
-
-        // Keep the short-lived demo session in sessionStorage, not localStorage.
-        sessionStorage.setItem(AUTH_TOKEN_KEY, token);
-
-        // Confirm the token with the server before opening the dashboard.
-        const identity = await apiRequest("/api/auth/me");
-        showDashboard(identity.data.user);
-
-        element("loginForm").reset();
-    }
-    catch (error) {
-        sessionStorage.removeItem(AUTH_TOKEN_KEY);
-        authFeedback(error.message || "Sign in failed. Please try again.", "error");
-    }
-    finally {
-        button.disabled = false;
-    }
-}
-
-async function handleRegistration(event) {
-    event.preventDefault();
-
-    const button = element("registerSubmit");
-    const username = element("registerUsername").value.trim();
-    const email = element("registerEmail").value.trim();
-    const password = element("registerPassword").value;
-    const passwordConfirm = element("registerPasswordConfirm").value;
-
-    if (password !== passwordConfirm) {
-        authFeedback("The passwords do not match.", "error");
-        return;
-    }
-
-    if (password.length < 12) {
-        authFeedback("Use a password containing at least 12 characters.", "error");
-        return;
-    }
-
-    button.disabled = true;
-    authFeedback("Creating your customer account...", "info");
-
-    try {
-        const result = await apiRequest("/api/auth/register", {
-            method: "POST",
-            body: JSON.stringify({ username, email, password })
-        });
-
-        element("loginEmail").value = email;
-        element("registerForm").reset();
-        setAuthView("login");
-        authFeedback(
-            result.data.message || "Account created. Sign in to continue.",
-            "success"
-        );
-    }
-    catch (error) {
-        authFeedback(error.message || "Registration failed. Please try again.", "error");
-    }
-    finally {
-        button.disabled = false;
-    }
-}
-
-async function handleLogout() {
-    const button = element("logoutButton");
-    button.disabled = true;
-
-    let message = "You have signed out.";
-    let type = "success";
-
-    try {
-        await apiRequest("/api/auth/logout", { method: "POST" });
-    }
-    catch (error) {
-        // Always clear the browser copy. The server may still have an active
-        // token if it was unreachable, so report that revocation was unconfirmed.
-        message = `Signed out locally. Server logout could not be confirmed: ${error.message}`;
-        type = "info";
-    }
-    finally {
-        sessionStorage.removeItem(AUTH_TOKEN_KEY);
-        showAuthScreen(message, type);
-        element("loginForm").reset();
-        button.disabled = false;
-        setAuthView("login");
-    }
-}
-
-async function restoreSession() {
-    const token = sessionStorage.getItem(AUTH_TOKEN_KEY);
-
-    if (!token) {
-        showAuthScreen();
-        return;
-    }
-
-    try {
-        const result = await apiRequest("/api/auth/me");
-        showDashboard(result.data.user);
-    }
-    catch (error) {
-        sessionStorage.removeItem(AUTH_TOKEN_KEY);
-        showAuthScreen(
-            "Your session has expired or is no longer valid. Please sign in again.",
-            "info"
-        );
-    }
-}
-
-// =============================================
-// Input Validation
-// =============================================
-
-function parseAccountId(value) {
-    const text = String(value).trim();
-
-    if (!/^\d+$/.test(text)) {
-        throw new Error("Account and transaction IDs must be integers.");
-    }
-
-    const id = BigInt(text);
-
-    if (id <= 0n || id > MAX_UINT64) {
-        throw new Error("ID is outside the supported range.");
-    }
-
-    return id.toString();
-}
-
-// Convert an INR input string into exact integer paise.
-function parseRupeesToPaise(value) {
-    const text = String(value).trim();
-
-    const match = text.match(/^(\d+)(?:\.(\d{1,2}))?$/);
-
-    if (!match) {
-        throw new Error(
-            "Enter a valid amount with at most two decimal places."
-        );
-    }
-
-    const wholeRupees = BigInt(match[1]);
-
-    const fractionalPaise = BigInt(
-        (match[2] || "").padEnd(2, "0")
-    );
-
-    const paise =
-        wholeRupees * 100n + fractionalPaise;
-
-    if (paise <= 0n || paise > MAX_SIGNED_INT64) {
-        throw new Error("Transaction amount is outside the valid range.");
-    }
-
-    return paise.toString();
-}
-
-// =============================================
-// Currency Formatting
-// =============================================
-
-// The API sends money in paise.
-// This formatter keeps the conversion exact using BigInt.
-function formatPaise(value) {
-    if (value === null || value === undefined || value === "") {
-        return "—";
-    }
-
-    const text = String(value);
-
-    if (!/^\d+(?:\.\d+)?$/.test(text)) {
-        return "—";
-    }
-
-    const parts = text.split(".");
-
-    let paise = BigInt(parts[0]);
-
-    // Round any fractional paisa to the nearest paisa.
-    if (parts[1] && Number(parts[1][0]) >= 5) {
-        paise += 1n;
-    }
-
-    const rupees = paise / 100n;
-    const cents = String(paise % 100n).padStart(2, "0");
-
-    return `₹${rupees.toLocaleString("en-IN")}.${cents}`;
-}
-
-function formatNumber(value) {
-    const number = Number(value);
-
-    if (!Number.isFinite(number)) {
-        return "—";
-    }
-
-    return new Intl.NumberFormat("en-IN", {
-        maximumFractionDigits: 0
-    }).format(number);
-}
-
-function formatEstimate(value) {
-    const number = Number(value);
-
-    if (!Number.isFinite(number)) {
-        return "—";
-    }
-
-    return `≈ ${number.toLocaleString("en-IN", {
-        maximumFractionDigits: 1
-    })}`;
-}
-
-// =============================================
-// API Connection Status
-// =============================================
-
-function updateApiStatus(online, message = "") {
-    const status = element("apiStatus");
-    const sidebarStatus = element("sidebarApiStatus");
-
-    status.className = online
-        ? "api-status connected"
-        : "api-status offline";
-
-    status.innerHTML = `
-        <span class="status-dot"></span>
-        ${online ? "API Connected" : "API Offline"}
-    `;
-
-    sidebarStatus.textContent = online
-        ? "Connected successfully"
-        : (message || "Connection unavailable");
-}
-
-// =============================================
-// Dashboard Summary
-// =============================================
-
-async function refreshDashboard() {
-    if (!currentUser || dashboardRefreshInProgress) {
-        return;
-    }
-
-    dashboardRefreshInProgress = true;
-
-    const refreshButton = element("refreshButton");
-
-    refreshButton.disabled = true;
-
-    try {
-        const [healthResult, summaryResult] = await Promise.all([
-            apiRequest("/api/health"),
-            apiRequest("/api/analytics/summary")
-        ]);
-
-        const health = healthResult.data;
-        const summary = summaryResult.data;
-
-        updateApiStatus(
-            health.status === "ok",
-            health.service
-        );
-
-        setText(
-            "totalTransactions",
-            formatNumber(summary.totalSuccessfulTransactions)
-        );
-
-        setText(
-            "recentTransactions",
-            formatNumber(summary.recentTransactionCount)
-        );
-
-        setText(
-            "recentVolume",
-            formatPaise(summary.recentAmountSumPaise)
-        );
-
-        setText(
-            "lifetimeMedian",
-            formatPaise(summary.lifetimeMedianAmountPaise)
-        );
-
-        setText(
-            "uniqueRecipients",
-            formatEstimate(summary.estimatedUniqueRecipients)
-        );
-
-        renderActivityChart();
-
-        // Show the most recent API metrics.
-        const average = formatPaise(
-            summary.recentAverageAmountPaise
-        );
-
-        element("sessionTransactionCount").textContent =
-            `${sessionTransactions.length} submissions`;
-        setText("recentAverageLine", `Recent average: ${average}`);
-
-        const fp = Number(
-            summary.estimatedBloomFalsePositiveProbability
-        );
-
-        // Keep the current snapshot available for the page.
-        document.documentElement.dataset.recentAverage = average;
-
-        if (Number.isFinite(fp)) {
-            document.documentElement.dataset.bloomFp =
-                fp.toExponential(2);
-        }
-
-    }
-    catch (error) {
-        updateApiStatus(false, "Could not connect to API");
-
-        console.error("Dashboard refresh failed:", error);
-    }
-    finally {
-        dashboardRefreshInProgress = false;
-        refreshButton.disabled = false;
-    }
-}
-
-// =============================================
-// Feedback
-// =============================================
-
-function showFeedback(message, type) {
-    const feedback = element("transactionFeedback");
-
-    feedback.textContent = message;
-    feedback.className = `form-feedback ${type}`;
-}
-
-// =============================================
-// Transaction Session Table
-// =============================================
-
-function addSessionTransaction(transaction) {
-    sessionTransactions.unshift(transaction);
-
-    if (sessionTransactions.length > 12) {
-        sessionTransactions.pop();
-    }
-
-    renderTransactionTable();
-    renderActivityChart();
-
-    setText(
-        "sessionTransactionCount",
-        `${sessionTransactions.length} submissions`
-    );
-}
-
-function renderTransactionTable() {
-    const tbody = element("transactionRows");
-
-    tbody.replaceChildren();
-
-    if (sessionTransactions.length === 0) {
-        const row = document.createElement("tr");
-        const cell = document.createElement("td");
-
-        cell.colSpan = 4;
-        cell.className = "empty-table";
-        cell.textContent = "No submissions yet.";
-
-        row.appendChild(cell);
-        tbody.appendChild(row);
-
-        return;
-    }
-
-    for (const transaction of sessionTransactions) {
-        const row = document.createElement("tr");
-
-        const fields = [
-            transaction.transactionId,
-            transaction.receiverId,
-            formatPaise(transaction.amountPaise)
-        ];
-
-        for (const value of fields) {
-            const cell = document.createElement("td");
-            cell.textContent = value;
-            row.appendChild(cell);
-        }
-
-        const resultCell = document.createElement("td");
-
-        const badge = document.createElement("span");
-
-        badge.className =
-            `status-pill status-${transaction.result}`;
-
-        badge.textContent = transaction.result;
-
-        resultCell.appendChild(badge);
-        row.appendChild(resultCell);
-
-        tbody.appendChild(row);
-    }
-}
-
-// =============================================
-// Session Activity Chart
-// =============================================
-
-function renderActivityChart() {
-    const chart = element("activityChart");
-
-    chart.replaceChildren();
-
-    const acceptedTransactions = sessionTransactions
-        .filter(transaction => transaction.result === "recorded")
-        .slice(0, 8)
-        .reverse();
-
-    if (acceptedTransactions.length === 0) {
-        const empty = document.createElement("div");
-
-        empty.className = "empty-chart";
-        empty.textContent =
-            "Submit a successful transaction to see activity.";
-
-        chart.appendChild(empty);
-
-        return;
-    }
-
-    const amounts = acceptedTransactions.map(
-        transaction => Number(transaction.amountPaise)
-    );
-
-    const maximum = Math.max(...amounts, 1);
-
-    acceptedTransactions.forEach((transaction, index) => {
-        const container = document.createElement("div");
-        container.className = "bar-item";
-
-        const bar = document.createElement("div");
-        bar.className = "bar";
-
-        const height = Math.max(
-            8,
-            (amounts[index] / maximum) * 100
-        );
-
-        bar.style.height = `${height}%`;
-
-        bar.title = formatPaise(transaction.amountPaise);
-
-        const label = document.createElement("span");
-        label.className = "bar-label";
-
-        label.textContent =
-            transaction.transactionId.slice(-5);
-
-        container.appendChild(bar);
-        container.appendChild(label);
-
-        chart.appendChild(container);
-    });
-}
-
-// =============================================
-// Transaction Submission
-// =============================================
-
-async function submitTransaction(event) {
-    event.preventDefault();
-
-    if (currentUser?.role === "customer" && !currentUser.accountId) {
-        showFeedback(
-            "Your customer profile is not linked to a payment account. Contact an administrator.",
-            "info"
-        );
-        return;
-    }
-
-    const submitButton = element("submitTransaction");
-
-    submitButton.disabled = true;
-
-    try {
-        const transactionId = parseAccountId(
-            element("transactionId").value
-        );
-
-        const senderId = parseAccountId(
-            element("senderId").value
-        );
-
-        const receiverId = parseAccountId(
-            element("receiverId").value
-        );
-
-        const amountPaise = parseRupeesToPaise(
-            element("amount").value
-        );
-
-        // The server owns the transaction status. The client submits only
-        // transaction details and never claims that a payment succeeded.
-        const transaction = {
-            transactionId,
-            senderId,
-            receiverId,
-            amountPaise
-        };
-
-        const response = await apiRequest(
-            "/api/analytics/transactions",
-            {
-                method: "POST",
-                body: JSON.stringify(transaction)
-            }
-        );
-
-        const result = response.data.result;
-
-        addSessionTransaction({
-            transactionId,
-            receiverId,
-            amountPaise,
-            result,
-            transactionStatus: response.data.transactionStatus || "duplicate"
-        });
-
-        if (result === "recorded") {
-            const riskMessage =
-                `Risk: ${response.data.riskLevel} (${response.data.riskScore}/100). ` +
-                `Action: ${response.data.recommendedAction}.`;
-            const ruleMessage = response.data.triggeredRules?.length
-                ? ` Triggered: ${response.data.triggeredRules.map(rule =>
-                    `${rule.rule} (+${rule.riskPoints})`
-                ).join(", ")}.`
-                : " No fraud rules were triggered.";
-
-            showFeedback(
-                `${response.data.message} ${riskMessage}${ruleMessage}`,
-                response.data.riskLevel === "Low" ? "success" : "info"
-            );
-        }
-        else if (result === "review") {
-            const triggered = response.data.triggeredRules?.length
-                ? response.data.triggeredRules.map(rule =>
-                    `${rule.rule} (+${rule.riskPoints})`
-                ).join(", ")
-                : "No individual rules reported.";
-
-            showFeedback(
-                `${response.data.message} Risk: ${response.data.riskLevel} ` +
-                `(${response.data.riskScore}/100). Action: ` +
-                `${response.data.recommendedAction}. Triggered: ${triggered}.`,
-                "warning"
-            );
-        }
-        else if (result === "duplicate") {
-            showFeedback(
-                "Duplicate transaction detected. No new transaction or analytics were added.",
-                "info"
-            );
-        }
-
-        // Load fresh server-side metrics.
-        await refreshDashboard();
-
-        // Prepare a new transaction ID for the next submission.
-        if (result !== "duplicate") {
-            element("transactionId").value =
-                generateTransactionId();
-        }
-
-    }
-    catch (error) {
-        showFeedback(error.message, "error");
-        console.error("Transaction submission failed:", error);
-    }
-    finally {
-        submitButton.disabled = false;
-    }
-}
-
-// =============================================
-// Transaction ID Generator
-// =============================================
-
-function generateTransactionId() {
-    const timestamp = Date.now().toString();
-
-    const suffix = Math.floor(
-        Math.random() * 1000
-    ).toString().padStart(3, "0");
-
-    return timestamp + suffix;
-}
-
-// =============================================
-// Recipient Lookup
-// =============================================
-
-async function lookupRecipient(event) {
-    event.preventDefault();
-
-    if (currentUser?.role === "customer" && !currentUser.accountId) {
-        element("recipientResult").textContent =
-            "Your customer profile is not linked to a payment account. Contact an administrator.";
-        return;
-    }
-
-    const button = element("recipientForm")
-        .querySelector("button[type='submit']");
-
-    const resultBox = element("recipientResult");
-
-    button.disabled = true;
-
-    resultBox.textContent = "Analysing recipient...";
-
-    try {
-        const recipientId = parseAccountId(
-            element("lookupRecipientId").value
-        );
-
-        const response = await apiRequest(
-            `/api/analytics/recipients/${encodeURIComponent(recipientId)}`
-        );
-
-        const data = response.data;
-
-        const card = document.createElement("div");
-        card.className = "recipient-data";
-
-        const heading = document.createElement("h4");
-
-        heading.textContent = `Recipient #${data.recipientId}`;
-
-        card.appendChild(heading);
-
-        const frequencyRow = document.createElement("div");
-        frequencyRow.className = "recipient-stat";
-
-        const frequencyLabel = document.createElement("span");
-        frequencyLabel.textContent = "Estimated transactions";
-
-        const frequencyValue = document.createElement("strong");
-        frequencyValue.textContent = formatNumber(
-            data.estimatedTransactionCount
-        );
-
-        frequencyRow.append(
-            frequencyLabel,
-            frequencyValue
-        );
-
-        card.appendChild(frequencyRow);
-
-        const membershipRow = document.createElement("div");
-        membershipRow.className = "recipient-stat";
-
-        const membershipLabel = document.createElement("span");
-        membershipLabel.textContent = "Previously seen";
-
-        const membershipValue = document.createElement("strong");
-        membershipValue.textContent = data.possiblySeen
-            ? "Possibly yes"
-            : "Probably no";
-
-        membershipValue.style.color = data.possiblySeen
-            ? "var(--green)"
-            : "var(--muted)";
-
-        membershipRow.append(
-            membershipLabel,
-            membershipValue
-        );
-
-        card.appendChild(membershipRow);
-
-        const note = document.createElement("p");
-        note.className = "recipient-note";
-
-        note.textContent =
-            "These are probabilistic estimates. Count-Min Sketch may overestimate frequency and Bloom Filter may return false positives. Neither result proves fraud.";
-
-        card.appendChild(note);
-
-        resultBox.replaceChildren(card);
-
-    }
-    catch (error) {
-        resultBox.textContent = error.message;
-        console.error("Recipient lookup failed:", error);
-    }
-    finally {
-        button.disabled = false;
-    }
-}
 
 // =============================================
 // UPI Payments (Milestone 31)
@@ -988,12 +25,6 @@ let paymentLink = null;
 // Pressing Pay again after a network error reuses it, so the server can
 // recognise the retry and never charge twice.
 let pendingPayment = null;
-
-function setFeedback(id, message = "", type = "") {
-    const feedback = element(id);
-    feedback.textContent = message;
-    feedback.className = message ? `form-feedback ${type}` : "form-feedback";
-}
 
 function normalizeUpiInput(value) {
     return String(value).trim().toLowerCase();
@@ -1082,13 +113,6 @@ function renderAccountAlert() {
     alert.textContent = messages.join(" ");
     alert.classList.toggle("is-hidden", messages.length === 0);
     alert.classList.toggle("frozen", Boolean(accountSecurity && accountSecurity.frozen));
-}
-
-function formatTime(epochMs) {
-    return new Date(Number(epochMs)).toLocaleString("en-IN", {
-        dateStyle: "medium",
-        timeStyle: "short"
-    });
 }
 
 // The standard UPI deep link that payment QR codes contain.
@@ -1251,19 +275,13 @@ function sameName(first, second) {
     return clean(first) === clean(second);
 }
 
-// Keep the older analytics simulator in step with a newly created account.
+// Remember the account linked to this customer.
 function applyLinkedAccount(accountId) {
     if (!currentUser) {
         return;
     }
 
     currentUser.accountId = String(accountId);
-
-    if (String(currentUser.role).toLowerCase() === "customer") {
-        element("senderId").value = String(accountId);
-        element("lookupRecipientId").value = String(accountId);
-        element("submitTransaction").disabled = false;
-    }
 }
 
 async function loadMyAccount() {
@@ -1645,22 +663,6 @@ let watchView = "all";
 let marketMovers = { gainers: [], losers: [], mostActive: [] };
 const ALERTS_SEEN_KEY = "finshield.alertsSeenAt";
 
-// Signed paise (P&L) as rupees.
-function formatSignedPaise(value) {
-    const text = String(value ?? "");
-    if (!/^-?\d+$/.test(text)) {
-        return "—";
-    }
-    const negative = text.startsWith("-");
-    const formatted = formatPaise(negative ? text.slice(1) : text);
-    return negative ? `−${formatted}` : `+${formatted}`;
-}
-
-function pnlClass(value) {
-    const number = Number(value);
-    return number > 0 ? "gain" : number < 0 ? "loss" : "";
-}
-
 function changeText(quote) {
     if (!quote.lastPricePaise) {
         return { text: "—", className: "" };
@@ -1720,6 +722,7 @@ async function loadMarkets() {
         }
 
         await Promise.all([loadInstrument(), loadPortfolio()]);
+        loadInvestorPane();
     }
     catch (error) {
         setFeedback("orderFeedback", `Market data could not be loaded: ${error.message}`, "error");
@@ -2649,7 +1652,7 @@ async function submitFunds(event) {
 }
 
 function showPortfolioTab(tabId) {
-    for (const button of document.querySelectorAll(".tab-button")) {
+    for (const button of document.querySelectorAll("#portfolioTabs .tab-button")) {
         button.classList.toggle("active", button.dataset.tab === tabId);
     }
     for (const pane of document.querySelectorAll(".portfolio-pane")) {
@@ -2763,403 +1766,6 @@ function openComplaintForm(row, item) {
     row.append(form);
     text.focus();
 }
-
-// =============================================
-// Milestone 33: Fraud Monitoring (administrators)
-// =============================================
-
-const RULE_NAMES = {
-    high_value_transaction: "High value",
-    transaction_velocity: "Velocity",
-    repeated_payment: "Repeated payment",
-    unusual_spending: "Unusual spending",
-    suspicious_recipient: "Suspicious recipient",
-    blacklisted_account: "Blacklisted account",
-    receiver_fan_out: "Receiver fan-out",
-    fraud_ring: "Fraud ring",
-    pass_through: "Pass-through (mule)",
-    shared_device: "Shared device",
-    lookalike_payee: "Lookalike payee"
-};
-
-function ruleName(code) {
-    return RULE_NAMES[code] || code;
-}
-
-function relativeHours(epochMs) {
-    const minutes = Math.round((Number(epochMs) - Date.now()) / 60000);
-    const absolute = Math.abs(minutes);
-    if (absolute < 1) {
-        return "just now";
-    }
-    const text = absolute < 60
-        ? `${absolute} min`
-        : `${Math.round(absolute / 60)} h`;
-    return minutes >= 0 ? `in ${text}` : `${text} ago`;
-}
-
-function makeElement(tag, className, text) {
-    const node = document.createElement(tag);
-    if (className) {
-        node.className = className;
-    }
-    if (text !== undefined) {
-        node.textContent = text;
-    }
-    return node;
-}
-
-async function loadFraudMonitoring() {
-    if (!currentUser || String(currentUser.role).toLowerCase() !== "admin") {
-        return;
-    }
-
-    try {
-        const [dashboard, reviews, complaints, audit] = await Promise.all([
-            apiRequest("/api/admin/fraud/dashboard"),
-            apiRequest("/api/admin/reviews?limit=50"),
-            apiRequest("/api/admin/complaints"),
-            apiRequest("/api/admin/audit?limit=20")
-        ]);
-
-        renderFraudKpis(dashboard.data);
-        renderHourly(dashboard.data.hourly || []);
-        renderTopRules(dashboard.data);
-        renderFrozen(dashboard.data.frozenAccounts || []);
-        renderReviewQueue(reviews.data);
-        renderComplaints(complaints.data.complaints || []);
-        renderAudit(audit.data.entries || []);
-    }
-    catch (error) {
-        setFeedback("reviewFeedback", `Fraud monitoring could not be loaded: ${error.message}`, "error");
-    }
-}
-
-function renderFraudKpis(data) {
-    setText("kpiPending", formatNumber(data.pendingReviews));
-    setText("kpiPendingAmount", `${formatPaise(data.pendingAmountPaise)} on hold for review`);
-    setText("kpiHeld", formatNumber(data.heldLast24Hours));
-    const total = Number(data.paymentsLast24Hours) || 0;
-    const rate = total ? ((Number(data.heldLast24Hours) / total) * 100).toFixed(1) : "0.0";
-    setText("kpiHeldRate", `${rate}% of ${formatNumber(total)} payments`);
-    setText("kpiComplaints", formatNumber(data.openComplaints));
-    setText("kpiLien", `${formatPaise(data.totalLienPaise)} under lien`);
-    setText("kpiRefunded", formatPaise(data.refundedLast30DaysPaise));
-    setText("kpiFrozen", formatNumber((data.frozenAccounts || []).length));
-    setText("kpiRings", `${formatNumber(data.fraudRings)} fraud ring(s) detected`);
-    setText(
-        "reviewQueueNote",
-        `Highest risk first. Payments not reviewed within ${data.reviewExpiryHours} hours are declined automatically.`
-    );
-}
-
-function renderHourly(hourly) {
-    const container = element("fraudHourly");
-    container.replaceChildren();
-
-    const maximum = Math.max(1, ...hourly.map((bucket) => Number(bucket.payments)));
-
-    hourly.forEach((bucket, index) => {
-        const column = makeElement("div", "hour-column");
-        const hour = new Date(Number(bucket.hourStartEpochMs));
-        column.title = `${hour.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}: ` +
-            `${bucket.payments} payments, ${bucket.held} held`;
-
-        const bars = makeElement("div", "hour-bars");
-        const total = makeElement("span", "hour-bar total");
-        total.style.height = `${(Number(bucket.payments) / maximum) * 100}%`;
-        const held = makeElement("span", "hour-bar held");
-        held.style.height = `${(Number(bucket.held) / maximum) * 100}%`;
-        bars.append(total, held);
-
-        const label = makeElement("small", "hour-label",
-            index % 4 === 0 ? String(hour.getHours()).padStart(2, "0") : "");
-        column.append(bars, label);
-        container.append(column);
-    });
-}
-
-function renderTopRules(data) {
-    const list = element("fraudTopRules");
-    list.replaceChildren();
-
-    const rules = data.topRulesLast7Days || [];
-    const maximum = Math.max(1, ...rules.map((item) => Number(item.count)));
-
-    if (!rules.length) {
-        list.append(makeElement("li", "empty-table", "No rules triggered this week."));
-    }
-
-    for (const item of rules) {
-        const row = makeElement("li");
-        const name = makeElement("span", "bar-name", ruleName(item.rule));
-        const track = makeElement("span", "bar-track");
-        const fill = makeElement("span", "bar-fill");
-        fill.style.width = `${(Number(item.count) / maximum) * 100}%`;
-        track.append(fill);
-        const count = makeElement("span", "bar-count", formatNumber(item.count));
-        row.append(name, track, count);
-        list.append(row);
-    }
-
-    const decisions = (data.decisionsLast24Hours || [])
-        .map((item) => `${item.count} ${item.decision}`)
-        .join(" · ");
-    setText("fraudDecisions", decisions
-        ? `Decisions in the last 24 hours: ${decisions}`
-        : "No review decisions in the last 24 hours.");
-}
-
-function renderReviewQueue(data) {
-    const container = element("reviewQueue");
-    container.replaceChildren();
-
-    const payments = data.payments || [];
-
-    if (!payments.length) {
-        container.append(makeElement("p", "empty-table", "No payments are waiting for review."));
-        return;
-    }
-
-    for (const payment of payments) {
-        const card = makeElement("div", "case-card");
-
-        const head = makeElement("div", "case-head");
-        head.append(
-            makeElement("strong", "case-amount", formatPaise(payment.amountPaise)),
-            makeElement("span", `risk-badge risk-${payment.riskLevel}`,
-                `${payment.riskLevel} · ${payment.riskScore}`)
-        );
-
-        const parties = makeElement("p", "case-parties",
-            `${payment.senderName || "—"} (${payment.senderUpiId || payment.senderAccountId}) → ` +
-            `${payment.receiverName || "—"} (${payment.receiverUpiId || payment.receiverAccountId})`);
-
-        const rules = makeElement("div", "case-rules");
-        for (const rule of payment.rules || []) {
-            const chip = makeElement("span", "rule-chip", `${ruleName(rule.rule)} +${rule.riskPoints}`);
-            chip.title = rule.description;
-            rules.append(chip);
-        }
-
-        const timing = makeElement("small", "case-meta",
-            `Held ${relativeHours(payment.heldAtEpochMs)} · declined automatically ` +
-            `${relativeHours(payment.expiresAtEpochMs)} · ref ${payment.transactionId}`);
-
-        const actions = makeElement("div", "case-actions");
-        const note = document.createElement("input");
-        note.type = "text";
-        note.maxLength = 500;
-        note.placeholder = "Note (required to reject)";
-        note.setAttribute("aria-label", `Note for payment ${payment.transactionId}`);
-
-        const approve = makeElement("button", "secondary-button approve", "Approve");
-        approve.type = "button";
-        const reject = makeElement("button", "secondary-button danger", "Reject");
-        reject.type = "button";
-
-        const decide = async (action) => {
-            if (action === "reject" && !note.value.trim()) {
-                setFeedback("reviewFeedback", "Write a note explaining the rejection.", "error");
-                note.focus();
-                return;
-            }
-            approve.disabled = true;
-            reject.disabled = true;
-            try {
-                const result = await apiRequest(
-                    `/api/admin/reviews/${encodeURIComponent(payment.transactionId)}/${action}`,
-                    { method: "POST", body: JSON.stringify({ note: note.value.trim() }) }
-                );
-                setFeedback("reviewFeedback", result.data.message, "success");
-            }
-            catch (error) {
-                setFeedback("reviewFeedback", error.message, "error");
-            }
-            await loadFraudMonitoring();
-        };
-
-        approve.addEventListener("click", () => decide("approve"));
-        reject.addEventListener("click", () => decide("reject"));
-        actions.append(note, approve, reject);
-
-        card.append(head, parties, rules, timing, actions);
-        container.append(card);
-    }
-}
-
-function renderComplaints(complaints) {
-    const container = element("complaintQueue");
-    container.replaceChildren();
-
-    if (!complaints.length) {
-        container.append(makeElement("p", "empty-table", "No open complaints."));
-        return;
-    }
-
-    for (const complaint of complaints) {
-        const card = makeElement("div", "case-card");
-
-        const head = makeElement("div", "case-head");
-        head.append(
-            makeElement("strong", "case-amount", formatPaise(complaint.amountPaise)),
-            makeElement("span", "risk-badge risk-high",
-                `${formatPaise(complaint.lienPaise)} on hold`)
-        );
-
-        const parties = makeElement("p", "case-parties",
-            `${complaint.senderUpiId} paid ${complaint.receiverName || "—"} (${complaint.receiverUpiId})`);
-        const story = makeElement("p", "case-story", `"${complaint.description}"`);
-        const meta = makeElement("small", "case-meta",
-            `Reported ${relativeHours(complaint.createdAtEpochMs)} · payment ref ${complaint.transactionId} · ` +
-            `receiver account ${complaint.receiverAccountId}`);
-
-        const actions = makeElement("div", "case-actions");
-        const note = document.createElement("input");
-        note.type = "text";
-        note.maxLength = 500;
-        note.placeholder = "Decision note (required)";
-        note.setAttribute("aria-label", `Note for complaint ${complaint.complaintId}`);
-
-        const refund = makeElement("button", "secondary-button approve", "Refund");
-        refund.type = "button";
-        const reject = makeElement("button", "secondary-button", "Reject");
-        reject.type = "button";
-
-        const resolve = async (action) => {
-            if (!note.value.trim()) {
-                setFeedback("complaintFeedback", "Write a note explaining the decision.", "error");
-                note.focus();
-                return;
-            }
-            refund.disabled = true;
-            reject.disabled = true;
-            try {
-                const result = await apiRequest(
-                    `/api/admin/complaints/${encodeURIComponent(complaint.complaintId)}/${action}`,
-                    { method: "POST", body: JSON.stringify({ note: note.value.trim() }) }
-                );
-                setFeedback("complaintFeedback", result.data.message, "success");
-            }
-            catch (error) {
-                setFeedback("complaintFeedback", error.message, "error");
-            }
-            await loadFraudMonitoring();
-        };
-
-        refund.addEventListener("click", () => resolve("refund"));
-        reject.addEventListener("click", () => resolve("reject"));
-        actions.append(note, refund, reject);
-
-        card.append(head, parties, story, meta, actions);
-        container.append(card);
-    }
-}
-
-function renderFrozen(accounts) {
-    const list = element("frozenList");
-    list.replaceChildren();
-
-    for (const account of accounts) {
-        const item = makeElement("li");
-        item.append(
-            makeElement("strong", "", `${account.upiId || account.accountId}`),
-            makeElement("span", "", ` · ${account.reason} · frozen ${relativeHours(account.frozenAtEpochMs)}`)
-        );
-        item.title = `Account ${account.accountId}`;
-        list.append(item);
-    }
-}
-
-function renderAudit(entries) {
-    const list = element("auditList");
-    list.replaceChildren();
-
-    if (!entries.length) {
-        list.append(makeElement("li", "empty-table", "No actions yet."));
-    }
-
-    for (const entry of entries) {
-        const item = makeElement("li");
-        item.append(
-            makeElement("code", "", entry.action),
-            makeElement("span", "", ` ${entry.targetType} ${entry.targetId} by ${entry.actor}`),
-            makeElement("small", "", ` · ${relativeHours(entry.createdAtEpochMs)}`)
-        );
-        if (entry.details) {
-            item.title = entry.details;
-        }
-        list.append(item);
-    }
-}
-
-async function submitFreeze(event) {
-    event.preventDefault();
-
-    const action = event.submitter?.dataset.action || "freeze";
-    const accountId = element("freezeAccountId").value.trim();
-    const reason = element("freezeReason").value.trim();
-
-    if (!/^\d{1,20}$/.test(accountId)) {
-        setFeedback("freezeFeedback", "Enter an account number.", "error");
-        return;
-    }
-
-    if (action === "freeze" && !reason) {
-        setFeedback("freezeFeedback", "A reason is required to freeze an account.", "error");
-        return;
-    }
-
-    try {
-        const result = await apiRequest(
-            `/api/admin/accounts/${accountId}/${action}`,
-            { method: "POST", body: JSON.stringify(reason ? { reason } : {}) }
-        );
-        setFeedback("freezeFeedback", result.data.message, "success");
-        element("freezeReason").value = "";
-    }
-    catch (error) {
-        setFeedback("freezeFeedback", error.message, "error");
-    }
-    await loadFraudMonitoring();
-}
-
-// =============================================
-// Event Listeners
-// =============================================
-
-element("loginTab").addEventListener("click", () => setAuthView("login"));
-element("registerTab").addEventListener("click", () => setAuthView("register"));
-
-element("loginForm").addEventListener("submit", handleLogin);
-element("registerForm").addEventListener("submit", handleRegistration);
-element("logoutButton").addEventListener("click", handleLogout);
-
-element("transactionForm").addEventListener(
-    "submit",
-    submitTransaction
-);
-
-element("recipientForm").addEventListener(
-    "submit",
-    lookupRecipient
-);
-
-element("refreshButton").addEventListener(
-    "click",
-    refreshDashboard
-);
-
-element("refreshButton").addEventListener("click", loadMyAccount);
-
-element("createAccountForm").addEventListener("submit", createAccount);
-element("verifyPayeeButton").addEventListener("click", verifyPayee);
-element("payeeUpiId").addEventListener("input", invalidatePayee);
-element("paymentAmount").addEventListener("input", () => { pendingPayment = null; });
-element("paymentForm").addEventListener("submit", sendPayment);
-element("pinToggleButton").addEventListener("click", togglePinForm);
-element("pinForm").addEventListener("submit", savePin);
-element("copyLinkButton").addEventListener("click", copyPaymentLink);
 
 // =============================================
 // Milestone 32: Scam Message Checker
@@ -3307,8 +1913,14 @@ async function checkScamMessage(event) {
 }
 
 element("scamForm").addEventListener("submit", checkScamMessage);
-element("fraudRefreshButton").addEventListener("click", loadFraudMonitoring);
-element("freezeForm").addEventListener("submit", submitFreeze);
+element("createAccountForm").addEventListener("submit", createAccount);
+element("verifyPayeeButton").addEventListener("click", verifyPayee);
+element("payeeUpiId").addEventListener("input", invalidatePayee);
+element("paymentAmount").addEventListener("input", () => { pendingPayment = null; });
+element("paymentForm").addEventListener("submit", sendPayment);
+element("pinToggleButton").addEventListener("click", togglePinForm);
+element("pinForm").addEventListener("submit", savePin);
+element("copyLinkButton").addEventListener("click", copyPaymentLink);
 element("orderForm").addEventListener("submit", submitOrder);
 element("watchToggle").addEventListener("click", toggleWatch);
 element("alertForm").addEventListener("submit", submitAlert);
@@ -3330,302 +1942,13 @@ element("orderType").addEventListener("change", updateOrderTypeFields);
 for (const id of ["orderQuantity", "orderPrice", "orderTrigger"]) {
     element(id).addEventListener("input", updateOrderEstimate);
 }
-for (const button of document.querySelectorAll(".tab-button")) {
+for (const button of document.querySelectorAll("#portfolioTabs .tab-button")) {
     button.addEventListener("click", () => showPortfolioTab(button.dataset.tab));
 }
 
 // =============================================
-// Milestone 35: Market Surveillance (administrators)
+// Milestone 35: kill switch
 // =============================================
-
-const SURVEILLANCE_TYPES = {
-    wash_trade: "Wash trade",
-    circular_trading: "Circular trading",
-    spoofing: "Spoofing / layering",
-    high_order_to_trade: "High order-to-trade",
-    pump_and_dump: "Pump and dump",
-    client_concentration: "Client concentration",
-    unusual_volume: "Unusual volume",
-    insider_trading: "Insider trading"
-};
-
-let surveillanceStatus = "active";
-
-function scoreClass(score) {
-    const value = Number(score) || 0;
-    return value >= 75 ? "risk-high" : value >= 55 ? "risk-medium" : "";
-}
-
-async function loadSurveillance() {
-    if (!currentUser || String(currentUser.role).toLowerCase() !== "admin") {
-        return;
-    }
-
-    try {
-        const [dashboard, alerts] = await Promise.all([
-            apiRequest("/api/admin/surveillance/dashboard"),
-            apiRequest(`/api/admin/surveillance/alerts?status=${surveillanceStatus}&limit=100`)
-        ]);
-        renderSurveillanceDashboard(dashboard.data);
-        renderMarketControls(dashboard.data);
-        renderSurveillanceAlerts(alerts.data.alerts || []);
-        loadInsiders();
-    }
-    catch (error) {
-        setFeedback("surveillanceFeedback", `Market surveillance could not be loaded: ${error.message}`, "error");
-    }
-}
-
-function renderSurveillanceDashboard(data) {
-    setText("survOpen", formatNumber(data.open));
-    setText("survLast24", `${formatNumber(data.last24Hours)} raised in the last 24 hours`);
-    setText("survInvestigating", formatNumber(data.investigating));
-    setText("survEscalated", formatNumber(data.escalated));
-    setText("survAsm", formatNumber((data.asmStocks || []).length));
-    setText("survSuspended", formatNumber((data.suspendedAccounts || []).length));
-    setText("survClosed", `${formatNumber(data.closed)} alert(s) closed`);
-
-    const bars = element("surveillanceByType");
-    bars.replaceChildren();
-    const byType = data.activeByType || {};
-    const maximum = Math.max(1, ...Object.values(byType).map(Number));
-    for (const [type, label] of Object.entries(SURVEILLANCE_TYPES)) {
-        const count = Number(byType[type]) || 0;
-        const row = makeElement("li");
-        const track = makeElement("span", "bar-track");
-        const fill = makeElement("span", "bar-fill");
-        fill.style.width = `${(count / maximum) * 100}%`;
-        track.append(fill);
-        row.append(makeElement("span", "bar-name", label), track, makeElement("span", "bar-count", formatNumber(count)));
-        bars.append(row);
-    }
-
-    const asmList = element("asmList");
-    asmList.replaceChildren();
-    if (!(data.asmStocks || []).length) {
-        asmList.append(makeElement("li", "empty-table", "No stocks under ASM."));
-    }
-    for (const stock of data.asmStocks || []) {
-        const item = makeElement("li");
-        item.append(
-            makeElement("strong", "", `${stock.symbol} `),
-            makeElement("span", "asm-badge", stock.stage.toUpperCase()),
-            makeElement("span", "", ` band ${formatPaise(stock.bandLowerPaise)} – ${formatPaise(stock.bandUpperPaise)}` +
-                (stock.reason ? ` · ${stock.reason}` : ""))
-        );
-        asmList.append(item);
-    }
-
-    const suspended = element("suspendedList");
-    suspended.replaceChildren();
-    for (const account of data.suspendedAccounts || []) {
-        const item = makeElement("li");
-        item.append(
-            makeElement("strong", "", `${account.username} (user ${account.userId})`),
-            makeElement("span", "", ` · ${account.reason || "—"} · suspended ${relativeHours(account.sinceEpochMs)}`)
-        );
-        suspended.append(item);
-    }
-}
-
-function renderSurveillanceAlerts(alerts) {
-    const container = element("surveillanceAlerts");
-    container.replaceChildren();
-
-    if (!alerts.length) {
-        container.append(makeElement("p", "empty-table",
-            surveillanceStatus === "active" ? "No active alerts. Run a scan to check recent trading." : "No alerts."));
-        return;
-    }
-
-    for (const alert of alerts) {
-        const card = makeElement("div", "case-card");
-
-        const head = makeElement("div", "case-head");
-        head.append(
-            makeElement("strong", "case-amount",
-                `${SURVEILLANCE_TYPES[alert.type] || alert.type}${alert.symbol ? ` · ${alert.symbol}` : ""}`),
-            makeElement("span", `risk-badge ${scoreClass(alert.score)}`, `Score ${alert.score} · ${alert.status}`)
-        );
-
-        const users = [alert.userId ? `${alert.username || "user"} (${alert.userId})` : null,
-                       ...(alert.relatedUsers || []).map((id) => `user ${id}`)].filter(Boolean);
-        const parties = makeElement("p", "case-parties", `Traders: ${users.join(", ") || "—"}`);
-        const story = makeElement("p", "case-story", alert.details);
-        const meta = makeElement("small", "case-meta",
-            `Raised ${relativeHours(alert.createdAtEpochMs)} · alert ${alert.alertId}` +
-            (alert.note ? ` · note: ${alert.note}` : ""));
-        card.append(head, parties, story, meta);
-
-        if (alert.status !== "closed") {
-            const actions = makeElement("div", "case-actions");
-            const note = document.createElement("input");
-            note.type = "text";
-            note.maxLength = 500;
-            note.placeholder = "Note (required to escalate or close)";
-            note.setAttribute("aria-label", `Note for alert ${alert.alertId}`);
-
-            const buttons = [];
-            const act = async (action) => {
-                if (action !== "investigate" && !note.value.trim()) {
-                    setFeedback("surveillanceFeedback", "Write a note explaining the decision.", "error");
-                    note.focus();
-                    return;
-                }
-                buttons.forEach((button) => { button.disabled = true; });
-                try {
-                    const result = await apiRequest(
-                        `/api/admin/surveillance/alerts/${encodeURIComponent(alert.alertId)}/${action}`,
-                        { method: "POST", body: JSON.stringify(note.value.trim() ? { note: note.value.trim() } : {}) }
-                    );
-                    setFeedback("surveillanceFeedback", result.data.message, "success");
-                }
-                catch (error) {
-                    setFeedback("surveillanceFeedback", error.message, "error");
-                }
-                await loadSurveillance();
-            };
-
-            const addButton = (label, action, className) => {
-                const button = makeElement("button", `secondary-button ${className}`, label);
-                button.type = "button";
-                button.addEventListener("click", () => act(action));
-                buttons.push(button);
-            };
-            if (alert.status === "open") {
-                addButton("Investigate", "investigate", "");
-            }
-            if (alert.status !== "escalated") {
-                addButton("Escalate", "escalate", "danger");
-            }
-            addButton("Close", "close", "approve");
-
-            if (alert.userId) {
-                const suspend = makeElement("button", "secondary-button danger", "Suspend trader");
-                suspend.type = "button";
-                suspend.addEventListener("click", () => {
-                    element("suspendUserId").value = alert.userId;
-                    element("suspendReason").value =
-                        `${SURVEILLANCE_TYPES[alert.type] || alert.type}${alert.symbol ? ` in ${alert.symbol}` : ""}`;
-                    element("suspendUserId").scrollIntoView({ behavior: "smooth", block: "center" });
-                    element("suspendReason").focus();
-                });
-                buttons.push(suspend);
-            }
-
-            actions.append(note, ...buttons);
-            card.append(actions);
-        }
-
-        container.append(card);
-    }
-}
-
-async function runSurveillanceScan() {
-    const button = element("surveillanceScanButton");
-    button.disabled = true;
-    try {
-        const result = await apiRequest("/api/admin/surveillance/scan", { method: "POST" });
-        const data = result.data;
-        const changes = (data.stageChanges || []).map((change) => `${change.symbol} → ${change.stage.toUpperCase()}`);
-        setFeedback("surveillanceFeedback",
-            `Scanned ${formatNumber(data.ordersScanned)} orders and ${formatNumber(data.tradesScanned)} trades: ` +
-            `${(data.newAlerts || []).length} new alert(s)` +
-            (changes.length ? `; ASM: ${changes.join(", ")}` : "") + ".",
-            "success");
-    }
-    catch (error) {
-        setFeedback("surveillanceFeedback", error.message, "error");
-    }
-    finally {
-        button.disabled = false;
-    }
-    await loadSurveillance();
-    refreshMarkets();
-}
-
-async function submitAsm(event) {
-    event.preventDefault();
-    const symbol = element("asmSymbol").value.trim().toUpperCase();
-    const stage = element("asmStage").value;
-    const reason = element("asmReason").value.trim();
-
-    if (!symbol) {
-        setFeedback("surveillanceFeedback", "Enter a stock symbol.", "error");
-        return;
-    }
-    if (stage !== "none" && !reason) {
-        setFeedback("surveillanceFeedback", "A reason is required to put a stock under ASM.", "error");
-        return;
-    }
-
-    try {
-        const result = await apiRequest("/api/admin/surveillance/asm", {
-            method: "POST",
-            body: JSON.stringify(reason ? { symbol, stage, reason } : { symbol, stage })
-        });
-        setFeedback("surveillanceFeedback", result.data.message, "success");
-        element("asmReason").value = "";
-    }
-    catch (error) {
-        setFeedback("surveillanceFeedback", error.message, "error");
-    }
-    await loadSurveillance();
-    refreshMarkets();
-}
-
-async function submitSuspension(event) {
-    event.preventDefault();
-    const action = event.submitter?.dataset.action || "suspend";
-    const userId = element("suspendUserId").value.trim();
-    const reason = element("suspendReason").value.trim();
-
-    if (!/^\d{1,20}$/.test(userId)) {
-        setFeedback("surveillanceFeedback", "Enter a user ID.", "error");
-        return;
-    }
-    if (!reason) {
-        setFeedback("surveillanceFeedback", "A reason is required.", "error");
-        return;
-    }
-
-    try {
-        const result = await apiRequest(`/api/admin/surveillance/users/${userId}/${action}`, {
-            method: "POST",
-            body: JSON.stringify({ reason })
-        });
-        setFeedback("surveillanceFeedback", result.data.message, "success");
-        element("suspendReason").value = "";
-    }
-    catch (error) {
-        setFeedback("surveillanceFeedback", error.message, "error");
-    }
-    await loadSurveillance();
-}
-
-element("surveillanceRefreshButton").addEventListener("click", loadSurveillance);
-element("surveillanceScanButton").addEventListener("click", runSurveillanceScan);
-element("asmForm").addEventListener("submit", submitAsm);
-element("suspendForm").addEventListener("submit", submitSuspension);
-for (const tab of document.querySelectorAll(".surveillance-tab")) {
-    tab.addEventListener("click", () => {
-        surveillanceStatus = tab.dataset.status;
-        for (const other of document.querySelectorAll(".surveillance-tab")) {
-            other.classList.toggle("active", other === tab);
-        }
-        loadSurveillance();
-    });
-}
-
-// =============================================
-// Milestone 35: kill switch (customer) and market controls (administrators)
-// =============================================
-
-function istTime(epochMs) {
-    return new Date(Number(epochMs)).toLocaleString("en-IN", {
-        timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"
-    });
-}
 
 function renderKillSwitch(untilEpochMs) {
     const active = Boolean(untilEpochMs) && Number(untilEpochMs) > Date.now();
@@ -3658,170 +1981,563 @@ async function activateKillSwitch() {
 }
 
 element("killSwitchButton").addEventListener("click", activateKillSwitch);
+// =============================================
+// Milestone 36: investor tools (GTT, SIP, corporate actions, tax, contract note)
+// =============================================
 
-function renderMarketControls(dashboard) {
-    const banner = element("marketHaltBanner");
-    banner.classList.toggle("is-hidden", !dashboard.marketHalt);
-    if (dashboard.marketHalt) {
-        banner.textContent = `Whole market halted until ${istTime(dashboard.marketHalt.untilEpochMs)} IST: ${dashboard.marketHalt.reason}`;
+let investorPane = "gttPane";
+
+function showInvestorPane(id) {
+    investorPane = id;
+    setFeedback("investorFeedback", "");
+    for (const button of document.querySelectorAll("#investorTabs .tab-button")) {
+        button.classList.toggle("active", button.dataset.tab === id);
     }
-
-    const halted = element("haltedList");
-    halted.replaceChildren();
-    for (const stock of dashboard.haltedStocks || []) {
-        const item = makeElement("li");
-        item.append(makeElement("strong", "", `${stock.symbol} `), makeElement("span", "", `halted · ${stock.reason || "—"}`));
-        halted.append(item);
+    for (const pane of document.querySelectorAll(".investor-pane")) {
+        pane.classList.toggle("is-hidden", pane.id !== id);
     }
+    loadInvestorPane();
+}
 
-    const windows = element("windowList");
-    windows.replaceChildren();
-    for (const symbol of dashboard.closedTradingWindows || []) {
-        const item = makeElement("li");
-        item.append(makeElement("strong", "", `${symbol} `), makeElement("span", "", "trading window closed"));
-        windows.append(item);
+async function loadInvestorPane() {
+    if (!currentUser) {
+        return;
+    }
+    try {
+        if (investorPane === "gttPane") await loadGtts();
+        else if (investorPane === "sipPane") await loadSips();
+        else if (investorPane === "actionsPane") await loadEntitlements();
+        else if (investorPane === "taxPane") await loadCapitalGains();
+        else if (investorPane === "notePane") await loadContractNote();
+    }
+    catch (error) {
+        setFeedback("investorFeedback", error.message, "error");
     }
 }
 
-async function loadInsiders() {
-    try {
-        const result = await apiRequest("/api/admin/surveillance/insiders");
-        const list = element("insiderList");
-        list.replaceChildren();
-        const people = result.data.designatedPersons || [];
-        if (!people.length) {
-            list.append(makeElement("li", "empty-table", "No designated persons."));
-        }
-        for (const person of people) {
-            const item = makeElement("li");
-            const remove = makeElement("button", "secondary-button", "Remove");
-            remove.type = "button";
-            remove.addEventListener("click", async () => {
+// ---------- GTT ----------
+
+async function loadGtts() {
+    const result = await apiRequest("/api/trading/gtt");
+    const body = element("gttBody");
+    body.replaceChildren();
+    const gtts = result.data.gtts || [];
+    if (!gtts.length) {
+        emptyRow(body, 7, "No GTT orders yet.");
+    }
+    for (const gtt of gtts) {
+        const legs = gtt.type === "oco"
+            ? `SL ${formatPaise(gtt.triggerPricePaise)} → ${formatPaise(gtt.limitPricePaise)} · Target ${formatPaise(gtt.targetTriggerPaise)} → ${formatPaise(gtt.targetLimitPaise)}`
+            : `${formatPaise(gtt.triggerPricePaise)} → ${formatPaise(gtt.limitPricePaise)}`;
+        const status = makeElement("span", `status-pill ${gtt.status}`, gtt.status + (gtt.triggeredLeg ? ` (${gtt.triggeredLeg})` : ""));
+        if (gtt.statusReason) status.title = gtt.statusReason;
+        let action = "";
+        if (gtt.status === "active") {
+            action = makeElement("button", "secondary-button", "Cancel");
+            action.type = "button";
+            action.addEventListener("click", async () => {
                 try {
-                    const removed = await apiRequest("/api/admin/surveillance/insiders/remove", {
-                        method: "POST",
-                        body: JSON.stringify({ userId: person.userId, symbol: person.symbol })
-                    });
-                    setFeedback("surveillanceFeedback", removed.data.message, "success");
+                    await apiRequest(`/api/trading/gtt/${gtt.gttId}/cancel`, { method: "POST" });
+                    setFeedback("investorFeedback", "GTT cancelled.", "success");
                 }
                 catch (error) {
-                    setFeedback("surveillanceFeedback", error.message, "error");
+                    setFeedback("investorFeedback", error.message, "error");
                 }
-                loadInsiders();
+                loadGtts();
             });
-            item.append(
-                makeElement("strong", "", `${person.symbol} `),
-                makeElement("span", "", `${person.username} (user ${person.userId}) · ${person.relation} `),
-                remove
-            );
+        }
+        body.append(tableRow([gtt.symbol, gtt.type === "oco" ? "OCO" : "Single",
+            `${gtt.side.toUpperCase()} · ${gtt.quantity}`, legs, status,
+            gtt.status === "active" ? istDate(gtt.expiresAtEpochMs) : "—", action]));
+    }
+}
+
+function updateGttForm() {
+    const oco = element("gttType").value === "oco";
+    for (const field of document.querySelectorAll("#gttForm .oco-only")) {
+        field.classList.toggle("is-hidden", !oco);
+    }
+    if (oco) {
+        element("gttSide").value = "sell";
+    }
+    element("gttSide").disabled = oco;
+    element("gttTriggerLabel").textContent = oco ? "Stop-loss trigger (₹)" : "Trigger (₹)";
+    element("gttLimitLabel").textContent = oco ? "Stop-loss limit (₹)" : "Limit price (₹)";
+}
+
+async function submitGtt(event) {
+    event.preventDefault();
+    try {
+        const type = element("gttType").value;
+        const body = {
+            symbol: element("gttSymbol").value.trim().toUpperCase(),
+            type,
+            side: type === "oco" ? "sell" : element("gttSide").value,
+            quantity: element("gttQuantity").value.trim(),
+            triggerPricePaise: parseRupeesToPaise(element("gttTrigger").value),
+            limitPricePaise: parseRupeesToPaise(element("gttLimit").value)
+        };
+        if (type === "oco") {
+            body.targetTriggerPaise = parseRupeesToPaise(element("gttTargetTrigger").value);
+            body.targetLimitPaise = parseRupeesToPaise(element("gttTargetLimit").value);
+        }
+        const result = await apiRequest("/api/trading/gtt", { method: "POST", body: JSON.stringify(body) });
+        setFeedback("investorFeedback", result.data.message, "success");
+    }
+    catch (error) {
+        setFeedback("investorFeedback", error.message, "error");
+    }
+    loadGtts();
+}
+
+// ---------- SIP ----------
+
+async function loadSips() {
+    const result = await apiRequest("/api/trading/sips");
+    const body = element("sipBody");
+    body.replaceChildren();
+    const sips = result.data.sips || [];
+    if (!sips.length) {
+        emptyRow(body, 8, "No SIPs yet.");
+    }
+    for (const sip of sips) {
+        const actions = makeElement("span", "row-actions");
+        const add = (label, action) => {
+            const button = makeElement("button", "secondary-button", label);
+            button.type = "button";
+            button.addEventListener("click", async () => {
+                try {
+                    const changed = await apiRequest(`/api/trading/sips/${sip.sipId}/${action}`, { method: "POST" });
+                    setFeedback("investorFeedback", changed.data.message, "success");
+                }
+                catch (error) {
+                    setFeedback("investorFeedback", error.message, "error");
+                }
+                loadSips();
+            });
+            actions.append(button);
+        };
+        if (sip.status === "active") add("Pause", "pause");
+        if (sip.status === "paused") add("Resume", "resume");
+        if (sip.status !== "cancelled") add("Stop", "cancel");
+
+        body.append(tableRow([sip.symbol, formatPaise(sip.amountPaise), sip.frequency.replace("ly", "").replace("dai", "day"),
+            formatNumber(sip.instalments), formatPaise(sip.investedPaise),
+            sip.status === "active" ? formatTime(sip.nextRunAtEpochMs) : "—",
+            makeElement("span", `status-pill ${sip.status}`, sip.status), actions]));
+    }
+}
+
+async function submitSip(event) {
+    event.preventDefault();
+    try {
+        const result = await apiRequest("/api/trading/sips", {
+            method: "POST",
+            body: JSON.stringify({
+                symbol: element("sipSymbol").value.trim().toUpperCase(),
+                amountPaise: parseRupeesToPaise(element("sipAmount").value),
+                frequency: element("sipFrequency").value
+            })
+        });
+        setFeedback("investorFeedback", result.data.message, "success");
+    }
+    catch (error) {
+        setFeedback("investorFeedback", error.message, "error");
+    }
+    loadSips();
+}
+
+// ---------- Corporate actions ----------
+
+
+async function loadEntitlements() {
+    const [mine, announced] = await Promise.all([
+        apiRequest("/api/trading/corporate-actions"),
+        apiRequest("/api/market/corporate-actions")
+    ]);
+    setText("dividendSummary",
+        `Dividends received: ${formatPaise(mine.data.totalDividendPaise)} gross, ` +
+        `${formatPaise(mine.data.totalTdsPaise)} TDS deducted (10% when a payout is over ₹5,000; claim it in your tax return).`);
+
+    const body = element("entitlementBody");
+    body.replaceChildren();
+    const items = mine.data.entitlements || [];
+    if (!items.length) {
+        emptyRow(body, 6, "No dividends, splits or bonus shares yet.");
+    }
+    for (const item of items) {
+        const received = item.action.type === "dividend"
+            ? formatPaise(item.netPaise)
+            : `+${formatNumber(item.sharesAdded)} shares`;
+        body.append(tableRow([istDate(item.creditedAtEpochMs), item.action.symbol, actionLabel(item.action),
+            formatNumber(item.quantityHeld), received,
+            item.action.type === "dividend" ? formatPaise(item.tdsPaise) : "—"]));
+    }
+
+    const list = element("announcedList");
+    list.replaceChildren();
+    const upcoming = (announced.data.corporateActions || []).filter((action) => action.status === "announced");
+    if (!upcoming.length) {
+        list.append(makeElement("li", "empty-table", "No announced corporate actions."));
+    }
+    for (const action of upcoming) {
+        const li = makeElement("li");
+        li.append(makeElement("strong", "", `${action.symbol} `),
+                  makeElement("span", "", `${actionLabel(action)} · record date ${action.recordDate}` +
+                      (action.notes ? ` · ${action.notes}` : "")));
+        list.append(li);
+    }
+}
+
+// ---------- Tax P&L ----------
+
+function fillTaxYears() {
+    const select = element("taxYear");
+    if (select.options.length) return;
+    const start = currentFinancialYear();
+    for (let year = start; year > start - 3; --year) {
+        const label = `${year}-${String((year + 1) % 100).padStart(2, "0")}`;
+        select.append(new Option(`FY ${label}`, label));
+    }
+}
+
+async function loadCapitalGains() {
+    fillTaxYears();
+    const year = element("taxYear").value;
+    const result = await apiRequest(`/api/trading/capital-gains?fy=${encodeURIComponent(year)}`);
+    const data = result.data;
+    setText("taxShort", signedPaise(data.shortTermGainPaise));
+    setText("taxLong", signedPaise(data.longTermGainPaise));
+    setText("taxExempt", formatPaise(data.longTermExemptionUsedPaise));
+    setText("taxEstimate", formatPaise(data.estimatedTaxPaise));
+    let note = data.note;
+    if (data.shortTermLossSetOffPaise !== "0") {
+        note += ` Short-term loss of ${formatPaise(data.shortTermLossSetOffPaise)} set off against long-term gains.`;
+    }
+    if (data.longTermLossCarriedForwardPaise !== "0") {
+        note += ` Long-term loss to carry forward: ${formatPaise(data.longTermLossCarriedForwardPaise)}.`;
+    }
+    setText("taxNote", note);
+
+    const body = element("taxBody");
+    body.replaceChildren();
+    if (!(data.lines || []).length) {
+        emptyRow(body, 8, "No shares sold in this financial year.");
+    }
+    for (const line of data.lines || []) {
+        const gain = makeElement("span", pnlClass(line.gainPaise), signedPaise(line.gainPaise));
+        body.append(tableRow([line.symbol, line.quantity,
+            line.unmatched ? "unknown" : line.buyDate + (line.bonus ? " (bonus)" : ""),
+            line.sellDate, line.term === "long" ? "Long term" : "Short term",
+            formatPaise(line.buyCostPaise), formatPaise(line.saleValuePaise), gain]));
+    }
+}
+
+async function downloadCapitalGains() {
+    try {
+        const year = element("taxYear").value;
+        const response = await fetch(`${API_BASE}/api/trading/capital-gains?fy=${encodeURIComponent(year)}&format=csv`, {
+            headers: {
+                Authorization: `Bearer ${sessionStorage.getItem(AUTH_TOKEN_KEY)}`,
+                "X-Device-Id": deviceId()
+            }
+        });
+        if (!response.ok) {
+            throw new Error("The report could not be downloaded.");
+        }
+        const blob = await response.blob();
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = `capital-gains-${year}.csv`;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    }
+    catch (error) {
+        setFeedback("investorFeedback", error.message, "error");
+    }
+}
+
+// ---------- Contract note ----------
+
+async function loadContractNote() {
+    const dateInput = element("noteDate");
+    if (!dateInput.value) {
+        dateInput.value = todayIst();
+    }
+    const result = await apiRequest(`/api/trading/contract-note?date=${encodeURIComponent(dateInput.value)}`);
+    const data = result.data;
+    setText("noteNumber", `Contract note ${data.contractNoteNumber}`);
+    setText("noteBought", formatPaise(data.boughtValuePaise));
+    setText("noteSold", formatPaise(data.soldValuePaise));
+    setText("noteCharges", formatPaise(data.charges.totalPaise));
+    const net = String(data.netPayablePaise);
+    setText("noteNet", net.startsWith("-") ? `Receive ${formatPaise(net.slice(1))}` : `Pay ${formatPaise(net)}`);
+    const c = data.charges;
+    setText("noteBreakdown",
+        `Brokerage ${formatPaise(c.brokeragePaise)} · STT ${formatPaise(c.sttPaise)} · Exchange ${formatPaise(c.exchangeChargePaise)} · ` +
+        `SEBI ${formatPaise(c.sebiFeePaise)} · Stamp duty ${formatPaise(c.stampDutyPaise)} · GST ${formatPaise(c.gstPaise)}`);
+
+    const body = element("noteBody");
+    body.replaceChildren();
+    if (!(data.trades || []).length) {
+        emptyRow(body, 7, "No trades on this day.");
+    }
+    for (const trade of data.trades || []) {
+        body.append(tableRow([formatTime(trade.timeEpochMs), trade.symbol, trade.side.toUpperCase(),
+            `${trade.quantity} × ${formatPaise(trade.pricePaise)}`, formatPaise(trade.valuePaise),
+            formatPaise(trade.totalChargesPaise), trade.settlementDate]));
+    }
+}
+
+for (const button of document.querySelectorAll("#investorTabs .tab-button")) {
+    button.addEventListener("click", () => showInvestorPane(button.dataset.tab));
+}
+element("gttType").addEventListener("change", updateGttForm);
+element("gttForm").addEventListener("submit", submitGtt);
+element("sipForm").addEventListener("submit", submitSip);
+element("taxYear").addEventListener("change", () => loadCapitalGains().catch((error) => setFeedback("investorFeedback", error.message, "error")));
+element("taxCsvButton").addEventListener("click", downloadCapitalGains);
+element("noteDate").addEventListener("change", () => loadContractNote().catch((error) => setFeedback("investorFeedback", error.message, "error")));
+
+// =============================================
+// Customer sign-in and registration
+// =============================================
+
+function setAuthView(view) {
+    const isLogin = view === "login";
+
+    element("loginForm").classList.toggle("is-hidden", !isLogin);
+    element("registerForm").classList.toggle("is-hidden", isLogin);
+
+    element("loginTab").classList.toggle("active", isLogin);
+    element("registerTab").classList.toggle("active", !isLogin);
+
+    element("loginTab").setAttribute("aria-selected", String(isLogin));
+    element("registerTab").setAttribute("aria-selected", String(!isLogin));
+
+    setText(
+        "authFormTitle",
+        isLogin ? "Welcome back" : "Open your FinShield account"
+    );
+
+    setText(
+        "authFormSubtitle",
+        isLogin
+            ? "Sign in to bank, invest and stay safe."
+            : "It takes a minute. You can open a UPI account right after."
+    );
+
+    authFeedback("");
+}
+
+async function handleRegistration(event) {
+    event.preventDefault();
+
+    const button = element("registerSubmit");
+    const username = element("registerUsername").value.trim();
+    const email = element("registerEmail").value.trim();
+    const password = element("registerPassword").value;
+    const passwordConfirm = element("registerPasswordConfirm").value;
+
+    if (password !== passwordConfirm) {
+        authFeedback("The passwords do not match.", "error");
+        return;
+    }
+
+    if (password.length < 12) {
+        authFeedback("Use a password containing at least 12 characters.", "error");
+        return;
+    }
+
+    button.disabled = true;
+    authFeedback("Creating your customer account...", "info");
+
+    try {
+        const result = await apiRequest("/api/auth/register", {
+            method: "POST",
+            body: JSON.stringify({ username, email, password })
+        });
+
+        element("loginEmail").value = email;
+        element("registerForm").reset();
+        setAuthView("login");
+        authFeedback(
+            result.data.message || "Account created. Sign in to continue.",
+            "success"
+        );
+    }
+    catch (error) {
+        authFeedback(error.message || "Registration failed. Please try again.", "error");
+    }
+    finally {
+        button.disabled = false;
+    }
+}
+
+// =============================================
+// Home: a personal summary (Milestone 37)
+// =============================================
+
+async function loadHome() {
+    if (!currentUser) {
+        return;
+    }
+
+    const now = new Date();
+    setText("homeGreeting", `${greetingFor(now)}, ${currentUser.username || "there"}`);
+    setText("homeDate", now.toLocaleDateString("en-IN", {
+        timeZone: "Asia/Kolkata", weekday: "long", day: "numeric", month: "long", year: "numeric"
+    }));
+
+    const [account, trading, indices, movers, history] = await Promise.allSettled([
+        apiRequest("/api/accounts/me"),
+        apiRequest("/api/trading/account"),
+        apiRequest("/api/market/indices"),
+        apiRequest("/api/market/movers"),
+        apiRequest("/api/accounts/me/transactions?limit=5")
+    ]);
+
+    let balance = 0n;
+    const hasAccount = account.status === "fulfilled";
+    if (hasAccount) {
+        const data = account.value.data;
+        balance = BigInt(data.account.balancePaise || "0");
+        setText("homeBalance", formatPaise(data.account.balancePaise));
+        setText("homeUpi", data.account.upiId);
+        const firstName = String(data.account.fullName || "").trim().split(/\s+/)[0];
+        if (firstName) {
+            setText("homeGreeting", `${greetingFor(new Date())}, ${firstName}`);
+        }
+        const checks = [
+            [data.pinSet, "UPI PIN set"],
+            [!data.frozen, data.frozen ? "Account frozen" : "Account active"],
+            [!data.pinLocked, data.pinLocked ? "PIN locked" : "PIN not locked"]
+        ];
+        const list = element("homeSecurity");
+        list.replaceChildren();
+        for (const [ok, label] of checks) {
+            const item = makeElement("li", ok ? "ok" : "warn");
+            item.append(makeElement("span", "check-mark", ok ? "✓" : "!"), makeElement("span", "", label));
             list.append(item);
         }
     }
-    catch (error) {
-        setFeedback("surveillanceFeedback", `Designated persons could not be loaded: ${error.message}`, "error");
+    else {
+        setText("homeBalance", "No account yet");
+        setText("homeUpi", "Open a UPI account in Payments");
+        element("homeSecurity").replaceChildren(makeElement("li", "warn", "Open a UPI account to get started."));
+    }
+    element("homeOpenAccount").classList.toggle("is-hidden", hasAccount);
+
+    let wealth = balance;
+    if (trading.status === "fulfilled") {
+        const data = trading.value.data;
+        setText("homeCash", formatPaise(data.cashPaise));
+        setText("homePortfolio", formatPaise(data.currentValuePaise));
+        const day = element("homeDayPnl");
+        day.textContent = `${formatSignedPaise(data.dayPnlPaise)} today`;
+        day.className = pnlClass(data.dayPnlPaise);
+        wealth += BigInt(data.cashPaise || "0") + BigInt(data.blockedPaise || "0") + BigInt(data.currentValuePaise || "0");
+    }
+    setText("homeWealth", formatPaise(wealth.toString()));
+
+    if (indices.status === "fulfilled") {
+        const list = element("homeIndices");
+        list.replaceChildren();
+        for (const index of (indices.value.data.indices || []).slice(0, 6)) {
+            const change = Number(index.changePercent);
+            const row = makeElement("li");
+            row.append(
+                makeElement("span", "pulse-name", index.name),
+                makeElement("strong", "", Number(index.value).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })),
+                makeElement("span", change > 0 ? "gain" : change < 0 ? "loss" : "",
+                    `${change > 0 ? "▲" : change < 0 ? "▼" : "•"} ${Math.abs(change).toFixed(2)}%`)
+            );
+            list.append(row);
+        }
+    }
+
+    if (movers.status === "fulfilled") {
+        const list = element("homeMovers");
+        list.replaceChildren();
+        const top = [...(movers.value.data.gainers || []).slice(0, 3), ...(movers.value.data.losers || []).slice(0, 2)];
+        for (const quote of top) {
+            const row = makeElement("li");
+            const button = makeElement("button", "mover", "");
+            button.type = "button";
+            button.append(
+                makeElement("strong", "", quote.symbol),
+                makeElement("span", "mover-name", quote.name),
+                makeElement("span", changeText(quote).className, changeText(quote).text)
+            );
+            button.addEventListener("click", () => {
+                selectedSymbol = quote.symbol;
+                showView("markets");
+                loadInstrument();
+            });
+            row.append(button);
+            list.append(row);
+        }
+    }
+
+    const recent = element("homeActivity");
+    recent.replaceChildren();
+    const items = history.status === "fulfilled" ? (history.value.data.transactions || []) : [];
+    if (!items.length) {
+        recent.append(makeElement("li", "empty-table", "No payments yet. Your recent activity appears here."));
+    }
+    for (const item of items) {
+        const sent = item.direction === "sent";
+        const row = makeElement("li");
+        row.append(
+            makeElement("span", `activity-icon ${sent ? "sent" : "received"}`, sent ? "↗" : "↙"),
+            makeElement("span", "activity-party", item.counterpartyName || item.counterpartyUpiId || "Payment"),
+            makeElement("span", "activity-when", formatTime(item.occurredAtEpochMs)),
+            makeElement("strong", sent ? "loss" : "gain", `${sent ? "−" : "+"}${formatPaise(item.amountPaise)}`)
+        );
+        recent.append(row);
     }
 }
-
-async function submitHalt(event) {
-    event.preventDefault();
-    const action = event.submitter?.dataset.action || "halt";
-    const symbol = element("haltSymbol").value.trim().toUpperCase();
-    const minutes = element("haltMinutes").value.trim();
-    const reason = element("haltReason").value.trim();
-
-    if (action === "halt" && !reason) {
-        setFeedback("surveillanceFeedback", "A reason is required to halt trading.", "error");
-        return;
-    }
-    if (action === "halt" && !symbol && !/^\d{1,3}$/.test(minutes)) {
-        setFeedback("surveillanceFeedback", "Enter the minutes for a market-wide halt.", "error");
-        return;
-    }
-    if (action === "halt" && !symbol &&
-        !window.confirm(`Halt trading in EVERY stock for ${minutes} minute(s)?`)) {
-        return;
-    }
-
-    const body = { reason };
-    if (symbol) {
-        body.symbol = symbol;
-    }
-    else if (action === "halt") {
-        body.minutes = minutes;
-    }
-
-    try {
-        const result = await apiRequest(`/api/admin/surveillance/${action}`, {
-            method: "POST",
-            body: JSON.stringify(body)
-        });
-        setFeedback("surveillanceFeedback", result.data.message, "success");
-    }
-    catch (error) {
-        setFeedback("surveillanceFeedback", error.message, "error");
-    }
-    await loadSurveillance();
-    refreshMarkets();
-}
-
-async function submitTradingWindow(event) {
-    event.preventDefault();
-    const closed = (event.submitter?.dataset.action || "close") === "close";
-    const symbol = element("windowSymbol").value.trim().toUpperCase();
-    const reason = element("windowReason").value.trim();
-    if (!symbol || (closed && !reason)) {
-        setFeedback("surveillanceFeedback", closed ? "Enter the symbol and a reason." : "Enter the symbol.", "error");
-        return;
-    }
-    try {
-        const result = await apiRequest("/api/admin/surveillance/trading-window", {
-            method: "POST",
-            body: JSON.stringify(reason ? { symbol, closed, reason } : { symbol, closed })
-        });
-        setFeedback("surveillanceFeedback", result.data.message, "success");
-    }
-    catch (error) {
-        setFeedback("surveillanceFeedback", error.message, "error");
-    }
-    await loadSurveillance();
-    refreshMarkets();
-}
-
-async function submitInsider(event) {
-    event.preventDefault();
-    const userId = element("insiderUserId").value.trim();
-    const symbol = element("insiderSymbol").value.trim().toUpperCase();
-    const relation = element("insiderRelation").value.trim();
-    if (!/^\d{1,20}$/.test(userId) || !symbol || !relation) {
-        setFeedback("surveillanceFeedback", "Enter the user ID, symbol and relation.", "error");
-        return;
-    }
-    try {
-        const result = await apiRequest("/api/admin/surveillance/insiders", {
-            method: "POST",
-            body: JSON.stringify({ userId, symbol, relation })
-        });
-        setFeedback("surveillanceFeedback", result.data.message, "success");
-        element("insiderUserId").value = "";
-        element("insiderRelation").value = "";
-    }
-    catch (error) {
-        setFeedback("surveillanceFeedback", error.message, "error");
-    }
-    loadInsiders();
-}
-
-element("haltForm").addEventListener("submit", submitHalt);
-element("windowForm").addEventListener("submit", submitTradingWindow);
-element("insiderForm").addEventListener("submit", submitInsider);
 
 // =============================================
-// Application Startup
+// Customer portal start-up
 // =============================================
 
-// Prepare a transaction ID; the dashboard remains hidden until
-// the API validates an existing session or the user signs in.
-element("transactionId").value = generateTransactionId();
+portalHooks.onSignedIn = () => {
+    checkApiHealth();
+    loadHome().catch(() => {});
+    loadMyAccount();
+    loadMarkets();
+};
+portalHooks.onSignedOut = () => resetPaymentsUi();
+portalHooks.poll = () => {
+    checkApiHealth();
+    refreshMarkets();
+    const view = viewFromHash();
+    if (view === "home") {
+        loadHome().catch(() => {});
+    }
+};
+portalHooks.onView = (name) => {
+    if (!currentUser) return;
+    if (name === "home") loadHome().catch(() => {});
+    if (name === "investments") loadInvestorPane();
+    if (name === "payments") loadMyAccount();
+};
 
-setAuthView("login");
+element("loginTab").addEventListener("click", () => setAuthView("login"));
+element("registerTab").addEventListener("click", () => setAuthView("register"));
+element("registerForm").addEventListener("submit", handleRegistration);
+element("refreshButton").addEventListener("click", () => {
+    loadMyAccount();
+    refreshMarkets();
+    loadHome().catch(() => {});
+});
+for (const link of document.querySelectorAll("[data-go]")) {
+    link.addEventListener("click", () => showView(link.dataset.go));
+}
+
+setupPortalChrome();
+setAuthView(new URLSearchParams(location.search).get("signup") === "1" ? "register" : "login");
 restoreSession();

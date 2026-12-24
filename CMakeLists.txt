@@ -220,6 +220,27 @@ else()
 endif()
 
 # ==============================
+# Investor Library (Milestone 36): capital gains, GTT, SIP
+# ==============================
+
+add_library(finshield_investor STATIC
+    modules/investor/investor.cpp
+)
+
+target_include_directories(finshield_investor
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+)
+
+if(MSVC)
+    target_compile_options(finshield_investor PRIVATE /W4)
+else()
+    target_compile_options(finshield_investor
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+# ==============================
 # Scam Message Detection Library (Milestone 32)
 # ==============================
 
@@ -289,6 +310,7 @@ target_link_libraries(finshield_exchange
     PUBLIC
         finshield_exchange_core
         finshield_surveillance
+        finshield_investor
         finshield_database
 )
 
@@ -1112,6 +1134,27 @@ endif()
 add_test(
     NAME SurveillanceTests
     COMMAND surveillance_test
+)
+
+add_executable(investor_test
+    tests/investor_test.cpp
+)
+
+target_link_libraries(investor_test
+    PRIVATE finshield_investor
+)
+
+if(MSVC)
+    target_compile_options(investor_test PRIVATE /W4)
+else()
+    target_compile_options(investor_test
+        PRIVATE -Wall -Wextra -Wpedantic
+    )
+endif()
+
+add_test(
+    NAME InvestorTests
+    COMMAND investor_test
 )
 
     # ==============================

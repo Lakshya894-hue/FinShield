@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 600" role="img" aria-label="UPI payment on the FinShield app">
+  <defs>
+    <linearGradient id="frame" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3a3f4b"/><stop offset="0.5" stop-color="#14171f"/><stop offset="1" stop-color="#2d313b"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0d1424"/><stop offset="1" stop-color="#070a12"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f3dea8"/><stop offset="0.5" stop-color="#d6b46c"/><stop offset="1" stop-color="#9c7a3a"/>
+    </linearGradient>
+    <radialGradient id="tick" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#3fcf9e" stop-opacity="0.35"/><stop offset="1" stop-color="#3fcf9e" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="296" height="596" rx="46" fill="url(#frame)"/>
+  <rect x="12" y="12" width="276" height="576" rx="38" fill="url(#screen)"/>
+  <rect x="112" y="24" width="76" height="22" rx="11" fill="#000"/>
+  <text x="34" y="40" font-family="Manrope, Arial, sans-serif" font-size="12" fill="#c9cfdb" font-weight="700">9:41</text>
+  <g fill="#c9cfdb"><rect x="236" y="31" width="20" height="10" rx="2"/><rect x="258" y="34" width="2" height="4"/></g>
+
+  <text x="150" y="92" text-anchor="middle" font-family="Manrope, Arial, sans-serif" font-size="11" letter-spacing="2" fill="#8d97ab">PAYMENT SUCCESSFUL</text>
+  <circle cx="150" cy="160" r="58" fill="url(#tick)"/>
+  <circle cx="150" cy="160" r="34" fill="none" stroke="#3fcf9e" stroke-width="3"/>
+  <path d="M134 160 l11 11 l21 -22" fill="none" stroke="#3fcf9e" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="150" y="254" text-anchor="middle" font-family="Fraunces, Georgia, serif" font-size="40" fill="#f4ecd8">₹2,450</text>
+  <text x="150" y="280" text-anchor="middle" font-family="Manrope, Arial, sans-serif" font-size="13" fill="#c9cfdb">to Meera Kapoor</text>
+  <text x="150" y="298" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" fill="#8d97ab">meera@finbank</text>
+
+  <rect x="34" y="326" width="232" height="116" rx="16" fill="#111a2c" stroke="#d6b46c" stroke-opacity="0.25"/>
+  <g font-family="Manrope, Arial, sans-serif" font-size="11">
+    <text x="50" y="352" fill="#8d97ab">From</text><text x="250" y="352" text-anchor="end" fill="#e9e3d3">you@finbank</text>
+    <text x="50" y="378" fill="#8d97ab">Fraud check</text><text x="250" y="378" text-anchor="end" fill="#3fcf9e">✓ Passed · 11 rules</text>
+    <text x="50" y="404" fill="#8d97ab">UPI ref</text><text x="250" y="404" text-anchor="end" fill="#e9e3d3" font-family="'JetBrains Mono', monospace">60412·8839·17</text>
+    <text x="50" y="430" fill="#8d97ab">Balance</text><text x="250" y="430" text-anchor="end" fill="#e9e3d3">₹48,310.25</text>
+  </g>
+
+  <rect x="34" y="466" width="232" height="46" rx="23" fill="url(#gold)"/>
+  <text x="150" y="494" text-anchor="middle" font-family="Manrope, Arial, sans-serif" font-size="14" font-weight="800" fill="#1a1306">Done</text>
+  <text x="150" y="540" text-anchor="middle" font-family="Manrope, Arial, sans-serif" font-size="10" fill="#6b7489">Protected by FinShield · simulated</text>
+  <rect x="110" y="566" width="80" height="5" rx="2.5" fill="#c9cfdb" fill-opacity="0.6"/>
+</svg>

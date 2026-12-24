@@ -22,6 +22,8 @@ $env:FINSHIELD_SURVEILLANCE_SCAN = "off"
 # earlier sections send orders faster than a person would. It is switched
 # on for the restarted API and tested in the Milestone 35 section.
 $env:FINSHIELD_ORDER_RATE_LIMIT = "off"
+# Milestone 36: SIP instalments and GTT expiry run on demand in this test.
+$env:FINSHIELD_INVESTOR_SCHEDULER = "off"
 
 # Always use isolated API integration data. This process does not touch finshield_db.
 $env:FINSHIELD_DB_NAME = "finshield_api_test_db"
@@ -1827,6 +1829,178 @@ try {
     $adminMe = Invoke-ApiRequest GET "/api/auth/me"
     Assert-Equal $adminMe.StatusCode 200 "Admin session survives API restart"
     Assert-Equal $adminMe.Data.user.role "admin" "Admin role survives API restart"
+
+    # ------------------------------------------------------------
+    # Milestone 36: investor features. GTT, SIP, corporate actions,
+    # capital gains and the contract note.
+    # ------------------------------------------------------------
+    $investorToken = New-TestCustomer "investor"
+    $script:authToken = $investorToken
+    $script:deviceId = "dev-investor-$runId"
+    $result = Invoke-ApiRequest POST "/api/accounts" @{ upiId = "investor$customerTag@finbank"; fullName = "Asha Investor" }
+    Assert-Equal $result.StatusCode 201 "Investor opens a UPI account"
+    $investorPin = "614093"
+    Invoke-ApiRequest POST "/api/accounts/me/pin" @{ newPin = $investorPin } | Out-Null
+    $result = Invoke-ApiRequest POST "/api/trading/funds" @{ direction = "add"; amountPaise = "600000"; upiPin = $investorPin }
+    Assert-Equal $result.StatusCode 200 "Investor adds trading funds"
+
+    # Leaves the last ITC price at the bid, below the best offer.
+    function Invoke-ItcBuyThenSell {
+        $buy = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "ITC"; side = "buy"; orderType = "market"; quantity = "1" }
+        Assert-Equal $buy.Data.order.status "filled" "Market buy of ITC"
+        $sell = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "ITC"; side = "sell"; orderType = "market"; quantity = "1" }
+        Assert-Equal $sell.Data.order.status "filled" "Market sell of ITC"
+    }
+
+    $result = Invoke-ApiRequest POST "/api/trading/gtt" @{ symbol = "ITC"; type = "weird"; side = "buy"; quantity = "1"; triggerPricePaise = "100"; limitPricePaise = "100" }
+    Assert-Equal $result.StatusCode 400 "GTT type must be single or oco"
+
+    Invoke-ItcBuyThenSell
+    $itc = (Invoke-ApiRequest GET "/api/market/instruments/ITC").Data
+    $ask = [long]$itc.bestAskPaise
+    Assert-True ([long]$itc.lastPricePaise -lt $ask) "Last ITC price is below the offer"
+
+    $result = Invoke-ApiRequest POST "/api/trading/gtt" @{ symbol = "ITC"; type = "single"; side = "buy"; quantity = "1"; triggerPricePaise = [string]$ask; limitPricePaise = [string]($ask * 2) }
+    Assert-Equal $result.Data.code "LIMIT_TOO_FAR" "GTT limit must be near its trigger"
+    $result = Invoke-ApiRequest POST "/api/trading/gtt" @{ symbol = "ITC"; type = "oco"; side = "buy"; quantity = "1"; triggerPricePaise = "100"; limitPricePaise = "100"; targetTriggerPaise = [string]($ask + 100); targetLimitPaise = [string]($ask + 100) }
+    Assert-Equal $result.Data.code "OCO_SELL_ONLY" "OCO GTT must be a sell"
+
+    $result = Invoke-ApiRequest POST "/api/trading/gtt" @{ symbol = "ITC"; type = "single"; side = "buy"; quantity = "1"; triggerPricePaise = [string]$ask; limitPricePaise = [string]($ask + 100) }
+    Assert-Equal $result.StatusCode 201 "Breakout GTT created"
+    $breakoutId = [string]$result.Data.gtt.gttId
+    $result = Invoke-ApiRequest GET "/api/trading/account"
+    Assert-Equal ([string]$result.Data.blockedPaise) "0" "A GTT blocks no money"
+
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "ITC"; side = "buy"; orderType = "market"; quantity = "1" }
+    Assert-Equal $result.Data.order.status "filled" "Buy at the offer reaches the trigger"
+    $result = Invoke-ApiRequest GET "/api/trading/gtt"
+    $breakout = @($result.Data.gtts | Where-Object { $_.gttId -eq $breakoutId })[0]
+    Assert-Equal $breakout.status "triggered" "GTT triggered"
+    Assert-True (-not [string]::IsNullOrEmpty($breakout.orderId)) "GTT placed its order"
+
+    # OCO exit on one of the shares: target at the offer.
+    $sell = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "ITC"; side = "sell"; orderType = "market"; quantity = "1" }
+    Assert-Equal $sell.Data.order.status "filled" "Sell one at the bid"
+    $itc = (Invoke-ApiRequest GET "/api/market/instruments/ITC").Data
+    $ask = [long]$itc.bestAskPaise
+    $stop = [long]([math]::Floor([long]$itc.lastPricePaise * 0.95 / 5) * 5)
+    $result = Invoke-ApiRequest POST "/api/trading/gtt" @{ symbol = "ITC"; type = "oco"; side = "sell"; quantity = "1"; triggerPricePaise = [string]$stop; limitPricePaise = [string]$stop; targetTriggerPaise = [string]$ask; targetLimitPaise = [string]([math]::Floor($ask * 0.95 / 5) * 5) }
+    Assert-Equal $result.StatusCode 201 "OCO GTT created"
+    $ocoId = [string]$result.Data.gtt.gttId
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "ITC"; side = "buy"; orderType = "market"; quantity = "1" }
+    $result = Invoke-ApiRequest GET "/api/trading/gtt"
+    $oco = @($result.Data.gtts | Where-Object { $_.gttId -eq $ocoId })[0]
+    Assert-True ($oco.status -eq "triggered" -and $oco.triggeredLeg -eq "target") "OCO target leg fired"
+
+    $result = Invoke-ApiRequest POST "/api/trading/gtt" @{ symbol = "ITC"; type = "single"; side = "buy"; quantity = "1"; triggerPricePaise = [string]($stop - 500); limitPricePaise = [string]($stop - 500) }
+    $farId = [string]$result.Data.gtt.gttId
+    $result = Invoke-ApiRequest POST "/api/trading/gtt/$farId/cancel"
+    Assert-Equal $result.StatusCode 200 "GTT cancelled"
+    $result = Invoke-ApiRequest POST "/api/trading/gtt/$farId/cancel"
+    Assert-Equal $result.StatusCode 404 "Cancelled GTT is not active"
+
+    # Stock SIP.
+    $result = Invoke-ApiRequest POST "/api/trading/sips" @{ symbol = "ITC"; amountPaise = "100000"; frequency = "yearly" }
+    Assert-Equal $result.StatusCode 422 "SIP frequency checked"
+    $result = Invoke-ApiRequest POST "/api/trading/sips" @{ symbol = "ITC"; amountPaise = "100000"; frequency = "monthly" }
+    Assert-Equal $result.StatusCode 201 "Monthly SIP of Rs 1,000 started"
+    $sipId = [string]$result.Data.sip.sipId
+
+    $result = Invoke-ApiRequest POST "/api/admin/investor/run-scheduled"
+    Assert-Equal $result.StatusCode 403 "Customer cannot run scheduled jobs"
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/investor/run-scheduled"
+    Assert-True ([int]$result.Data.sipOrders -ge 1) "Scheduler buys the SIP instalment"
+
+    $script:authToken = $investorToken
+    $result = Invoke-ApiRequest GET "/api/trading/sips"
+    $sip = @($result.Data.sips | Where-Object { $_.sipId -eq $sipId })[0]
+    Assert-Equal ([int]$sip.instalments) 1 "One instalment bought"
+    Assert-True ([long]$sip.investedPaise -gt 0 -and [long]$sip.investedPaise -le 100000) "Invested within the SIP amount"
+    Assert-True (([long]$sip.nextRunAtEpochMs - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) -gt 27 * 86400000) "Next instalment next month"
+    $result = Invoke-ApiRequest GET "/api/trading/sips/$sipId/runs"
+    Assert-Equal @($result.Data.runs)[0].status "placed" "SIP run history"
+    $result = Invoke-ApiRequest POST "/api/trading/sips/$sipId/pause"
+    Assert-Equal $result.Data.sip.status "paused" "SIP paused"
+    $result = Invoke-ApiRequest POST "/api/trading/sips/$sipId/pause"
+    Assert-Equal $result.StatusCode 409 "Already paused"
+    $result = Invoke-ApiRequest POST "/api/trading/sips/$sipId/resume"
+    Assert-Equal $result.Data.sip.status "active" "SIP resumed"
+    $result = Invoke-ApiRequest POST "/api/trading/sips/$sipId/cancel"
+    Assert-Equal $result.Data.sip.status "cancelled" "SIP cancelled"
+
+    # Corporate actions: a dividend on ITC.
+    $result = Invoke-ApiRequest GET "/api/trading/holdings"
+    $itcHeld = [long](@($result.Data.holdings | Where-Object { $_.symbol -eq "ITC" })[0].quantity)
+    Assert-True ($itcHeld -ge 1) "Investor holds ITC"
+    $cashBefore = [long](Invoke-ApiRequest GET "/api/trading/account").Data.cashPaise
+
+    $result = Invoke-ApiRequest POST "/api/admin/corporate-actions" @{ symbol = "ITC"; type = "dividend"; dividendPerSharePaise = "500"; recordDate = "2026-12-23" }
+    Assert-Equal $result.StatusCode 403 "Customer cannot announce corporate actions"
+
+    $script:authToken = $adminToken
+    $result = Invoke-ApiRequest POST "/api/admin/corporate-actions" @{ symbol = "ITC"; type = "split"; ratioFrom = "2"; ratioTo = "3"; recordDate = "2026-12-23" }
+    Assert-Equal $result.StatusCode 400 "Split must give whole shares"
+    $result = Invoke-ApiRequest POST "/api/admin/corporate-actions" @{ symbol = "ITC"; type = "bonus"; ratioFrom = "1"; ratioTo = "1"; recordDate = "2026-12-23" }
+    Assert-Equal $result.StatusCode 201 "Bonus announced"
+    $result = Invoke-ApiRequest POST "/api/admin/corporate-actions/$($result.Data.corporateAction.actionId)/cancel"
+    Assert-Equal $result.StatusCode 200 "Announced bonus cancelled"
+
+    $result = Invoke-ApiRequest POST "/api/admin/corporate-actions" @{ symbol = "ITC"; type = "dividend"; dividendPerSharePaise = "500"; recordDate = "2026-12-23"; notes = "Interim dividend" }
+    Assert-Equal $result.StatusCode 201 "Dividend announced"
+    $dividendId = [string]$result.Data.corporateAction.actionId
+    $result = Invoke-ApiRequest POST "/api/admin/corporate-actions/$dividendId/execute"
+    Assert-Equal $result.StatusCode 200 "Dividend paid"
+    Assert-True ([int]$result.Data.holders -ge 1) "Paid to every holder"
+    $result = Invoke-ApiRequest POST "/api/admin/corporate-actions/$dividendId/execute"
+    Assert-Equal $result.StatusCode 409 "A dividend is paid once"
+
+    $script:authToken = $investorToken
+    $result = Invoke-ApiRequest GET "/api/trading/corporate-actions"
+    $paid = @($result.Data.entitlements | Where-Object { $_.action.actionId -eq $dividendId })[0]
+    Assert-Equal ([string]$paid.netPaise) ([string]($itcHeld * 500)) "Dividend of Rs 5 a share credited"
+    $cashAfter = [long](Invoke-ApiRequest GET "/api/trading/account").Data.cashPaise
+    Assert-Equal ($cashAfter - $cashBefore) ($itcHeld * 500) "Dividend reaches trading cash"
+    $result = Invoke-ApiRequest GET "/api/market/corporate-actions?symbol=ITC"
+    Assert-True (@($result.Data.corporateActions | Where-Object { $_.actionId -eq $dividendId }).Count -eq 1) "Corporate actions listed for the stock"
+
+    # Capital gains and contract note.
+    $result = Invoke-ApiRequest POST "/api/trading/orders" @{ symbol = "ITC"; side = "sell"; orderType = "market"; quantity = "1" }
+    Assert-Equal $result.Data.order.status "filled" "Investor sells one ITC share"
+    $result = Invoke-ApiRequest GET "/api/trading/capital-gains"
+    Assert-Equal $result.StatusCode 200 "Capital gains report"
+    Assert-True (@($result.Data.lines | Where-Object { $_.symbol -eq "ITC" -and $_.term -eq "short" }).Count -ge 1) "Short-term ITC gain lines (FIFO)"
+    Assert-True (@($result.Data.openLots | Where-Object { $_.symbol -eq "ITC" }).Count -ge 1) "Open lots listed"
+    $result = Invoke-ApiRequest GET "/api/trading/capital-gains?fy=2026-28"
+    Assert-Equal $result.StatusCode 400 "Financial year checked"
+
+    $csvRequest = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, "$baseUrl/api/trading/capital-gains?format=csv")
+    $csvRequest.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new("Bearer", $investorToken)
+    $csvResponse = $client.SendAsync($csvRequest).GetAwaiter().GetResult()
+    $csvText = $csvResponse.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    Assert-True ($csvText.StartsWith("Symbol,Quantity") -and $csvText.Contains("ITC")) "Capital gains CSV download"
+    $csvResponse.Dispose()
+    $csvRequest.Dispose()
+
+    $result = Invoke-ApiRequest GET "/api/trading/contract-note"
+    Assert-Equal $result.StatusCode 200 "Contract note for today"
+    Assert-True (@($result.Data.trades).Count -ge 6) "Contract note lists today's trades"
+    Assert-True ([long]$result.Data.charges.totalPaise -gt 0 -and [long]$result.Data.charges.sttPaise -gt 0) "Contract note charges"
+    $result = Invoke-ApiRequest GET "/api/trading/contract-note?date=2026-02-30"
+    Assert-Equal $result.StatusCode 400 "Contract note date checked"
+
+    # Milestone 37: the landing page's public market snapshot needs no sign-in
+    # and carries no user data.
+    $script:authToken = $null
+    $result = Invoke-ApiRequest GET "/api/public/market"
+    Assert-Equal $result.StatusCode 200 "Public market snapshot without sign-in"
+    Assert-True ([int]$result.Data.stockCount -ge 87 -and @($result.Data.indices).Count -ge 1) "Snapshot lists stocks and indices"
+    $sample = @($result.Data.stocks | Where-Object { $_.symbol -eq "ITC" })[0]
+    Assert-True ([long]$sample.lastPricePaise -gt 0 -and $null -eq $sample.userId) "Snapshot has prices and nothing about users"
+    $result = Invoke-ApiRequest GET "/api/market/instruments"
+    Assert-Equal $result.StatusCode 401 "Full market data still needs sign-in"
+
+    $script:authToken = $adminToken
 
     # Revoke both test sessions and verify the admin token cannot be reused.
     $logout = Invoke-ApiRequest POST "/api/auth/logout"

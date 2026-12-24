@@ -314,6 +314,93 @@ struct MarketHalt {
     Timestamp endsAt{};
 };
 
+// ---------------- Investor features (Milestone 36) ----------------
+
+struct GttOrder {
+    std::uint64_t gttId = 0;
+    std::uint64_t userId = 0;
+    std::string symbol;
+    std::string type;                 // "single" / "oco"
+    std::string side;                 // "buy" / "sell"
+    std::int64_t quantity = 0;
+    Paise trigger = 0;                // single trigger, or the OCO stop-loss
+    Paise limit = 0;
+    std::optional<Paise> targetTrigger;
+    std::optional<Paise> targetLimit;
+    Paise reference = 0;              // last price when created
+    std::string status;               // active, triggered, cancelled, expired, rejected
+    std::string statusReason;
+    std::optional<std::uint64_t> orderId;
+    std::string triggeredLeg;         // "", "stoploss", "target"
+    Timestamp createdAt{};
+    Timestamp expiresAt{};
+    Timestamp updatedAt{};
+};
+
+struct SipPlan {
+    std::uint64_t sipId = 0;
+    std::uint64_t userId = 0;
+    std::string symbol;
+    Paise amount = 0;
+    std::string frequency;            // daily, weekly, monthly
+    std::string status;               // active, paused, cancelled
+    Timestamp nextRunAt{};
+    Timestamp createdAt{};
+    std::size_t instalments = 0;      // orders placed so far
+    Paise invested = 0;               // value of those orders' fills
+};
+
+struct SipRun {
+    std::uint64_t runId = 0;
+    std::uint64_t sipId = 0;
+    Timestamp runAt{};
+    std::string status;               // placed / skipped
+    std::optional<std::uint64_t> orderId;
+    std::int64_t quantity = 0;
+    std::string message;
+};
+
+struct CorporateAction {
+    std::uint64_t actionId = 0;
+    std::string symbol;
+    std::string type;                 // dividend, split, bonus
+    std::optional<Paise> dividendPerShare;
+    int ratioFrom = 0;
+    int ratioTo = 0;
+    std::string recordDate;           // YYYY-MM-DD
+    std::string notes;
+    std::string status;               // announced, executed, cancelled
+    Timestamp announcedAt{};
+    std::optional<Timestamp> executedAt;
+};
+
+struct CorporateActionOutcome {
+    std::size_t holders = 0;
+    std::int64_t sharesAdded = 0;
+    Paise gross = 0;
+    Paise tds = 0;
+    Paise net = 0;
+    // Split or bonus: the stock's new previous close and index base.
+    Paise newPreviousClose = 0;
+    Paise newBasePrice = 0;
+};
+
+struct Entitlement {
+    CorporateAction action;
+    std::int64_t quantityHeld = 0;
+    std::int64_t sharesAdded = 0;
+    Paise gross = 0;
+    Paise tds = 0;
+    Paise net = 0;
+    Timestamp creditedAt{};
+};
+
+enum class CorporateActionResult {
+    Done,
+    NotFound,
+    NotAnnounced
+};
+
 struct DailyVolume {
     std::string symbol;
     std::string day;          // IST date
@@ -887,6 +974,47 @@ public:
 
     // Traded quantity per stock per IST day, for trades at or after `since`.
     std::vector<DailyVolume> loadDailyVolumes(Timestamp since) const;
+
+    // ---------------- Investor features (Milestone 36) ----------------
+
+    // A user's trades with charges, oldest first, executed in [from, to).
+    std::vector<UserTrade> loadUserTradesBetween(std::uint64_t userId, Timestamp from, Timestamp to) const;
+
+    // GTT orders.
+    std::uint64_t insertGtt(const GttOrder& gtt);
+    std::vector<GttOrder> loadActiveGtts() const;
+    std::vector<GttOrder> loadUserGtts(std::uint64_t userId, std::size_t limit) const;
+    std::optional<GttOrder> findGtt(std::uint64_t gttId) const;
+    // Moves an active GTT to `status`. Returns false if it was not active.
+    bool closeGtt(std::uint64_t gttId, const std::string& status, const std::string& reason,
+                  std::optional<std::uint64_t> orderId, const std::string& leg);
+    // Active GTTs past their expiry become "expired"; returns their IDs.
+    std::vector<std::uint64_t> expireGtts(Timestamp now);
+
+    // SIPs.
+    std::uint64_t insertSip(std::uint64_t userId, const std::string& symbol, Paise amount,
+                            const std::string& frequency, Timestamp firstRun);
+    std::vector<SipPlan> loadUserSips(std::uint64_t userId) const;
+    std::optional<SipPlan> findSip(std::uint64_t sipId) const;
+    // Pause, resume or cancel a SIP. Returns false if it was cancelled
+    // already or not found. nextRunAt is set when resuming.
+    bool setSipStatus(std::uint64_t sipId, const std::string& status, std::optional<Timestamp> nextRunAt);
+    std::vector<SipPlan> loadDueSips(Timestamp now) const;
+    void recordSipRun(std::uint64_t sipId, const std::string& status, std::optional<std::uint64_t> orderId,
+                      std::int64_t quantity, const std::string& message, Timestamp nextRunAt);
+    std::vector<SipRun> loadSipRuns(std::uint64_t sipId, std::size_t limit) const;
+
+    // Corporate actions.
+    std::uint64_t insertCorporateAction(const CorporateAction& action, std::optional<std::uint64_t> actorUserId);
+    std::vector<CorporateAction> loadCorporateActions(const std::string& symbol, const std::string& status) const;
+    std::optional<CorporateAction> findCorporateAction(std::uint64_t actionId) const;
+    CorporateActionResult cancelCorporateAction(std::uint64_t actionId, std::optional<std::uint64_t> actorUserId);
+    // Pays a dividend or adjusts holdings for a split or bonus, in one
+    // transaction. For a split or bonus, open orders in the stock must be
+    // cancelled first (no shares may be blocked).
+    CorporateActionResult executeCorporateAction(std::uint64_t actionId, std::optional<std::uint64_t> actorUserId,
+                                                 CorporateActionOutcome& outcome);
+    std::vector<Entitlement> loadUserEntitlements(std::uint64_t userId) const;
 
 private:
 

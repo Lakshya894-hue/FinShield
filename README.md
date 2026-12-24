@@ -1,100 +1,212 @@
-
 # FinShield
 
-**A UPI Fraud Shield and Stock Market Surveillance Platform**
+**Bank, invest and stay protected. A UPI payments, fraud-shield and stock-market platform in C++20.**
 
-FinShield is a C++20-based fintech simulation platform that combines UPI-style payment processing, real-time fraud detection and stock market manipulation surveillance using Data Structures and Algorithms.
+FinShield is a full-stack simulation of a modern Indian fintech app. Customers open a UPI account, send money with a PIN, trade 87 NSE-style stocks on a real order book, run SIPs and GTT orders, and get a tax P&L. Behind the scenes, 11 fraud rules check every payment and a market-surveillance desk watches every trade. Staff work from a separate operations console.
 
-## Core Modules
+The backend is a C++20 REST API (Crow) on MySQL/MariaDB. Its fraud and market engines are built on hand-written data structures: hash maps, tries, AVL and B+ trees, Bloom filters, HyperLogLog, Aho-Corasick and graph algorithms. The frontend is plain HTML, CSS and JavaScript.
 
-1. Payments Core
-2. UPI Fraud Detection
-3. Search and Scam Detection
-4. Stock Exchange
-5. Market Surveillance
+> FinShield is an educational simulation. It is not a bank, a payment system or a SEBI-registered broker. No real money moves, and market prices are simulated.
 
-## Technology Stack
+---
 
-- C++20
-- Data Structures and Algorithms
-- CMake
-- Crow REST API
-- HTML, CSS and JavaScript
-- GoogleTest
+## The three web pages
 
-## Key Objectives
+| Page | Who it is for | What it has |
+|---|---|---|
+| `web/index.html` | Everyone | A landing page with a live ticker and top movers (from a public, read-only market endpoint), features, screenshots, security, how-it-works and FAQ. |
+| `web/app.html` | Customers | **Home** (wealth, balances, activity, movers, security centre), **Payments** (UPI account, PIN, pay by UPI ID, history, report fraud), **Markets** (trading terminal), **Investments** (GTT, SIP, dividends, tax P&L, contract note) and **Safety** (scam-message checker). Sign-up is here. |
+| `web/admin.html` | FinShield staff | A separate **operations console**: overview and analytics lab, market watch, fraud monitoring, surveillance, market controls (halts, insider windows, trader suspension) and corporate actions. There is no sign-up. |
 
-- Prevent duplicate payment processing.
-- Detect suspicious UPI transactions.
-- Identify fraudulent account networks.
-- Simulate stock exchange order matching.
-- Detect stock market manipulation.
+The two portals are separate:
+- They keep separate sessions (`finshield.sessionToken` and `finshield.staffSession`), so a customer and a staff member can be signed in in the same browser.
+- A customer account cannot enter the console. A staff account signing in to the customer portal is signed out and sent to the console.
+- The API enforces every permission on the server. Hiding controls in the browser is not treated as security.
 
-## Key Features
+The design is "private bank meets trading desk": ink-navy and champagne gold, a teal accent for staff, Fraunces and Manrope type, glass panels, an animated silk-thread wallpaper (paused in background tabs and still for reduced-motion users), and a mobile layout with an off-canvas menu. Every image in `web/assets` was made for this project.
 
-- UPI-style payment simulation.
-- Fraud risk scoring and detection.
-- Mule account and fraud ring detection.
-- Scam message analysis.
-- Stock order matching and analytics.
-- Market manipulation surveillance.
+---
 
-## Project Structure
+## Quick start
 
-- `include/` - Core headers and data structures.
-- `modules/` - Independent application modules.
-- `api/` - Backend REST API.
-- `web/` - Frontend application.
-- `tests/` - Unit tests.
-- `data/` - Simulation data.
-- `app/` - Application entry point.
+### 1. Database
 
-## Project Status
+Create the database, then apply `database/schema.sql` (a fresh install). For an existing database, apply the migrations in `database/migrations` in order (`001` … `011`):
 
-Under active development.
+```powershell
+$mysql = "C:\Program Files\MySQL\MySQL Server 8.0\bin\mysql.exe"
+cmd /c "`"$mysql`" -u root -p finshield_db < database\schema.sql"
+```
 
-## Fraud Detection Flow
+### 2. Build
 
-The authenticated transaction API applies seven rule-based checks before a transaction is stored:
+```powershell
+$env:PATH = "C:\Users\HP\Downloads\ucrt64\bin;$env:PATH"
+cmake -S . -B build-ucrt64 -DFINSHIELD_MARIADB_ROOT="C:/Users/HP/Downloads/ucrt64"
+cmake --build build-ucrt64 --parallel
+```
 
-- High-value transaction detection.
-- Sender transaction-velocity detection (custom `SlidingWindow`).
-- Repeated-payment detection.
-- Unusual-spending detection using the median of the sender's recent successful payments (`SlidingWindow` + `RunningMedian`).
-- Suspicious-recipient detection using distinct senders.
-- Blacklisted-account detection (`BloomFilter` confirmed by `HashSet`).
-- Receiver fan-out detection: distinct receivers per sender per day (`HyperLogLog`).
+On Linux: `cmake -S . -B build && cmake --build build -j`.
 
-Administrators manage the blacklist through `POST` and `GET /api/admin/blacklist`. See `docs/FRAUD_DETECTION_API.md` for each rule's threshold and points.
+### 3. Run the API
 
-Milestone 32 adds four network rules, for 11 in total:
+```powershell
+$env:FINSHIELD_DB_NAME = "finshield_db"
+$env:FINSHIELD_DB_PASSWORD = "<your password>"
+.\build-ucrt64\finshield_api.exe
+```
 
-- Fraud ring: accounts passing money round in a circle (Tarjan's strongly connected components on the transfer graph).
-- Pass-through (mule) account: most money received in the last 30 minutes is forwarded straight on.
-- Shared device: three or more accounts used from one device (`DisjointSetUnion`).
-- Lookalike payee: a UPI ID that imitates a verified merchant, such as `paytrn@ybl` for `paytm@ybl` (`BKTree`).
+The API listens on `http://127.0.0.1:8080`.
 
-## UPI Payments (Milestone 31)
+### 4. Open the website
 
-Users create a UPI account (for example `ravi@finbank`) and send money by UPI ID. Each completed payment debits the sender, credits the receiver and writes two rows to a double-entry ledger in one database transaction, with row locks so balances can never go negative. Transaction IDs are generated by the server, and idempotency keys make retries safe. Payments that the fraud engine rates High or Critical are saved as pending and move no money. Every payment is authorised with a UPI PIN (three wrong attempts lock it for 24 hours), and the standard UPI limits apply: ₹1,00,000 per payment, ₹1,00,000 and 20 payments per rolling 24 hours, and ₹5,000 for an account in its first 24 hours. The web app reads `upi://pay` links and warns when a link's payee name does not match the registered name (a swapped-QR scam). See `docs/PAYMENTS_API.md`.
+Serve the `web` folder on port 5500, the origin the API allows. Use VS Code Live Server, or:
 
-## Mule Accounts, Fraud Rings and Scam Detection (Milestone 32)
+```powershell
+cd web
+python -m http.server 5500
+```
 
-Administrators can list fraud rings, see an account's device cluster and time-ordered mule chains (A → B → C → D within minutes), and mark accounts as verified merchants. When a user verifies a payee that imitates a verified merchant, the app warns them before they pay. A scam message checker finds scam phrases in one pass with Aho-Corasick (KYC threats, OTP requests, "digital arrest", fake job and investment offers, and more), checks links for fake bank domains, IP addresses, punycode and shorteners, and highlights what it found with plain-language advice. See `docs/FRAUD_NETWORK_AND_SCAM_API.md`.
+Then open `http://127.0.0.1:5500/`. Opening the files directly (`file://`) will not work, because the browser blocks the API calls.
 
-## Fraud Monitoring (Milestone 33)
+### 5. Create a staff account
 
-Administrators get a fraud operations dashboard: payments held by the fraud engine wait in a review queue, highest risk first, where an analyst approves (the money moves) or rejects them with a note. Payments nobody reviews are declined after 24 hours. Customers can cancel their own held payments and report a completed payment as fraud; the money still in the receiver's account is immediately put under a lien so it cannot be moved on, and is refunded to the victim after review. Administrators can freeze mule accounts so they can neither send nor receive, and every action is written to an audit log in the same database transaction as the change. See `docs/FRAUD_MONITORING_API.md`.
+There is deliberately no HTTP endpoint that makes someone staff. Register normally on `app.html`, then promote the account locally:
 
-## Stock Exchange (Milestone 34)
+```powershell
+.\build-ucrt64\finshield_admin_bootstrap.exe promote staff@example.com --confirm
+```
 
-A simulated NSE-style cash market for equity delivery. Users add money from their UPI account (with their UPI PIN) to a trading account and trade 87 simulated stocks in 11 sectors through a limit order book with price-time priority (`std::map` price levels with FIFO queues). It supports limit, market, stop-loss limit and stop-loss market orders with DAY or IOC validity, a ₹0.05 tick size, a ±10% daily price band, market protection, self-trade prevention, blocking of funds and shares (no short selling), statutory charges (STT, exchange, SEBI, stamp duty, GST) on every trade, T+1 settlement dates, a VWAP closing price and end-of-day expiry. A simulated market maker provides liquidity and simulated traders keep prices moving; NSE trading hours can be switched on. Users can modify orders (keeping time priority when only the quantity is lowered), keep a watchlist, set price alerts, and follow equal-weighted market and sector indices, top gainers, losers and most active stocks. The web app has a watchlist, a one-minute candlestick chart, market depth, an order ticket with a charges estimate, and holdings, orders and contract-note tabs. See `docs/STOCK_EXCHANGE_API.md`.
+Sign in on `admin.html`. See `AUTHORIZATION_SETUP.md` for details.
 
-## Market Surveillance (Milestone 35)
+### Environment variables
 
-A surveillance desk for the simulated exchange, modelled on what NSE and brokers watch for. A scanner reads the last 24 hours of customer orders and trades every minute (or on demand) and raises alerts for wash trades between linked accounts (customers whose UPI accounts share a device, from the Milestone 32 device clusters), circular trading (three or more traders passing a stock round in a loop, found with Tarjan's strongly connected components on the seller-to-buyer graph), spoofing and layering (large orders cancelled within seconds without trading), a high order-to-trade ratio, and pump-and-dump (one trader's concentrated buying lifts the price, then that trader sells into the rise). Each pattern is stored once (a dedupe key per day). Stocks with repeated alerts or an 8% move go under the Additional Surveillance Measure (ASM) framework automatically: stage 1 narrows the price band to 5%, stage 2 to 2% with limit orders only. Administrators investigate, escalate or close alerts with a note, change ASM stages, and suspend a trader (their open orders are cancelled; they can still withdraw funds). Customers see ASM badges and notices. The platform also has a market-wide circuit breaker (10%, 15% and 20% index moves halt trading), single-stock halts, SEBI-style insider trading controls (designated persons cannot trade while a company's trading window is closed), a customer kill switch that cancels every open order and stops trading for the day, a 10 orders-per-second rate limit per user, and client-concentration and unusual-volume alerts. The exchange now lists 87 stocks. See `docs/MARKET_SURVEILLANCE_API.md`.
+| Variable | Default | Meaning |
+|---|---|---|
+| `FINSHIELD_DB_HOST`, `_PORT`, `_USER`, `_NAME`, `_PASSWORD` | 127.0.0.1, 3306, root, finshield_db, (none) | Database connection |
+| `FINSHIELD_MARKET_SIMULATION` | 3 | Seconds between simulated trading rounds (1–60), or `off` |
+| `FINSHIELD_MARKET_MAKER` | on | A market maker quotes every stock; `off` disables it |
+| `FINSHIELD_MARKET_HOURS` | (open all day) | `nse` enforces NSE trading hours |
+| `FINSHIELD_SURVEILLANCE_SCAN` | 60 | Surveillance scan interval in seconds (10–3600), or `off` |
+| `FINSHIELD_ORDER_RATE_LIMIT` | 10 | Orders per second per user (1–1000), or `off` |
+| `FINSHIELD_INVESTOR_SCHEDULER` | 60 | GTT/SIP job interval in seconds (10–3600), or `off` |
+| `FINSHIELD_REVIEW_EXPIRY_HOURS` | 24 | Held payments nobody reviews are declined after this |
 
+---
 
-The server calculates the risk score and recommended action. Clients must not submit a transaction `status`. Low-risk payments are recorded; medium-risk payments are recorded with monitoring; high- and critical-risk payments are saved as pending for manual review. The transaction, assessment and triggered rule records are persisted in one database transaction. Recent transaction history is restored at API startup so fraud checks continue across restarts.
+## Architecture
 
-The rules and thresholds are configurable simulation defaults for this educational project. They are not a production-trained fraud model or a connection to a real payment network.
+```
+web/  index.html · app.html · admin.html      (HTML, CSS, JS — no framework)
+         │  fetch, Bearer session token
+         ▼
+api/main.cpp   Crow REST API · roles · rate limits · background jobs
+         │
+         ├── modules/auth          Argon2id passwords, server-side sessions
+         ├── modules/fraud         11 payment rules, fraud network graph
+         ├── modules/scam          Aho-Corasick scam-message detector
+         ├── modules/analytics     sliding windows, running median, HyperLogLog
+         ├── modules/exchange      order book, matching, charges, market data
+         ├── modules/surveillance  8 market-abuse detectors, ASM
+         ├── modules/investor      FIFO capital gains, GTT and SIP rules
+         └── modules/database      MySQL/MariaDB, double-entry ledger, audit log
+                    │
+                    ▼
+             MySQL / MariaDB   (database/schema.sql, migrations 001–011)
+```
+
+### Data structures and where they are used
+
+| Structure (`include/finshield/dsa`) | Used for |
+|---|---|
+| `HashMap`, `HashSet` | Sessions, blacklist, per-account state |
+| `SlidingWindow`, `RunningMedian` | Velocity and unusual-spending rules |
+| `BloomFilter` (+ `HashSet`) | Blacklisted-account check |
+| `HyperLogLog`, `CountMinSketch` | Receiver fan-out, unique-recipient estimates |
+| `Graph` (Tarjan SCC, cycles) | Fraud rings, circular trading |
+| `DisjointSetUnion` | Accounts sharing a device, linked traders |
+| `BKTree` | Lookalike UPI IDs (`paytrn@ybl` vs `paytm@ybl`) |
+| `AhoCorasick`, `Trie` | Scam phrases in one pass, instrument search |
+| `PriorityQueue` | Review queue, highest risk first |
+| `LRUCache`, `AVLTree`, `BPlusTree`, `SegmentTree`, `FenwickTree`, `MonotonicStack` | Caching, ordered indexes, range queries, market statistics |
+| `std::map` price levels + FIFO queues | The limit order book (price-time priority) |
+
+---
+
+## Features by milestone
+
+**UPI payments (M31)**
+- Each customer gets one UPI account (`name@finbank`) with a 4- or 6-digit UPI PIN. Weak PINs are refused; 3 wrong PINs lock it for 24 hours.
+- Every payment is a double-entry ledger transaction with row locks, so balances never go negative. Idempotency keys make retries safe.
+- UPI limits: ₹1,00,000 per payment, ₹1,00,000 and 20 payments per 24 hours, ₹5,000 in an account's first day.
+- `upi://pay` links are supported, with a warning when the payee name doesn't match. See `docs/PAYMENTS_API.md`.
+
+**Fraud engine (M28–M32)**
+- 11 rules: high value, velocity, repeated payment, unusual spending, suspicious recipient, blacklist, receiver fan-out, fraud ring, pass-through (mule) account, shared device and lookalike payee.
+- High-risk payments are held and move no money.
+- There is a scam-message checker, a list of verified merchants and mule-chain tracing. See `docs/FRAUD_DETECTION_API.md` and `docs/FRAUD_NETWORK_AND_SCAM_API.md`.
+
+**Fraud monitoring (M33)**
+- A review queue for analysts.
+- Customers can cancel a held payment, or report fraud: the remaining money is put under a lien at the receiver and refunded after review.
+- Staff can freeze accounts.
+- Every action goes to an audit log in the same database transaction. See `docs/FRAUD_MONITORING_API.md`.
+
+**Stock exchange (M34)**
+- 87 stocks in 11 sectors.
+- Order types: limit, market, SL and SL-M, with DAY or IOC validity.
+- Trading rules: tick size, ±10% price bands, market protection, self-trade prevention, no short selling.
+- Every trade carries the full statutory charges and a T+1 settlement date.
+- Market data: indices, movers, watchlist, price alerts, candles and depth.
+- A market maker and simulated traders keep the market moving. See `docs/STOCK_EXCHANGE_API.md`.
+
+**Market surveillance (M35)**
+- Detectors: wash trades, circular trading, spoofing and layering, order-to-trade ratio, pump-and-dump, client concentration, unusual volume and insider trading.
+- Stocks can go under ASM stage 1 or 2, and trading can stop through single-stock halts or a market-wide circuit breaker.
+- Insider trading windows, trader suspension, a customer kill switch and an order rate limit. See `docs/MARKET_SURVEILLANCE_API.md`.
+
+**Investor features (M36)**
+- GTT orders, single or OCO, valid for a year.
+- Daily, weekly or monthly SIPs.
+- Corporate actions: dividends with TDS, splits and bonus issues.
+- A FIFO capital-gains tax P&L by financial year (STCG 20%; LTCG 12.5% above ₹1.25 lakh; 4% cess), with a CSV export.
+- Daily contract notes. See `docs/INVESTOR_FEATURES_API.md`.
+
+**Product and portals (M37)**
+- A landing page, plus separate customer and staff portals with separate sessions.
+- A new visual design, animated wallpaper and the project's own artwork.
+- A customer Home dashboard and a staff market-watch table.
+- A public read-only `GET /api/public/market` endpoint for the landing page. It returns prices and indices only, with no user data, and is cached for 5 seconds.
+- Final end-to-end testing. See `docs/TESTING.md`.
+
+---
+
+## Tests
+
+```powershell
+$env:FINSHIELD_DB_PASSWORD = "<your password>"
+ctest --test-dir build-ucrt64 --output-on-failure
+powershell -File tests\api_integration_test.ps1 `
+    -ServerPath .\build-ucrt64\finshield_api.exe `
+    -AdminBootstrapPath .\build-ucrt64\finshield_admin_bootstrap.exe
+```
+
+- **36 CTest suites.** These cover every data structure, auth, the fraud engine, the scam detector, analytics, the order book, the exchange service, surveillance, investor maths and the payment database.
+- **516 API integration checks.** These run against a live server.
+
+Results are in `docs/TESTING.md`.
+
+---
+
+## Project structure
+
+- `api/`: the REST API (`main.cpp`).
+- `include/finshield/`: headers, including `dsa/` with the hand-written data structures.
+- `modules/`: auth, analytics, fraud, scam, exchange, surveillance, investor and database.
+- `database/`: `schema.sql` and migrations `001`–`011`.
+- `web/`: `index.html`, `app.html`, `admin.html`, `css/`, `js/` (`common.js`, `app.js`, `admin.js`, `landing.js`, `wallpaper.js`) and `assets/`.
+- `tests/`: unit tests and `api_integration_test.ps1`.
+- `tools/`: `finshield_admin_bootstrap` and the database check.
+- `docs/`: the API reference for each area, plus `TESTING.md`.
+
+The fraud rules, thresholds and market parameters are configurable simulation defaults for learning. They are not a production-trained fraud model or a connection to a real payment network or exchange.

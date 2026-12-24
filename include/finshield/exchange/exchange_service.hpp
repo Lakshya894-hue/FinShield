@@ -35,6 +35,7 @@
 #include "finshield/core/id_generator.hpp"
 #include "finshield/database/database.hpp"
 #include "finshield/exchange/market.hpp"
+#include "finshield/investor/investor.hpp"
 #include "finshield/exchange/order_book.hpp"
 
 namespace finshield::exchange {
@@ -156,6 +157,45 @@ enum class AlertStatus {
     TooMany
 };
 
+// ---------------- Investor features (Milestone 36) ----------------
+
+struct GttRequest {
+    UserId userId = 0;
+    std::string symbol;
+    bool oco = false;
+    Side side = Side::Buy;
+    Quantity quantity = 0;
+    Paise trigger = 0;                 // single trigger, or the OCO stop-loss
+    Paise limit = 0;
+    std::optional<Paise> targetTrigger;
+    std::optional<Paise> targetLimit;
+};
+
+struct GttResult {
+    bool created = false;
+    std::string code;                  // why not, e.g. "TRIGGER_AT_PRICE"
+    std::string message;
+    database::GttOrder gtt;
+};
+
+enum class CorporateActionStatus {
+    Done,
+    NotFound,
+    NotAnnounced,
+    UnknownSymbol
+};
+
+struct ScheduledRun {
+    std::size_t sipOrders = 0;
+    std::size_t sipSkipped = 0;
+    std::size_t gttsExpired = 0;
+};
+
+// A user's trades and corporate-action entitlements as capital-gains
+// events (Milestone 36). STT is not deductible; other charges are.
+std::vector<investor::LotEvent> buildLotEvents(const std::vector<database::UserTrade>& trades,
+                                               const std::vector<database::Entitlement>& entitlements);
+
 enum class FundsStatus {
     Done,
     InsufficientFunds,
@@ -269,6 +309,29 @@ public:
     std::size_t activateKillSwitch(UserId userId, Timestamp& until, bool& alreadyActive);
     std::optional<Timestamp> killSwitchUntil(UserId userId);
 
+    // ---------------- Investor features (Milestone 36) ----------------
+
+    // GTT: a standing order (valid one year) that places a limit order
+    // when the last price crosses its trigger. An OCO (sell only) has a
+    // stop-loss below the price and a target above it. No money or shares
+    // are blocked until it triggers.
+    GttResult createGtt(const GttRequest& request);
+    bool cancelGtt(UserId userId, std::uint64_t gttId);
+
+    // Stock SIP and GTT expiry: run every instalment that is due and
+    // expire GTTs older than a year. Called by a background thread.
+    ScheduledRun runScheduledTasks();
+    // Validates and stores a SIP; its first instalment runs at once (on
+    // the next scheduled run). Throws std::invalid_argument for bad input.
+    std::uint64_t createSip(UserId userId, const std::string& symbol, Paise amount, const std::string& frequency);
+
+    // Corporate actions. A split or bonus first cancels every open order
+    // and GTT in the stock (as NSE does on the ex-date), then adjusts
+    // holdings, the previous close, the band and the index base.
+    CorporateActionStatus executeCorporateAction(std::uint64_t actionId, std::optional<UserId> actorUserId,
+                                                 database::CorporateActionOutcome& outcome,
+                                                 std::size_t& cancelledOrders);
+
 private:
     struct Instrument {
         database::Instrument info;
@@ -279,6 +342,8 @@ private:
         std::map<std::uint64_t, database::ExchangeOrder> stops;
         // Active price alerts.
         std::vector<database::PriceAlert> alerts;
+        // Active GTT orders (Milestone 36).
+        std::vector<database::GttOrder> gtts;
     };
 
     // Accounts and holdings read during one step, kept up to date as the
@@ -327,6 +392,15 @@ private:
                                                    const std::string& side);
     bool marketHaltedNow() const;
 
+    // placeOrder without taking the lock (also used by GTTs and SIPs).
+    PlaceOrderResult placeOrderLocked(const PlaceOrderRequest& request);
+    // Fires GTTs whose trigger the last price crossed in the stocks that
+    // traded since the last call.
+    void runPendingGtts();
+    // Cancels the working orders of one stock (all users and the market
+    // maker) and clears its book.
+    std::size_t cancelSymbolOrdersLocked(Instrument& instrument, const std::string& reason);
+
     // cancelOrder without taking the lock.
     CancelStatus cancelLocked(UserId userId, std::uint64_t orderId,
                               const std::string& reason, database::ExchangeOrder& cancelled);
@@ -353,6 +427,10 @@ private:
     // Market-wide halt; read by session(), so it has its own lock.
     mutable std::mutex haltMutex_;
     std::optional<MarketHaltState> marketHalt_;
+    // Stocks that traded since GTTs were last checked, and a guard so
+    // orders placed by GTTs do not check them again recursively.
+    std::set<std::string> gttPending_;
+    bool runningGtts_ = false;
 };
 
 const char* toCode(Side side) noexcept;

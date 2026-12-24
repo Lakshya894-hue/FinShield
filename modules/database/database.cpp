@@ -5708,4 +5708,631 @@ std::vector<DailyVolume> Database::loadDailyVolumes(Timestamp since) const {
     return volumes;
 }
 
+// =====================================================
+// Investor features (Milestone 36)
+// =====================================================
+
+namespace {
+
+Param ofPaise(Paise value) {
+    return Param::ofSigned(static_cast<long long>(value));
+}
+
+Param ofOptionalPaise(const std::optional<Paise>& value) {
+    return value.has_value() ? ofPaise(*value) : Param{};
+}
+
+std::optional<Paise> optionalPaise(const std::optional<std::string>& value) {
+    if (!value.has_value()) {
+        return std::nullopt;
+    }
+    return static_cast<Paise>(asSigned(value));
+}
+
+const char* gttColumns =
+    "SELECT gtt_id, user_id, symbol, gtt_type, side, quantity, trigger_paise, limit_paise, "
+    "target_trigger_paise, target_limit_paise, reference_paise, status, status_reason, order_id, "
+    "triggered_leg, created_at, expires_at, updated_at FROM gtt_orders ";
+
+GttOrder gttFromRow(const Row& row) {
+    GttOrder gtt;
+    gtt.gttId = asUnsigned(row[0]);
+    gtt.userId = asUnsigned(row[1]);
+    gtt.symbol = asText(row[2]);
+    gtt.type = asText(row[3]);
+    gtt.side = asText(row[4]);
+    gtt.quantity = asSigned(row[5]);
+    gtt.trigger = static_cast<Paise>(asSigned(row[6]));
+    gtt.limit = static_cast<Paise>(asSigned(row[7]));
+    gtt.targetTrigger = optionalPaise(row[8]);
+    gtt.targetLimit = optionalPaise(row[9]);
+    gtt.reference = static_cast<Paise>(asSigned(row[10]));
+    gtt.status = asText(row[11]);
+    gtt.statusReason = asText(row[12]);
+    if (row[13].has_value()) {
+        gtt.orderId = asUnsigned(row[13]);
+    }
+    gtt.triggeredLeg = asText(row[14]);
+    gtt.createdAt = asTime(row[15]);
+    gtt.expiresAt = asTime(row[16]);
+    gtt.updatedAt = asTime(row[17]);
+    return gtt;
+}
+
+const char* sipColumns =
+    "SELECT p.sip_id, p.user_id, p.symbol, p.amount_paise, p.frequency, p.status, p.next_run_at, "
+    "p.created_at, "
+    "(SELECT COUNT(*) FROM sip_runs r WHERE r.sip_id = p.sip_id AND r.status = 'placed'), "
+    "(SELECT COALESCE(SUM(o.filled_value_paise), 0) FROM sip_runs r "
+    " JOIN exchange_orders o ON o.order_id = r.order_id WHERE r.sip_id = p.sip_id) "
+    "FROM sip_plans p ";
+
+SipPlan sipFromRow(const Row& row) {
+    SipPlan sip;
+    sip.sipId = asUnsigned(row[0]);
+    sip.userId = asUnsigned(row[1]);
+    sip.symbol = asText(row[2]);
+    sip.amount = static_cast<Paise>(asSigned(row[3]));
+    sip.frequency = asText(row[4]);
+    sip.status = asText(row[5]);
+    sip.nextRunAt = asTime(row[6]);
+    sip.createdAt = asTime(row[7]);
+    sip.instalments = static_cast<std::size_t>(asUnsigned(row[8]));
+    sip.invested = static_cast<Paise>(asSigned(row[9]));
+    return sip;
+}
+
+const char* corporateColumns =
+    "SELECT action_id, symbol, action_type, dividend_paise, ratio_from, ratio_to, "
+    "DATE_FORMAT(record_date, '%Y-%m-%d'), notes, status, announced_at, executed_at "
+    "FROM corporate_actions ";
+
+CorporateAction corporateFromRow(const Row& row) {
+    CorporateAction action;
+    action.actionId = asUnsigned(row[0]);
+    action.symbol = asText(row[1]);
+    action.type = asText(row[2]);
+    action.dividendPerShare = optionalPaise(row[3]);
+    action.ratioFrom = row[4].has_value() ? static_cast<int>(asSigned(row[4])) : 0;
+    action.ratioTo = row[5].has_value() ? static_cast<int>(asSigned(row[5])) : 0;
+    action.recordDate = asText(row[6]);
+    action.notes = asText(row[7]);
+    action.status = asText(row[8]);
+    action.announcedAt = asTime(row[9]);
+    action.executedAt = asOptionalTime(row[10]);
+    return action;
+}
+
+} // namespace
+
+std::vector<UserTrade> Database::loadUserTradesBetween(std::uint64_t userId, Timestamp from, Timestamp to) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<UserTrade> trades;
+    for (const auto& row : queryRows(connection_,
+            std::string(tradeColumns) +
+            ", c.side, c.brokerage_paise, c.stt_paise, c.exchange_charge_paise, "
+            "c.sebi_fee_paise, c.stamp_duty_paise, c.gst_paise, c.total_paise "
+            "FROM exchange_trades t JOIN trade_charges c "
+            "ON c.trade_id = t.trade_id AND c.user_id = " + std::to_string(userId) +
+            " WHERE t.executed_at >= " + sqlTime(from) + " AND t.executed_at < " + sqlTime(to) +
+            " ORDER BY t.executed_at ASC, t.trade_id ASC")) {
+        UserTrade item;
+        item.trade = tradeFromRow(row);
+        item.side = asText(row[11]);
+        item.charges.tradeId = item.trade.tradeId;
+        item.charges.userId = userId;
+        item.charges.side = item.side;
+        item.charges.brokerage = static_cast<Paise>(asSigned(row[12]));
+        item.charges.stt = static_cast<Paise>(asSigned(row[13]));
+        item.charges.exchangeCharge = static_cast<Paise>(asSigned(row[14]));
+        item.charges.sebiFee = static_cast<Paise>(asSigned(row[15]));
+        item.charges.stampDuty = static_cast<Paise>(asSigned(row[16]));
+        item.charges.gst = static_cast<Paise>(asSigned(row[17]));
+        item.charges.total = static_cast<Paise>(asSigned(row[18]));
+        trades.push_back(std::move(item));
+    }
+    return trades;
+}
+
+// ---------------- GTT ----------------
+
+std::uint64_t Database::insertGtt(const GttOrder& gtt) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    const std::string sql =
+        "INSERT INTO gtt_orders (user_id, symbol, gtt_type, side, quantity, trigger_paise, limit_paise, "
+        "target_trigger_paise, target_limit_paise, reference_paise, status, created_at, expires_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', UTC_TIMESTAMP(3), " + sqlTime(gtt.expiresAt) +
+        ", UTC_TIMESTAMP(3))";
+
+    TransactionScope scope(connection_);
+    const auto result = executeWrite(connection_, sql.c_str(),
+        {Param::of(static_cast<unsigned long long>(gtt.userId)),
+         Param::of(gtt.symbol),
+         Param::of(gtt.type),
+         Param::of(gtt.side),
+         Param::ofSigned(gtt.quantity),
+         ofPaise(gtt.trigger),
+         ofPaise(gtt.limit),
+         ofOptionalPaise(gtt.targetTrigger),
+         ofOptionalPaise(gtt.targetLimit),
+         ofPaise(gtt.reference)},
+        "gtt");
+    insertAudit(connection_, gtt.userId, "gtt.created", "gtt", std::to_string(result.insertId),
+                gtt.type + " " + gtt.side + " " + std::to_string(gtt.quantity) + " " + gtt.symbol);
+    scope.commit();
+    return result.insertId;
+}
+
+std::vector<GttOrder> Database::loadActiveGtts() const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    std::vector<GttOrder> gtts;
+    for (const auto& row : queryRows(connection_,
+            std::string(gttColumns) + "WHERE status = 'active' ORDER BY gtt_id")) {
+        gtts.push_back(gttFromRow(row));
+    }
+    return gtts;
+}
+
+std::vector<GttOrder> Database::loadUserGtts(std::uint64_t userId, std::size_t limit) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (limit == 0 || limit > 500) {
+        throw std::invalid_argument("Limit must be 1-500.");
+    }
+    std::vector<GttOrder> gtts;
+    for (const auto& row : queryRows(connection_,
+            std::string(gttColumns) + "WHERE user_id = " + std::to_string(userId) +
+            " ORDER BY (status = 'active') DESC, gtt_id DESC LIMIT " + std::to_string(limit))) {
+        gtts.push_back(gttFromRow(row));
+    }
+    return gtts;
+}
+
+std::optional<GttOrder> Database::findGtt(std::uint64_t gttId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    const auto rows = queryRows(connection_, std::string(gttColumns) + "WHERE gtt_id = " + std::to_string(gttId));
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+    return gttFromRow(rows.front());
+}
+
+bool Database::closeGtt(
+    std::uint64_t gttId,
+    const std::string& status,
+    const std::string& reason,
+    std::optional<std::uint64_t> orderId,
+    const std::string& leg
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (status != "triggered" && status != "cancelled" && status != "expired" && status != "rejected") {
+        throw std::invalid_argument("Unknown GTT status.");
+    }
+
+    TransactionScope scope(connection_);
+    const auto result = executeWrite(connection_,
+        "UPDATE gtt_orders SET status = ?, status_reason = ?, order_id = ?, triggered_leg = ?, "
+        "updated_at = UTC_TIMESTAMP(3) WHERE gtt_id = ? AND status = 'active'",
+        {Param::of(status),
+         Param::textOrNull(reason.substr(0, 200)),
+         Param::of(orderId),
+         Param::textOrNull(leg),
+         Param::of(static_cast<unsigned long long>(gttId))},
+        "gtt close");
+    if (result.affectedRows != 1) {
+        return false;
+    }
+    scope.commit();
+    return true;
+}
+
+std::vector<std::uint64_t> Database::expireGtts(Timestamp now) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    TransactionScope scope(connection_);
+    std::vector<std::uint64_t> ids;
+    for (const auto& row : queryRows(connection_,
+            "SELECT gtt_id FROM gtt_orders WHERE status = 'active' AND expires_at <= " + sqlTime(now) +
+            " FOR UPDATE")) {
+        ids.push_back(asUnsigned(row[0]));
+    }
+    if (!ids.empty()) {
+        const std::string sql =
+            "UPDATE gtt_orders SET status = 'expired', status_reason = 'Validity of one year ended', "
+            "updated_at = UTC_TIMESTAMP(3) WHERE status = 'active' AND expires_at <= " + sqlTime(now);
+        executeWrite(connection_, sql.c_str(), {}, "gtt expiry");
+    }
+    scope.commit();
+    return ids;
+}
+
+// ---------------- SIP ----------------
+
+std::uint64_t Database::insertSip(
+    std::uint64_t userId,
+    const std::string& symbol,
+    Paise amount,
+    const std::string& frequency,
+    Timestamp firstRun
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    const std::string sql =
+        "INSERT INTO sip_plans (user_id, symbol, amount_paise, frequency, status, next_run_at, "
+        "created_at, updated_at) VALUES (?, ?, ?, ?, 'active', " + sqlTime(firstRun) +
+        ", UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))";
+
+    TransactionScope scope(connection_);
+    const auto result = executeWrite(connection_, sql.c_str(),
+        {Param::of(static_cast<unsigned long long>(userId)), Param::of(symbol), ofPaise(amount),
+         Param::of(frequency)},
+        "sip");
+    insertAudit(connection_, userId, "sip.created", "sip", std::to_string(result.insertId),
+                frequency + " " + symbol);
+    scope.commit();
+    return result.insertId;
+}
+
+std::vector<SipPlan> Database::loadUserSips(std::uint64_t userId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    std::vector<SipPlan> sips;
+    for (const auto& row : queryRows(connection_,
+            std::string(sipColumns) + "WHERE p.user_id = " + std::to_string(userId) +
+            " ORDER BY (p.status = 'cancelled'), p.sip_id DESC LIMIT 200")) {
+        sips.push_back(sipFromRow(row));
+    }
+    return sips;
+}
+
+std::optional<SipPlan> Database::findSip(std::uint64_t sipId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    const auto rows = queryRows(connection_, std::string(sipColumns) + "WHERE p.sip_id = " + std::to_string(sipId));
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+    return sipFromRow(rows.front());
+}
+
+bool Database::setSipStatus(std::uint64_t sipId, const std::string& status, std::optional<Timestamp> nextRunAt) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (status != "active" && status != "paused" && status != "cancelled") {
+        throw std::invalid_argument("Unknown SIP status.");
+    }
+
+    const std::string sql =
+        "UPDATE sip_plans SET status = ?, updated_at = UTC_TIMESTAMP(3)" +
+        (nextRunAt.has_value() ? ", next_run_at = " + sqlTime(*nextRunAt) : std::string()) +
+        " WHERE sip_id = ? AND status <> 'cancelled' AND status <> ?";
+
+    TransactionScope scope(connection_);
+    const auto result = executeWrite(connection_, sql.c_str(),
+        {Param::of(status), Param::of(static_cast<unsigned long long>(sipId)), Param::of(status)},
+        "sip status");
+    if (result.affectedRows != 1) {
+        return false;
+    }
+    scope.commit();
+    return true;
+}
+
+std::vector<SipPlan> Database::loadDueSips(Timestamp now) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    std::vector<SipPlan> sips;
+    for (const auto& row : queryRows(connection_,
+            std::string(sipColumns) + "WHERE p.status = 'active' AND p.next_run_at <= " + sqlTime(now) +
+            " ORDER BY p.next_run_at, p.sip_id LIMIT 500")) {
+        sips.push_back(sipFromRow(row));
+    }
+    return sips;
+}
+
+void Database::recordSipRun(
+    std::uint64_t sipId,
+    const std::string& status,
+    std::optional<std::uint64_t> orderId,
+    std::int64_t quantity,
+    const std::string& message,
+    Timestamp nextRunAt
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    TransactionScope scope(connection_);
+    executeWrite(connection_,
+        "INSERT INTO sip_runs (sip_id, run_at, status, order_id, quantity, message) "
+        "VALUES (?, UTC_TIMESTAMP(3), ?, ?, ?, ?)",
+        {Param::of(static_cast<unsigned long long>(sipId)), Param::of(status), Param::of(orderId),
+         Param::ofSigned(quantity), Param::of(message.substr(0, 200))},
+        "sip run");
+    const std::string sql =
+        "UPDATE sip_plans SET next_run_at = " + sqlTime(nextRunAt) +
+        ", updated_at = UTC_TIMESTAMP(3) WHERE sip_id = ?";
+    executeWrite(connection_, sql.c_str(), {Param::of(static_cast<unsigned long long>(sipId))}, "sip next run");
+    scope.commit();
+}
+
+std::vector<SipRun> Database::loadSipRuns(std::uint64_t sipId, std::size_t limit) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    if (limit == 0 || limit > 500) {
+        throw std::invalid_argument("Limit must be 1-500.");
+    }
+    std::vector<SipRun> runs;
+    for (const auto& row : queryRows(connection_,
+            "SELECT run_id, sip_id, run_at, status, order_id, quantity, message FROM sip_runs "
+            "WHERE sip_id = " + std::to_string(sipId) + " ORDER BY run_id DESC LIMIT " + std::to_string(limit))) {
+        SipRun run;
+        run.runId = asUnsigned(row[0]);
+        run.sipId = asUnsigned(row[1]);
+        run.runAt = asTime(row[2]);
+        run.status = asText(row[3]);
+        if (row[4].has_value()) {
+            run.orderId = asUnsigned(row[4]);
+        }
+        run.quantity = asSigned(row[5]);
+        run.message = asText(row[6]);
+        runs.push_back(std::move(run));
+    }
+    return runs;
+}
+
+// ---------------- Corporate actions ----------------
+
+std::uint64_t Database::insertCorporateAction(const CorporateAction& action, std::optional<std::uint64_t> actorUserId) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    TransactionScope scope(connection_);
+    const auto result = executeWrite(connection_,
+        "INSERT INTO corporate_actions (symbol, action_type, dividend_paise, ratio_from, ratio_to, "
+        "record_date, notes, status, announced_at, created_by_user_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 'announced', UTC_TIMESTAMP(3), ?)",
+        {Param::of(action.symbol),
+         Param::of(action.type),
+         ofOptionalPaise(action.dividendPerShare),
+         action.type == "dividend" ? Param{} : Param::ofSigned(action.ratioFrom),
+         action.type == "dividend" ? Param{} : Param::ofSigned(action.ratioTo),
+         Param::of(action.recordDate),
+         Param::textOrNull(action.notes.substr(0, 200)),
+         Param::of(actorUserId)},
+        "corporate action");
+    insertAudit(connection_, actorUserId, "corporate.announced", "corporate_action",
+                std::to_string(result.insertId), action.type + " " + action.symbol);
+    scope.commit();
+    return result.insertId;
+}
+
+std::vector<CorporateAction> Database::loadCorporateActions(const std::string& symbol, const std::string& status) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::string where = "WHERE 1 = 1";
+    if (!symbol.empty()) {
+        if (!validSymbol(symbol)) {
+            return {};
+        }
+        where += " AND symbol = " + quotedSymbol(symbol);
+    }
+    if (!status.empty()) {
+        if (status != "announced" && status != "executed" && status != "cancelled") {
+            throw std::invalid_argument("Unknown status.");
+        }
+        where += " AND status = '" + status + "'";
+    }
+
+    std::vector<CorporateAction> actions;
+    for (const auto& row : queryRows(connection_,
+            std::string(corporateColumns) + where + " ORDER BY action_id DESC LIMIT 200")) {
+        actions.push_back(corporateFromRow(row));
+    }
+    return actions;
+}
+
+std::optional<CorporateAction> Database::findCorporateAction(std::uint64_t actionId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+    const auto rows = queryRows(connection_,
+        std::string(corporateColumns) + "WHERE action_id = " + std::to_string(actionId));
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+    return corporateFromRow(rows.front());
+}
+
+CorporateActionResult Database::cancelCorporateAction(std::uint64_t actionId, std::optional<std::uint64_t> actorUserId) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    TransactionScope scope(connection_);
+    const auto rows = queryRows(connection_,
+        "SELECT status FROM corporate_actions WHERE action_id = " + std::to_string(actionId) + " FOR UPDATE");
+    if (rows.empty()) {
+        return CorporateActionResult::NotFound;
+    }
+    if (asText(rows.front()[0]) != "announced") {
+        return CorporateActionResult::NotAnnounced;
+    }
+    executeWrite(connection_, "UPDATE corporate_actions SET status = 'cancelled' WHERE action_id = ?",
+                 {Param::of(static_cast<unsigned long long>(actionId))}, "corporate cancel");
+    insertAudit(connection_, actorUserId, "corporate.cancelled", "corporate_action", std::to_string(actionId), "");
+    scope.commit();
+    return CorporateActionResult::Done;
+}
+
+CorporateActionResult Database::executeCorporateAction(
+    std::uint64_t actionId,
+    std::optional<std::uint64_t> actorUserId,
+    CorporateActionOutcome& outcome
+) {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    TransactionScope scope(connection_);
+
+    const auto actionRows = queryRows(connection_,
+        std::string(corporateColumns) + "WHERE action_id = " + std::to_string(actionId) + " FOR UPDATE");
+    if (actionRows.empty()) {
+        return CorporateActionResult::NotFound;
+    }
+    const CorporateAction action = corporateFromRow(actionRows.front());
+    if (action.status != "announced") {
+        return CorporateActionResult::NotAnnounced;
+    }
+
+    const std::string symbol = quotedSymbol(action.symbol);
+    const auto holders = queryRows(connection_,
+        "SELECT user_id, quantity, blocked_quantity FROM holdings WHERE symbol = " + symbol +
+        " AND quantity > 0 ORDER BY user_id FOR UPDATE");
+
+    outcome = CorporateActionOutcome{};
+
+    for (const auto& holder : holders) {
+        const std::uint64_t userId = asUnsigned(holder[0]);
+        const std::int64_t quantity = asSigned(holder[1]);
+        Paise gross = 0;
+        Paise tds = 0;
+        std::int64_t added = 0;
+
+        if (action.type == "dividend") {
+            gross = quantity * action.dividendPerShare.value_or(0);
+            // Companies deduct 10% TDS when a holder's dividend is over Rs 5,000.
+            tds = gross > 500'000 ? (gross + 5) / 10 : 0;
+            const Paise net = gross - tds;
+
+            if (net > 0) {
+                executeWrite(connection_,
+                    "INSERT IGNORE INTO trading_accounts (user_id, cash_paise, blocked_paise, created_at) "
+                    "VALUES (?, 0, 0, UTC_TIMESTAMP(3))",
+                    {Param::of(static_cast<unsigned long long>(userId))}, "trading account");
+                const auto cash = queryRows(connection_,
+                    "SELECT cash_paise FROM trading_accounts WHERE user_id = " + std::to_string(userId) + " FOR UPDATE");
+                const Paise balance = static_cast<Paise>(asSigned(cash.front()[0])) + net;
+                executeWrite(connection_, "UPDATE trading_accounts SET cash_paise = ? WHERE user_id = ?",
+                             {ofPaise(balance), Param::of(static_cast<unsigned long long>(userId))}, "dividend cash");
+                executeWrite(connection_,
+                    "INSERT INTO trading_ledger (user_id, entry_type, direction, amount_paise, "
+                    "balance_after_paise, created_at) VALUES (?, 'dividend', 'credit', ?, ?, UTC_TIMESTAMP(3))",
+                    {Param::of(static_cast<unsigned long long>(userId)), ofPaise(net), ofPaise(balance)},
+                    "dividend ledger");
+            }
+            outcome.gross += gross;
+            outcome.tds += tds;
+            outcome.net += net;
+        }
+        else {
+            if (asSigned(holder[2]) != 0) {
+                throw std::runtime_error("Shares are blocked by open orders; cancel them first.");
+            }
+            added = action.type == "split"
+                ? quantity * action.ratioTo / action.ratioFrom - quantity
+                : quantity * action.ratioTo / action.ratioFrom;
+            if (added > 0) {
+                executeWrite(connection_,
+                    "UPDATE holdings SET quantity = quantity + ?, updated_at = UTC_TIMESTAMP(3) "
+                    "WHERE user_id = ? AND symbol = ?",
+                    {Param::ofSigned(added), Param::of(static_cast<unsigned long long>(userId)), Param::of(action.symbol)},
+                    "corporate holdings");
+            }
+            outcome.sharesAdded += added;
+        }
+
+        executeWrite(connection_,
+            "INSERT INTO corporate_action_entitlements (action_id, user_id, quantity_held, shares_added, "
+            "gross_paise, tds_paise, net_paise, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))",
+            {Param::of(static_cast<unsigned long long>(actionId)), Param::of(static_cast<unsigned long long>(userId)),
+             Param::ofSigned(quantity), Param::ofSigned(added), ofPaise(gross), ofPaise(tds), ofPaise(gross - tds)},
+            "entitlement");
+        ++outcome.holders;
+    }
+
+    // A split or bonus divides the price: adjust the previous close (the
+    // price band follows) and the index base so the index does not jump.
+    const auto prices = queryRows(connection_,
+        "SELECT previous_close_paise, COALESCE(base_price_paise, previous_close_paise) FROM instruments "
+        "WHERE symbol = " + symbol + " FOR UPDATE");
+    outcome.newPreviousClose = static_cast<Paise>(asSigned(prices.front()[0]));
+    outcome.newBasePrice = static_cast<Paise>(asSigned(prices.front()[1]));
+    if (action.type != "dividend") {
+        const long double factor = action.type == "split"
+            ? static_cast<long double>(action.ratioFrom) / action.ratioTo
+            : static_cast<long double>(action.ratioFrom) / (action.ratioFrom + action.ratioTo);
+        const auto adjust = [&](Paise price) {
+            const Paise adjusted = static_cast<Paise>(std::llround(price * factor / 5.0L)) * 5;   // whole ticks
+            return std::max<Paise>(5, adjusted);
+        };
+        outcome.newPreviousClose = adjust(outcome.newPreviousClose);
+        outcome.newBasePrice = adjust(outcome.newBasePrice);
+        executeWrite(connection_,
+            "UPDATE instruments SET previous_close_paise = ?, base_price_paise = ? WHERE symbol = ?",
+            {ofPaise(outcome.newPreviousClose), ofPaise(outcome.newBasePrice), Param::of(action.symbol)},
+            "corporate price adjustment");
+    }
+
+    executeWrite(connection_,
+        "UPDATE corporate_actions SET status = 'executed', executed_at = UTC_TIMESTAMP(3) WHERE action_id = ?",
+        {Param::of(static_cast<unsigned long long>(actionId))}, "corporate executed");
+    insertAudit(connection_, actorUserId, "corporate.executed", "corporate_action", std::to_string(actionId),
+                action.type + " " + action.symbol + ": " + std::to_string(outcome.holders) + " holder(s)");
+
+    scope.commit();
+    return CorporateActionResult::Done;
+}
+
+std::vector<Entitlement> Database::loadUserEntitlements(std::uint64_t userId) const {
+    if (connection_ == nullptr) {
+        throw std::runtime_error("Database is not connected.");
+    }
+
+    std::vector<Entitlement> entitlements;
+    for (const auto& row : queryRows(connection_,
+            "SELECT a.action_id, a.symbol, a.action_type, a.dividend_paise, a.ratio_from, a.ratio_to, "
+            "DATE_FORMAT(a.record_date, '%Y-%m-%d'), a.notes, a.status, a.announced_at, a.executed_at, "
+            "e.quantity_held, e.shares_added, e.gross_paise, e.tds_paise, e.net_paise, e.created_at "
+            "FROM corporate_action_entitlements e JOIN corporate_actions a ON a.action_id = e.action_id "
+            "WHERE e.user_id = " + std::to_string(userId) + " ORDER BY e.created_at, a.action_id")) {
+        Entitlement entitlement;
+        entitlement.action = corporateFromRow(row);
+        entitlement.quantityHeld = asSigned(row[11]);
+        entitlement.sharesAdded = asSigned(row[12]);
+        entitlement.gross = static_cast<Paise>(asSigned(row[13]));
+        entitlement.tds = static_cast<Paise>(asSigned(row[14]));
+        entitlement.net = static_cast<Paise>(asSigned(row[15]));
+        entitlement.creditedAt = asTime(row[16]);
+        entitlements.push_back(std::move(entitlement));
+    }
+    return entitlements;
+}
+
 } // END finshield::database

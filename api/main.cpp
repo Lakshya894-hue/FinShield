@@ -8,6 +8,7 @@
 #include "finshield/fraud/fraud_detection.hpp"
 #include "finshield/scam/scam_detector.hpp"
 #include "finshield/surveillance/surveillance_service.hpp"
+#include "finshield/investor/investor.hpp"
 #include "crow/middlewares/cors.h"
 
 #include <crow.h>
@@ -3677,6 +3678,52 @@ int main() {
         return crow::response(200, std::move(response));
     });
 
+    // Milestone 37: a public market snapshot for the landing page (no
+    // sign-in, no user data): session, the main indices and every stock's
+    // last price and change, like a broker's public ticker.
+    CROW_ROUTE(app, "/api/public/market")
+    ([&](const crow::request&) -> crow::response {
+        const auto state = exchange.session();
+
+        crow::json::wvalue::list indices;
+        for (const auto& index : exchange.indices()) {
+            crow::json::wvalue item;
+            item["name"] = index.name;
+            item["value"] = std::round(index.value * 100.0) / 100.0;
+            item["changePercent"] = index.previousClose > 0
+                ? std::round((index.value / index.previousClose - 1.0) * 10'000.0) / 100.0
+                : 0.0;
+            indices.emplace_back(std::move(item));
+        }
+
+        crow::json::wvalue::list stocks;
+        std::size_t count = 0;
+        for (const auto& quote : exchange.quotes()) {
+            const Paise last = quote.lastPrice.value_or(quote.previousClose);
+            crow::json::wvalue item;
+            item["symbol"] = quote.symbol;
+            item["name"] = quote.name;
+            item["sector"] = quote.sector;
+            item["lastPricePaise"] = std::to_string(last);
+            item["changePercent"] = quote.previousClose > 0
+                ? std::round((static_cast<double>(last) / static_cast<double>(quote.previousClose) - 1.0) * 10'000.0) / 100.0
+                : 0.0;
+            stocks.emplace_back(std::move(item));
+            ++count;
+        }
+
+        crow::json::wvalue response;
+        response["open"] = state.open;
+        response["session"] = state.label;
+        response["indices"] = std::move(indices);
+        response["stocks"] = std::move(stocks);
+        response["stockCount"] = count;
+        crow::response result(200, std::move(response));
+        // Cacheable for a few seconds by browsers and proxies.
+        result.set_header("Cache-Control", "public, max-age=5");
+        return result;
+    });
+
     CROW_ROUTE(app, "/api/market/movers")
     ([&](const crow::request& request) -> crow::response {
         crow::response failure;
@@ -4403,6 +4450,750 @@ int main() {
         }
         catch (const std::exception&) {
             return errorResponse(500, "Trading status could not be changed.");
+        }
+    });
+
+    // =====================================================
+    // Milestone 36: investor features
+    // =====================================================
+
+    auto paiseText = [](Paise value) { return std::to_string(value); };
+
+    auto gttJson = [&](const finshield::database::GttOrder& gtt) {
+        crow::json::wvalue json;
+        json["gttId"] = std::to_string(gtt.gttId);
+        json["symbol"] = gtt.symbol;
+        json["type"] = gtt.type;
+        json["side"] = gtt.side;
+        json["quantity"] = std::to_string(gtt.quantity);
+        json["triggerPricePaise"] = paiseText(gtt.trigger);
+        json["limitPricePaise"] = paiseText(gtt.limit);
+        if (gtt.targetTrigger.has_value()) {
+            json["targetTriggerPaise"] = paiseText(*gtt.targetTrigger);
+            json["targetLimitPaise"] = paiseText(gtt.targetLimit.value_or(0));
+        }
+        json["referencePricePaise"] = paiseText(gtt.reference);
+        json["status"] = gtt.status;
+        if (!gtt.statusReason.empty()) {
+            json["statusReason"] = gtt.statusReason;
+        }
+        if (gtt.orderId.has_value()) {
+            json["orderId"] = std::to_string(*gtt.orderId);
+        }
+        if (!gtt.triggeredLeg.empty()) {
+            json["triggeredLeg"] = gtt.triggeredLeg;
+        }
+        json["createdAtEpochMs"] = epochMsText(gtt.createdAt);
+        json["expiresAtEpochMs"] = epochMsText(gtt.expiresAt);
+        return json;
+    };
+
+    CROW_ROUTE(app, "/api/trading/gtt")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (request.method == crow::HTTPMethod::Get) {
+            try {
+                std::vector<finshield::database::GttOrder> gtts;
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    gtts = database->loadUserGtts(identity->userId, 100);
+                }
+                crow::json::wvalue::list items;
+                for (const auto& gtt : gtts) {
+                    items.emplace_back(gttJson(gtt));
+                }
+                crow::json::wvalue response;
+                response["gtts"] = std::move(items);
+                return crow::response(200, std::move(response));
+            }
+            catch (const std::exception&) {
+                return errorResponse(500, "GTT orders could not be loaded.");
+            }
+        }
+
+        if (request.body.size() > 2048) {
+            return errorResponse(413, "Request body is too large.");
+        }
+        const auto body = crow::json::load(request.body);
+        std::string symbol;
+        std::string type;
+        std::string side;
+        std::uint64_t quantity = 0;
+        std::uint64_t trigger = 0;
+        std::uint64_t limit = 0;
+        if (!body || body.t() != crow::json::type::Object ||
+            !readStringField(body, "symbol", symbol, 16) ||
+            !readStringField(body, "type", type, 8) || (type != "single" && type != "oco") ||
+            !readStringField(body, "side", side, 4) || (side != "buy" && side != "sell") ||
+            !readUnsignedField(body, "quantity", quantity) ||
+            !readUnsignedField(body, "triggerPricePaise", trigger) ||
+            !readUnsignedField(body, "limitPricePaise", limit) ||
+            trigger > 100'000'000'000ULL || limit > 100'000'000'000ULL || quantity > 1'000'000ULL) {
+            return errorResponse(400,
+                "symbol, type (single or oco), side, quantity, triggerPricePaise and limitPricePaise are required.");
+        }
+
+        finshield::exchange::GttRequest gtt;
+        gtt.userId = identity->userId;
+        gtt.symbol = symbol;
+        gtt.oco = type == "oco";
+        gtt.side = side == "buy" ? finshield::exchange::Side::Buy : finshield::exchange::Side::Sell;
+        gtt.quantity = static_cast<finshield::exchange::Quantity>(quantity);
+        gtt.trigger = static_cast<Paise>(trigger);
+        gtt.limit = static_cast<Paise>(limit);
+        if (gtt.oco) {
+            std::uint64_t targetTrigger = 0;
+            std::uint64_t targetLimit = 0;
+            if (!readUnsignedField(body, "targetTriggerPaise", targetTrigger) ||
+                !readUnsignedField(body, "targetLimitPaise", targetLimit) ||
+                targetTrigger > 100'000'000'000ULL || targetLimit > 100'000'000'000ULL) {
+                return errorResponse(400, "An OCO needs targetTriggerPaise and targetLimitPaise.");
+            }
+            gtt.targetTrigger = static_cast<Paise>(targetTrigger);
+            gtt.targetLimit = static_cast<Paise>(targetLimit);
+        }
+
+        try {
+            const auto result = exchange.createGtt(gtt);
+            if (!result.created) {
+                return errorWithCode(result.code == "UNKNOWN_SYMBOL" ? 404 : 422, result.code, result.message);
+            }
+            crow::json::wvalue response;
+            response["message"] = "GTT created. It stays active for a year or until it triggers.";
+            response["gtt"] = gttJson(result.gtt);
+            return crow::response(201, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "GTT could not be created.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/trading/gtt/<string>/cancel")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request, const std::string& idText) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+        std::uint64_t gttId = 0;
+        if (!parseUnsignedText(idText, gttId) || gttId == 0) {
+            return errorResponse(400, "GTT ID must be a positive integer.");
+        }
+        try {
+            if (!exchange.cancelGtt(identity->userId, gttId)) {
+                return errorResponse(404, "No active GTT with that ID.");
+            }
+            crow::json::wvalue response;
+            response["message"] = "GTT cancelled.";
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "GTT could not be cancelled.");
+        }
+    });
+
+    auto sipJson = [&](const finshield::database::SipPlan& sip) {
+        crow::json::wvalue json;
+        json["sipId"] = std::to_string(sip.sipId);
+        json["symbol"] = sip.symbol;
+        json["amountPaise"] = paiseText(sip.amount);
+        json["frequency"] = sip.frequency;
+        json["status"] = sip.status;
+        json["nextRunAtEpochMs"] = epochMsText(sip.nextRunAt);
+        json["createdAtEpochMs"] = epochMsText(sip.createdAt);
+        json["instalments"] = sip.instalments;
+        json["investedPaise"] = paiseText(sip.invested);
+        return json;
+    };
+
+    CROW_ROUTE(app, "/api/trading/sips")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        if (request.method == crow::HTTPMethod::Get) {
+            try {
+                std::vector<finshield::database::SipPlan> sips;
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    sips = database->loadUserSips(identity->userId);
+                }
+                crow::json::wvalue::list items;
+                for (const auto& sip : sips) {
+                    items.emplace_back(sipJson(sip));
+                }
+                crow::json::wvalue response;
+                response["sips"] = std::move(items);
+                return crow::response(200, std::move(response));
+            }
+            catch (const std::exception&) {
+                return errorResponse(500, "SIPs could not be loaded.");
+            }
+        }
+
+        const auto body = crow::json::load(request.body);
+        std::string symbol;
+        std::string frequency;
+        std::uint64_t amount = 0;
+        if (request.body.size() > 1024 || !body || body.t() != crow::json::type::Object ||
+            !readStringField(body, "symbol", symbol, 16) ||
+            !readStringField(body, "frequency", frequency, 8) ||
+            !readUnsignedField(body, "amountPaise", amount) || amount > 100'000'000ULL) {
+            return errorResponse(400, "symbol, amountPaise and frequency (daily, weekly or monthly) are required.");
+        }
+
+        try {
+            const auto sipId = exchange.createSip(identity->userId, symbol, static_cast<Paise>(amount), frequency);
+            std::optional<finshield::database::SipPlan> sip;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                sip = database->findSip(sipId);
+            }
+            crow::json::wvalue response;
+            response["message"] = "SIP started. The first instalment is bought on the next scheduled run.";
+            response["sip"] = sipJson(*sip);
+            return crow::response(201, std::move(response));
+        }
+        catch (const std::invalid_argument& exception) {
+            return errorResponse(422, exception.what());
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "SIP could not be created.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/trading/sips/<string>/<string>")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)
+    ([&](const crow::request& request, const std::string& idText, const std::string& action) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+        std::uint64_t sipId = 0;
+        if (!parseUnsignedText(idText, sipId) || sipId == 0) {
+            return errorResponse(400, "SIP ID must be a positive integer.");
+        }
+
+        try {
+            std::lock_guard<std::mutex> databaseLock(databaseMutex);
+            const auto sip = database->findSip(sipId);
+            if (!sip.has_value() || sip->userId != identity->userId) {
+                return errorResponse(404, "SIP was not found.");
+            }
+
+            if (request.method == crow::HTTPMethod::Get) {
+                if (action != "runs") {
+                    return errorResponse(404, "Not found.");
+                }
+                crow::json::wvalue::list items;
+                for (const auto& run : database->loadSipRuns(sipId, 50)) {
+                    crow::json::wvalue item;
+                    item["runAtEpochMs"] = epochMsText(run.runAt);
+                    item["status"] = run.status;
+                    if (run.orderId.has_value()) {
+                        item["orderId"] = std::to_string(*run.orderId);
+                    }
+                    item["quantity"] = std::to_string(run.quantity);
+                    item["message"] = run.message;
+                    items.emplace_back(std::move(item));
+                }
+                crow::json::wvalue response;
+                response["runs"] = std::move(items);
+                return crow::response(200, std::move(response));
+            }
+
+            const std::string status = action == "pause" ? "paused"
+                                     : action == "resume" ? "active"
+                                     : action == "cancel" ? "cancelled" : "";
+            if (status.empty()) {
+                return errorResponse(404, "Unknown action. Use pause, resume or cancel.");
+            }
+            // Resuming does not buy the missed instalments: the next one
+            // is due one period from now.
+            std::optional<finshield::Timestamp> next;
+            if (status == "active") {
+                next = finshield::investor::nextSipRun(
+                    std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now()),
+                    sip->frequency);
+            }
+            if (!database->setSipStatus(sipId, status, next)) {
+                return errorWithCode(409, "SIP_STATE", "The SIP is already " + sip->status + ".");
+            }
+            crow::json::wvalue response;
+            response["message"] = status == "paused" ? "SIP paused." : status == "active" ? "SIP resumed." : "SIP cancelled.";
+            response["sip"] = sipJson(*database->findSip(sipId));
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "SIP could not be changed.");
+        }
+    });
+
+    auto corporateJson = [&](const finshield::database::CorporateAction& action) {
+        crow::json::wvalue json;
+        json["actionId"] = std::to_string(action.actionId);
+        json["symbol"] = action.symbol;
+        json["type"] = action.type;
+        if (action.dividendPerShare.has_value()) {
+            json["dividendPerSharePaise"] = paiseText(*action.dividendPerShare);
+        }
+        if (action.type != "dividend") {
+            json["ratioFrom"] = action.ratioFrom;
+            json["ratioTo"] = action.ratioTo;
+        }
+        json["recordDate"] = action.recordDate;
+        if (!action.notes.empty()) {
+            json["notes"] = action.notes;
+        }
+        json["status"] = action.status;
+        json["announcedAtEpochMs"] = epochMsText(action.announcedAt);
+        if (action.executedAt.has_value()) {
+            json["executedAtEpochMs"] = epochMsText(*action.executedAt);
+        }
+        return json;
+    };
+
+    // Public: corporate actions of a stock (or all).
+    CROW_ROUTE(app, "/api/market/corporate-actions")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireIdentity(request, failure).has_value()) {
+            return failure;
+        }
+        const std::string symbol = request.url_params.get("symbol") ? request.url_params.get("symbol") : "";
+        try {
+            std::vector<finshield::database::CorporateAction> actions;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                actions = database->loadCorporateActions(symbol, "");
+            }
+            crow::json::wvalue::list items;
+            for (const auto& action : actions) {
+                if (action.status != "cancelled") {
+                    items.emplace_back(corporateJson(action));
+                }
+            }
+            crow::json::wvalue response;
+            response["corporateActions"] = std::move(items);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Corporate actions could not be loaded.");
+        }
+    });
+
+    // What the customer received: dividends (with TDS), split and bonus shares.
+    CROW_ROUTE(app, "/api/trading/corporate-actions")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+        try {
+            std::vector<finshield::database::Entitlement> entitlements;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                entitlements = database->loadUserEntitlements(identity->userId);
+            }
+            crow::json::wvalue::list items;
+            Paise dividends = 0;
+            Paise tds = 0;
+            for (auto it = entitlements.rbegin(); it != entitlements.rend(); ++it) {
+                crow::json::wvalue item;
+                item["action"] = corporateJson(it->action);
+                item["quantityHeld"] = std::to_string(it->quantityHeld);
+                item["sharesAdded"] = std::to_string(it->sharesAdded);
+                item["grossPaise"] = paiseText(it->gross);
+                item["tdsPaise"] = paiseText(it->tds);
+                item["netPaise"] = paiseText(it->net);
+                item["creditedAtEpochMs"] = epochMsText(it->creditedAt);
+                dividends += it->gross;
+                tds += it->tds;
+                items.emplace_back(std::move(item));
+            }
+            crow::json::wvalue response;
+            response["entitlements"] = std::move(items);
+            response["totalDividendPaise"] = paiseText(dividends);
+            response["totalTdsPaise"] = paiseText(tds);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Corporate actions could not be loaded.");
+        }
+    });
+
+    // Capital gains (FIFO) for a financial year, with estimated tax.
+    CROW_ROUTE(app, "/api/trading/capital-gains")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        const auto current = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now());
+        std::string year = finshield::investor::financialYear(current);
+        if (const char* text = request.url_params.get("fy")) {
+            year = text;
+            if (!finshield::investor::validFinancialYear(year)) {
+                return errorResponse(400, "fy must look like 2026-27.");
+            }
+        }
+        const bool csv = request.url_params.get("format") && std::string(request.url_params.get("format")) == "csv";
+
+        try {
+            std::vector<finshield::database::UserTrade> trades;
+            std::vector<finshield::database::Entitlement> entitlements;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                trades = database->loadUserTradesBetween(identity->userId, finshield::Timestamp{},
+                                                         current + std::chrono::hours(1));
+                entitlements = database->loadUserEntitlements(identity->userId);
+            }
+            const auto events = finshield::exchange::buildLotEvents(trades, entitlements);
+            const auto summary = finshield::investor::summarise(finshield::investor::matchFifo(events), year);
+
+            if (csv) {
+                std::string text = "Symbol,Quantity,Buy date,Sell date,Term,Buy cost (Rs),Sale value (Rs),Gain (Rs)\r\n";
+                const auto rupees = [](Paise value) {
+                    const Paise whole = (value < 0 ? -value : value) / 100;
+                    const Paise part = (value < 0 ? -value : value) % 100;
+                    return std::string(value < 0 ? "-" : "") + std::to_string(whole) + "." +
+                           (part < 10 ? "0" : "") + std::to_string(part);
+                };
+                for (const auto& line : summary.lines) {
+                    text += line.symbol + "," + std::to_string(line.quantity) + "," +
+                            (line.unmatched ? "unknown" : line.buyDate + (line.bonus ? " (bonus)" : "")) + "," +
+                            line.sellDate + "," + (line.longTerm ? "Long term" : "Short term") + "," +
+                            rupees(line.buyCost) + "," + rupees(line.sellValue) + "," + rupees(line.gain) + "\r\n";
+                }
+                text += "\r\nShort-term gain,,,,," + rupees(summary.shortTermGain) + "\r\n";
+                text += "Long-term gain,,,,," + rupees(summary.longTermGain) + "\r\n";
+                text += "Estimated tax incl. 4% cess,,,,," + rupees(summary.estimatedTax) + "\r\n";
+
+                crow::response response(200, text);
+                response.set_header("Content-Type", "text/csv; charset=utf-8");
+                response.set_header("Content-Disposition",
+                                    "attachment; filename=\"capital-gains-" + year + ".csv\"");
+                return response;
+            }
+
+            crow::json::wvalue::list lines;
+            for (const auto& line : summary.lines) {
+                crow::json::wvalue item;
+                item["symbol"] = line.symbol;
+                item["quantity"] = std::to_string(line.quantity);
+                item["buyDate"] = line.buyDate;
+                item["sellDate"] = line.sellDate;
+                item["term"] = line.longTerm ? "long" : "short";
+                item["bonus"] = line.bonus;
+                item["unmatched"] = line.unmatched;
+                item["buyCostPaise"] = paiseText(line.buyCost);
+                item["saleValuePaise"] = paiseText(line.sellValue);
+                item["gainPaise"] = paiseText(line.gain);
+                lines.emplace_back(std::move(item));
+            }
+
+            crow::json::wvalue::list open;
+            for (const auto& lot : finshield::investor::openLots(events, current)) {
+                crow::json::wvalue item;
+                item["symbol"] = lot.symbol;
+                item["quantity"] = std::to_string(lot.quantity);
+                item["buyDate"] = lot.buyDate;
+                item["costPaise"] = paiseText(lot.cost);
+                item["longTermNow"] = lot.longTermNow;
+                open.emplace_back(std::move(item));
+            }
+
+            crow::json::wvalue response;
+            response["financialYear"] = summary.financialYear;
+            response["lines"] = std::move(lines);
+            response["openLots"] = std::move(open);
+            response["shortTermGainPaise"] = paiseText(summary.shortTermGain);
+            response["longTermGainPaise"] = paiseText(summary.longTermGain);
+            response["shortTermLossSetOffPaise"] = paiseText(summary.shortTermLossSetOff);
+            response["taxableShortTermPaise"] = paiseText(summary.taxableShortTerm);
+            response["longTermExemptionUsedPaise"] = paiseText(summary.exemptionUsed);
+            response["taxableLongTermPaise"] = paiseText(summary.taxableLongTerm);
+            response["shortTermTaxPaise"] = paiseText(summary.shortTermTax);
+            response["longTermTaxPaise"] = paiseText(summary.longTermTax);
+            response["cessPaise"] = paiseText(summary.cess);
+            response["estimatedTaxPaise"] = paiseText(summary.estimatedTax);
+            response["longTermLossCarriedForwardPaise"] = paiseText(summary.longTermLossCarriedForward);
+            response["note"] = "Estimate: STCG 20%, LTCG 12.5% above Rs 1.25 lakh, plus 4% cess; "
+                               "surcharge and other income are not included. Not tax advice.";
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Capital gains could not be worked out.");
+        }
+    });
+
+    // Contract note: a day's trades with every charge.
+    CROW_ROUTE(app, "/api/trading/contract-note")
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto identity = requireIdentity(request, failure);
+        if (!identity.has_value()) {
+            return failure;
+        }
+
+        const auto current = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now());
+        std::string day = finshield::investor::istDay(current);
+        if (const char* text = request.url_params.get("date")) {
+            day = text;
+        }
+        const auto start = finshield::investor::istDayStart(day);
+        if (!start.has_value()) {
+            return errorResponse(400, "date must be YYYY-MM-DD.");
+        }
+
+        try {
+            std::vector<finshield::database::UserTrade> trades;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                trades = database->loadUserTradesBetween(identity->userId, *start, *start + std::chrono::hours(24));
+            }
+
+            crow::json::wvalue::list items;
+            Paise bought = 0;
+            Paise sold = 0;
+            finshield::database::TradeChargeRecord totals;
+            for (const auto& item : trades) {
+                const Paise value = item.trade.price * item.trade.quantity;
+                (item.side == "buy" ? bought : sold) += value;
+                totals.brokerage += item.charges.brokerage;
+                totals.stt += item.charges.stt;
+                totals.exchangeCharge += item.charges.exchangeCharge;
+                totals.sebiFee += item.charges.sebiFee;
+                totals.stampDuty += item.charges.stampDuty;
+                totals.gst += item.charges.gst;
+                totals.total += item.charges.total;
+
+                crow::json::wvalue line;
+                line["tradeId"] = std::to_string(item.trade.tradeId);
+                line["orderId"] = std::to_string(item.side == "buy" ? item.trade.buyOrderId : item.trade.sellOrderId);
+                line["timeEpochMs"] = epochMsText(item.trade.executedAt);
+                line["symbol"] = item.trade.symbol;
+                line["side"] = item.side;
+                line["quantity"] = std::to_string(item.trade.quantity);
+                line["pricePaise"] = paiseText(item.trade.price);
+                line["valuePaise"] = paiseText(value);
+                line["totalChargesPaise"] = paiseText(item.charges.total);
+                line["settlementDate"] = item.trade.settlementDate;
+                items.emplace_back(std::move(line));
+            }
+
+            crow::json::wvalue charges;
+            charges["brokeragePaise"] = paiseText(totals.brokerage);
+            charges["sttPaise"] = paiseText(totals.stt);
+            charges["exchangeChargePaise"] = paiseText(totals.exchangeCharge);
+            charges["sebiFeePaise"] = paiseText(totals.sebiFee);
+            charges["stampDutyPaise"] = paiseText(totals.stampDuty);
+            charges["gstPaise"] = paiseText(totals.gst);
+            charges["totalPaise"] = paiseText(totals.total);
+
+            crow::json::wvalue response;
+            response["date"] = day;
+            response["contractNoteNumber"] = "CN-" + day + "-" + std::to_string(identity->userId);
+            response["trades"] = std::move(items);
+            response["boughtValuePaise"] = paiseText(bought);
+            response["soldValuePaise"] = paiseText(sold);
+            response["charges"] = std::move(charges);
+            // Positive: the customer pays; negative: the customer receives.
+            response["netPayablePaise"] = paiseText(bought - sold + totals.total);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Contract note could not be prepared.");
+        }
+    });
+
+    // Administrators: corporate actions and scheduled jobs.
+    CROW_ROUTE(app, "/api/admin/corporate-actions")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+
+        if (request.method == crow::HTTPMethod::Get) {
+            std::string status = request.url_params.get("status") ? request.url_params.get("status") : "";
+            if (!status.empty() && status != "announced" && status != "executed" && status != "cancelled") {
+                return errorResponse(400, "status must be announced, executed or cancelled.");
+            }
+            try {
+                std::vector<finshield::database::CorporateAction> actions;
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    actions = database->loadCorporateActions("", status);
+                }
+                crow::json::wvalue::list items;
+                for (const auto& action : actions) {
+                    items.emplace_back(corporateJson(action));
+                }
+                crow::json::wvalue response;
+                response["corporateActions"] = std::move(items);
+                return crow::response(200, std::move(response));
+            }
+            catch (const std::exception&) {
+                return errorResponse(500, "Corporate actions could not be loaded.");
+            }
+        }
+
+        const auto body = crow::json::load(request.body);
+        finshield::database::CorporateAction action;
+        if (request.body.size() > 2048 || !body || body.t() != crow::json::type::Object ||
+            !readStringField(body, "symbol", action.symbol, 16) ||
+            !readStringField(body, "type", action.type, 10) ||
+            !readStringField(body, "recordDate", action.recordDate, 10) ||
+            !readOptionalString(body, "notes", action.notes, 200)) {
+            return errorResponse(400, "symbol, type (dividend, split or bonus) and recordDate are required.");
+        }
+        if (!finshield::investor::istDayStart(action.recordDate).has_value()) {
+            return errorResponse(400, "recordDate must be YYYY-MM-DD.");
+        }
+        const auto quote = exchange.quote(action.symbol);
+        if (!quote.has_value()) {
+            return errorResponse(404, "No instrument with that symbol.");
+        }
+
+        if (action.type == "dividend") {
+            std::uint64_t perShare = 0;
+            if (!readUnsignedField(body, "dividendPerSharePaise", perShare) || perShare == 0 ||
+                static_cast<Paise>(perShare) > quote->previousClose) {
+                return errorResponse(400, "dividendPerSharePaise must be positive and at most the share price.");
+            }
+            action.dividendPerShare = static_cast<Paise>(perShare);
+        }
+        else if (action.type == "split" || action.type == "bonus") {
+            std::uint64_t from = 0;
+            std::uint64_t to = 0;
+            if (!readUnsignedField(body, "ratioFrom", from) || !readUnsignedField(body, "ratioTo", to) ||
+                from == 0 || to == 0 || from > 100 || to > 100) {
+                return errorResponse(400, "ratioFrom and ratioTo (1-100) are required.");
+            }
+            if (action.type == "split" && (to <= from || to % from != 0)) {
+                return errorResponse(400, "A split must turn each share into a whole number of shares (e.g. 1:2, 1:5).");
+            }
+            action.ratioFrom = static_cast<int>(from);
+            action.ratioTo = static_cast<int>(to);
+        }
+        else {
+            return errorResponse(400, "type must be dividend, split or bonus.");
+        }
+
+        try {
+            std::uint64_t actionId = 0;
+            {
+                std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                actionId = database->insertCorporateAction(action, admin->userId);
+                action = *database->findCorporateAction(actionId);
+            }
+            crow::json::wvalue response;
+            response["message"] = "Corporate action announced. Run it on the record date.";
+            response["corporateAction"] = corporateJson(action);
+            return crow::response(201, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Corporate action could not be announced.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/corporate-actions/<string>/<string>")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request, const std::string& idText, const std::string& action) -> crow::response {
+        crow::response failure;
+        const auto admin = requireAdmin(request, failure);
+        if (!admin.has_value()) {
+            return failure;
+        }
+        std::uint64_t actionId = 0;
+        if (!parseUnsignedText(idText, actionId) || actionId == 0) {
+            return errorResponse(400, "Action ID must be a positive integer.");
+        }
+
+        try {
+            if (action == "cancel") {
+                finshield::database::CorporateActionResult result;
+                {
+                    std::lock_guard<std::mutex> databaseLock(databaseMutex);
+                    result = database->cancelCorporateAction(actionId, admin->userId);
+                }
+                if (result == finshield::database::CorporateActionResult::NotFound) {
+                    return errorResponse(404, "Corporate action was not found.");
+                }
+                if (result == finshield::database::CorporateActionResult::NotAnnounced) {
+                    return errorWithCode(409, "NOT_ANNOUNCED", "Only an announced action can be cancelled.");
+                }
+                crow::json::wvalue response;
+                response["message"] = "Corporate action cancelled.";
+                return crow::response(200, std::move(response));
+            }
+            if (action != "execute") {
+                return errorResponse(404, "Unknown action. Use execute or cancel.");
+            }
+
+            finshield::database::CorporateActionOutcome outcome;
+            std::size_t cancelled = 0;
+            switch (exchange.executeCorporateAction(actionId, admin->userId, outcome, cancelled)) {
+                case finshield::exchange::CorporateActionStatus::NotFound:
+                case finshield::exchange::CorporateActionStatus::UnknownSymbol:
+                    return errorResponse(404, "Corporate action was not found.");
+                case finshield::exchange::CorporateActionStatus::NotAnnounced:
+                    return errorWithCode(409, "NOT_ANNOUNCED", "This action was already run or cancelled.");
+                case finshield::exchange::CorporateActionStatus::Done:
+                    break;
+            }
+
+            crow::json::wvalue response;
+            response["message"] = "Corporate action run for " + std::to_string(outcome.holders) + " holder(s).";
+            response["holders"] = outcome.holders;
+            response["sharesAdded"] = std::to_string(outcome.sharesAdded);
+            response["grossPaise"] = paiseText(outcome.gross);
+            response["tdsPaise"] = paiseText(outcome.tds);
+            response["netPaise"] = paiseText(outcome.net);
+            response["cancelledOrders"] = cancelled;
+            response["newPreviousClosePaise"] = paiseText(outcome.newPreviousClose);
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Corporate action could not be run.");
+        }
+    });
+
+    CROW_ROUTE(app, "/api/admin/investor/run-scheduled")
+        .methods(crow::HTTPMethod::Post)
+    ([&](const crow::request& request) -> crow::response {
+        crow::response failure;
+        if (!requireAdmin(request, failure).has_value()) {
+            return failure;
+        }
+        try {
+            const auto run = exchange.runScheduledTasks();
+            crow::json::wvalue response;
+            response["sipOrders"] = run.sipOrders;
+            response["sipSkipped"] = run.sipSkipped;
+            response["gttsExpired"] = run.gttsExpired;
+            return crow::response(200, std::move(response));
+        }
+        catch (const std::exception&) {
+            return errorResponse(500, "Scheduled jobs failed.");
         }
     });
 
@@ -5294,6 +6085,14 @@ int main() {
         << "POST /api/admin/surveillance/trading-window (admin)\n"
         << "GET/POST /api/admin/surveillance/insiders, POST .../insiders/remove (admin)\n"
         << "POST /api/trading/kill-switch (authenticated)\n"
+        << "GET/POST /api/trading/gtt, POST /api/trading/gtt/{id}/cancel (authenticated)\n"
+        << "GET/POST /api/trading/sips, POST /api/trading/sips/{id}/{pause|resume|cancel} (authenticated)\n"
+        << "GET  /api/trading/capital-gains?fy=2026-27[&format=csv] (authenticated)\n"
+        << "GET  /api/trading/contract-note?date=YYYY-MM-DD (authenticated)\n"
+        << "GET  /api/trading/corporate-actions, /api/market/corporate-actions (authenticated)\n"
+        << "GET/POST /api/admin/corporate-actions, POST .../{id}/{execute|cancel} (admin)\n"
+        << "POST /api/admin/investor/run-scheduled (admin)\n"
+        << "GET  /api/public/market (public, landing page ticker)\n"
         << "POST /api/analytics/transactions (authenticated)\n"
         << "GET  /api/analytics/summary (authenticated)\n"
         << "GET  /api/analytics/recipients/{id} (authenticated)\n\n";
@@ -5373,6 +6172,41 @@ int main() {
         std::cout << "Market surveillance scan every " << scanSeconds << " s.\n";
     }
 
+    // Investor jobs (Milestone 36): SIP instalments and GTT expiry.
+    // FINSHIELD_INVESTOR_SCHEDULER=off or 10-3600 seconds (default 60).
+    unsigned int schedulerSeconds = 60;
+    if (const char* text = std::getenv("FINSHIELD_INVESTOR_SCHEDULER")) {
+        std::uint64_t seconds = 0;
+        if (std::string(text) == "off") {
+            schedulerSeconds = 0;
+        }
+        else if (parseUnsignedText(text, seconds) && seconds >= 10 && seconds <= 3600) {
+            schedulerSeconds = static_cast<unsigned int>(seconds);
+        }
+    }
+
+    std::thread scheduler;
+    if (schedulerSeconds > 0) {
+        scheduler = std::thread([&] {
+            while (!stopBackground.load()) {
+                try {
+                    const auto run = exchange.runScheduledTasks();
+                    if (run.sipOrders + run.sipSkipped + run.gttsExpired > 0) {
+                        std::cout << "Investor jobs: " << run.sipOrders << " SIP order(s), " << run.sipSkipped
+                                  << " skipped, " << run.gttsExpired << " GTT(s) expired.\n";
+                    }
+                }
+                catch (const std::exception&) {
+                    // Database hiccup: try again next time.
+                }
+                for (unsigned int step = 0; step < schedulerSeconds * 10 && !stopBackground.load(); ++step) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }
+        });
+        std::cout << "Investor jobs (SIP, GTT expiry) every " << schedulerSeconds << " s.\n";
+    }
+
     // Stop the background threads however main() exits.
     struct SimulationStopper {
         std::atomic<bool>& running;
@@ -5395,6 +6229,8 @@ int main() {
             }
         }
     } scannerStopper{stopBackground, scanner};
+
+    ScannerStopper schedulerStopper{stopBackground, scheduler};
 
     std::cout << "Starting server...\n";
 
